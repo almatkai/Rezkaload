@@ -7,19 +7,26 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		3F7E0D042C55214D00A603D0 /* DirectoryViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F7E0D032C55214D00A603D0 /* DirectoryViewModel.swift */; };
+		3FB053342C5E5745004E6B64 /* DownloadItemModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FB053332C5E5745004E6B64 /* DownloadItemModel.swift */; };
 		3FC1DA412C5193A300D8F74F /* RezkaloadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FC1DA402C5193A300D8F74F /* RezkaloadApp.swift */; };
 		3FC1DA432C5193A300D8F74F /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FC1DA422C5193A300D8F74F /* ContentView.swift */; };
 		3FC1DA452C5193A500D8F74F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3FC1DA442C5193A500D8F74F /* Assets.xcassets */; };
 		3FC1DA482C5193A500D8F74F /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3FC1DA472C5193A500D8F74F /* Preview Assets.xcassets */; };
+		3FC1DA502C519BFB00D8F74F /* ViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FC1DA4F2C519BFB00D8F74F /* ViewModel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		3F7E0CFE2C53DC7C00A603D0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		3F7E0D032C55214D00A603D0 /* DirectoryViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectoryViewModel.swift; sourceTree = "<group>"; };
+		3FB053332C5E5745004E6B64 /* DownloadItemModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadItemModel.swift; sourceTree = "<group>"; };
 		3FC1DA3D2C5193A300D8F74F /* Rezkaload.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Rezkaload.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		3FC1DA402C5193A300D8F74F /* RezkaloadApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RezkaloadApp.swift; sourceTree = "<group>"; };
 		3FC1DA422C5193A300D8F74F /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		3FC1DA442C5193A500D8F74F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		3FC1DA472C5193A500D8F74F /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 		3FC1DA492C5193A500D8F74F /* Rezkaload.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Rezkaload.entitlements; sourceTree = "<group>"; };
+		3FC1DA4F2C519BFB00D8F74F /* ViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewModel.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -52,11 +59,15 @@
 		3FC1DA3F2C5193A300D8F74F /* Rezkaload */ = {
 			isa = PBXGroup;
 			children = (
+				3F7E0CFE2C53DC7C00A603D0 /* Info.plist */,
 				3FC1DA402C5193A300D8F74F /* RezkaloadApp.swift */,
 				3FC1DA422C5193A300D8F74F /* ContentView.swift */,
+				3FC1DA4F2C519BFB00D8F74F /* ViewModel.swift */,
 				3FC1DA442C5193A500D8F74F /* Assets.xcassets */,
 				3FC1DA492C5193A500D8F74F /* Rezkaload.entitlements */,
 				3FC1DA462C5193A500D8F74F /* Preview Content */,
+				3F7E0D032C55214D00A603D0 /* DirectoryViewModel.swift */,
+				3FB053332C5E5745004E6B64 /* DownloadItemModel.swift */,
 			);
 			path = Rezkaload;
 			sourceTree = "<group>";
@@ -139,8 +150,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				3F7E0D042C55214D00A603D0 /* DirectoryViewModel.swift in Sources */,
 				3FC1DA432C5193A300D8F74F /* ContentView.swift in Sources */,
+				3FC1DA502C519BFB00D8F74F /* ViewModel.swift in Sources */,
 				3FC1DA412C5193A300D8F74F /* RezkaloadApp.swift in Sources */,
+				3FB053342C5E5745004E6B64 /* DownloadItemModel.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -279,6 +293,9 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Rezkaload/Info.plist;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "This app needs access to the Documents folder to save downloaded files";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -306,6 +323,9 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Rezkaload/Info.plist;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSDownloadsFolderUsageDescription = "This app needs access to the Documents folder to save downloaded files";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

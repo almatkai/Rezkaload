@@ -9,9 +9,11 @@ import SwiftUI
 
 @main
 struct RezkaloadApp: App {
+    @StateObject var directoryVM = DirectoryViewModel()
+    @StateObject var downloadVM = DownloadViewModel()
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(directoryVM: directoryVM, downloadVM: downloadVM)
         }
     }
 }
