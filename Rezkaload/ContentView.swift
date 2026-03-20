@@ -54,21 +54,23 @@ struct ContentView: View {
                         .foregroundColor(.white)
                         .cornerRadius(10)
                 }
-
+                
                 Slider(value: $numberOfThreads, in: 2...36, step: 2, onEditingChanged: {_ in})
                     .help("Number of Threads: \(Int(numberOfThreads)). 8 is optimal")
                 
                 Text(String(Int(numberOfThreads)))
                 
-                Toggle(isOn: $downloadVM.isEnglish) {
-                    Text("Eng")
-                }
-                .toggleStyle(CheckboxToggleStyle())
-                .help("Download in English language")
+                Picker(selection: $downloadVM.language, content: {
+                    ForEach(DownloadItem.Language.allCases, id: \.self) { language in
+                        Text(language.rawValue)
+                    }
+                }, label: {})
+                .help("Choose language of the movie")
+                .frame(width: 60)
                 
                 Button(action: {
                     if let directory = directoryVM.directory, !url.isEmpty, !movieName.isEmpty {
-                        downloadVM.downloadVideo(url: url, movieName: movieName, directory: directory, numberOfThreads: Int(numberOfThreads), movieLength: Int(movieLength * 60))
+                        downloadVM.createDownloadItemAndDownload(url: url, movieName: movieName, directory: directory, numberOfThreads: Int(numberOfThreads), movieLength: Int(movieLength * 60))
                         url = ""
                         movieName = ""
                         movieLength = 0.0
@@ -88,7 +90,7 @@ struct ContentView: View {
                    minimumValueLabel: Text(secondToMinutesConverter()),
                    maximumValueLabel: {Text("")}(),
                    label: { Text("Movie Length") })
-
+            
             List {
                 VStack {
                     
@@ -178,6 +180,7 @@ struct ContentView: View {
                         })
                     }
                 }
+                .disabled(disableClearCache())
                 .popover(isPresented: $downloadVM.showClaerCachePopOver) {
                     Text("This button will delete all temporary files. Sometimes temporary files are not deleted properly, by deleting temporary files you lose chance to continue failed downloads.")
                         .padding(8)
@@ -198,7 +201,7 @@ struct ContentView: View {
             Task {
                 await downloadVM.askNotificationPermission()
             }
-            downloadVM.updateAllDownloadingToFailed()
+            downloadVM.updateAllItems(to: .continue)
             downloadVM.findCachedDataSize()
         }
         .onDisappear {
@@ -225,6 +228,15 @@ struct ContentView: View {
         let second = movieLength % 60
         return "\(minute):\(second > 9 ? "" : "0")\(second)"
     }
+    
+    private func disableClearCache() -> Bool {
+        for item in downloadVM.downloadHistory {
+            if item.status == .downloading {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 struct ListElement: View {
@@ -245,32 +257,61 @@ struct ListElement: View {
                 VStack(alignment: .leading) {
                     Text(item.movieName)
                         .font(.headline)
-                    Text(item.directory)
+                    Text(item.filePath.path)
                         .font(.caption)
                         .lineLimit(1)
                 }
                 Spacer()
                 VStack {
-                    if downloadVM.downloadHistory[index].status != .completed {
+                    switch downloadVM.downloadHistory[index].status {
+                    case .downloading:
                         Text(item.status.rawValue)
                         if item.progress > 0, item.progress <= 100{
                             Text("\(downloadVM.downloadHistory[index].progress)%")
                         }
-                    } else if let filePath = downloadVM.downloadHistory[index].filePath {
+                    case .completed:
                         Text(item.timeSpend)
-                        Button("See in Finder") {
-                            downloadVM.openInFinder(filePath.path(), item: item)
+                        if item.fileExist {
+                            Button("See in Finder") {
+                                downloadVM.openInFinder(downloadVM.downloadHistory[index].filePath, index: index)
+                            }.disabled(!item.fileExist)
                         }
+                    case .continue:
+                        Button(action: {
+                            let tempDirectory = FileManager.default.temporaryDirectory
+                            let tempFileURL = tempDirectory.appendingPathComponent("\(downloadVM.downloadHistory[index].language == .ru ? "" : "[\(downloadVM.downloadHistory[index].language.rawValue)] ")\(downloadVM.downloadHistory[index].movieName).ts")
+                            if FileManager.default.fileExists(atPath: tempFileURL.path) {
+                                downloadVM.downloadVideo(downloadItem: downloadVM.downloadHistory[index])
+                            } else {
+                                downloadVM.downloadHistory[index].status = .failed
+                                withAnimation {
+                                    downloadVM.downloadHistory = downloadVM.downloadHistory
+                                }
+                            }
+                        }){
+                            Text("Download aborted, continue")
+                        }
+                    case .failed:
+                        Text("Download failed")
                     }
                 }
             }
             .contextMenu {
-                Button("Delete", role: .destructive) {
+                Button("Delete from the list", role: .destructive) {
                     if downloadVM.downloadHistory[index].status == .downloading {
                         downloadVM.downloadHistory[index].status = .failed
                     } else {
                         print("We go here")
                         downloadVM.removeDownloadItem(item)
+                    }
+                }
+                Button("Delete movie file", role: .destructive) {
+                    if downloadVM.downloadHistory[index].status == .downloading {
+                        downloadVM.downloadHistory[index].status = .failed
+                    } else {
+                        downloadVM.removeFile(at: item.filePath)
+                        downloadVM.downloadHistory[index].fileExist = false
+                        downloadVM.downloadHistory = downloadVM.downloadHistory
                     }
                 }
                 Button("Delete with the Data", role: .destructive) {

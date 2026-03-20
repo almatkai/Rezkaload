@@ -45,6 +45,7 @@ class DirectoryViewModel: ObservableObject {
     }
 
     private func loadSavedDirectory() {
+        print("loadSavedDirectory")
         guard let bookmarkData = UserDefaults.standard.data(forKey: "directoryBookmark") else {
             print("No bookmark data found.")
             return
