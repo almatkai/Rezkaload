@@ -1,0 +1,144 @@
+import Foundation
+
+struct MediaFailure: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+    init(_ message: String) { self.message = message }
+}
+
+struct CatalogNode: Codable, Identifiable, Sendable {
+    let id: String
+    var title: String
+    var title2: String?
+    var folder: [CatalogNode]?
+    let data: String?
+    var isFolder: Bool { folder != nil }
+}
+
+struct MediaCatalog: Sendable {
+    let pageURL: URL
+    let embedURL: URL?
+    let title: String
+    let originalTitle: String
+    let year: String
+    let posterURL: URL?
+    let description: String
+    let nodes: [CatalogNode]
+    let directURL: URL?
+}
+
+struct VideoQuality: Identifiable, Hashable, Sendable {
+    let url: URL
+    let width: Int
+    let height: Int
+    let bandwidth: Int
+    var id: String { url.absoluteString }
+    var label: String { height > 0 ? "\(height)p" : "Исходное качество" }
+}
+
+struct PlaybackSource: Sendable {
+    let qualities: [VideoQuality]
+    let duration: Double?
+    let referer: URL
+    var subtitles: [SubtitleTrack] = []
+
+    /// The exact height, else the closest lower one, else the lowest higher one.
+    /// A season download keeps going when one episode lacks the chosen quality.
+    func quality(closestTo height: Int) -> VideoQuality? {
+        qualities.first { $0.height == height }
+            ?? qualities.filter { $0.height < height }.max { $0.height < $1.height }
+            ?? qualities.min { $0.height < $1.height }
+    }
+}
+
+struct MediaSegment: Sendable {
+    let url: URL
+    let duration: Double
+}
+
+struct MediaPlaylist: Sendable {
+    let segments: [MediaSegment]
+    var duration: Double { segments.reduce(0) { $0 + $1.duration } }
+}
+
+// Value semantics keep UI/persistence mutations on the main actor. Optional new
+// fields allow existing v2 histories to decode without losing completed downloads.
+struct DownloadItem: Identifiable, Codable {
+    let id: UUID
+    var url: String
+    var movieName: String
+    var status: DownloadStatus
+    var progress: Int
+    var filePath: URL?
+    var directory: String
+    var timeSpend: String
+    var downloadedDate: Date
+    var isSelected: Bool
+    var errorMessage: String?
+    var directoryBookmark: Data?
+    // Queue/resume state. A record without a spec (v2 history) cannot be restarted.
+    var spec: DownloadSpec?
+    var resume: ResumeState?
+    var queuePosition: Double?
+    var stage: String?
+    var bytesDone: Int64?
+    var estimatedBytes: Int64?
+    var speed: Double?
+    var remainingSeconds: Double?
+    var note: String?
+    var watched: Bool?
+
+    enum DownloadStatus: String, Codable {
+        case queued = "Queued"
+        case downloading = "Downloading"
+        case paused = "Paused"
+        case completed = "Completed"
+        case failed = "Failed"
+        case cancelled = "Cancelled"
+        var label: String {
+            switch self {
+            case .queued: return "В очереди"
+            case .downloading: return "Загрузка"
+            case .paused: return "Пауза"
+            case .completed: return "Готово"
+            case .failed: return "Ошибка"
+            case .cancelled: return "Отменено"
+            }
+        }
+        var isActive: Bool { self == .queued || self == .downloading || self == .paused }
+    }
+
+    /// Hidden partial beside the destination: a same-volume atomic move, and a
+    /// stable name so a paused or interrupted job finds its data again.
+    var partialName: String { ".rezkaload-\(id.uuidString).partial" }
+
+    init(spec: DownloadSpec, directoryURL: URL, position: Double) {
+        self.init(url: spec.pageURL.absoluteString, movieName: spec.displayName, directoryURL: directoryURL)
+        self.spec = spec
+        status = .queued
+        queuePosition = position
+    }
+
+    init(url: String, movieName: String, directoryURL: URL) {
+        id = UUID(); self.url = url; self.movieName = movieName; directory = directoryURL.path
+        status = .downloading; progress = 0; filePath = nil; timeSpend = ""
+        downloadedDate = Date(); isSelected = false; errorMessage = nil
+        directoryBookmark = try? directoryURL.bookmarkData(options: .withSecurityScope,
+                                                          includingResourceValuesForKeys: nil, relativeTo: nil)
+    }
+}
+
+extension String {
+    var safeFilename: String {
+        let forbidden = CharacterSet(charactersIn: "/\\:\n\r\t\0").union(.controlCharacters)
+        let clean = components(separatedBy: forbidden).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Leave room for extension and a collision suffix on common filesystems.
+        var shortened = ""
+        for character in clean {
+            guard shortened.utf8.count + String(character).utf8.count <= 220 else { break }
+            shortened.append(character)
+        }
+        return shortened.isEmpty || shortened == "." || shortened == ".." ? "Видео" : shortened
+    }
+}

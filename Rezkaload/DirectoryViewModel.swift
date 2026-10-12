@@ -7,8 +7,10 @@
 
 import SwiftUI
 
+@MainActor
 class DirectoryViewModel: ObservableObject {
     @Published var directory: URL?
+    private var hasDirectoryLease = false
 
     init() {
         loadSavedDirectory()
@@ -25,7 +27,9 @@ class DirectoryViewModel: ObservableObject {
         openPanel.begin { [weak self] response in
             guard let self = self else { return }
             if response == .OK, let url = openPanel.url {
+                self.stopAccessingDirectory()
                 self.directory = url
+                self.hasDirectoryLease = url.startAccessingSecurityScopedResource()
                 self.saveBookmark(url: url)
                 completion(true)
             } else {
@@ -58,6 +62,7 @@ class DirectoryViewModel: ObservableObject {
             }
             
             if url.startAccessingSecurityScopedResource() {
+                hasDirectoryLease = true
                 directory = url
             } else {
                 print("Failed to access security scoped resource.")
@@ -68,7 +73,8 @@ class DirectoryViewModel: ObservableObject {
     }
 
     func stopAccessingDirectory() {
-        directory?.stopAccessingSecurityScopedResource()
+        if hasDirectoryLease { directory?.stopAccessingSecurityScopedResource() }
+        hasDirectoryLease = false
     }
 
     func clearUserDefaults() {
@@ -76,6 +82,7 @@ class DirectoryViewModel: ObservableObject {
         if let appDomain = Bundle.main.bundleIdentifier {
             defaults.removePersistentDomain(forName: appDomain)
         }
+        stopAccessingDirectory()
         directory = nil
         print("UserDefaults cleared.")
     }

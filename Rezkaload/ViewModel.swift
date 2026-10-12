@@ -1,488 +1,393 @@
-//
-//  ViewModel.swift
-//  Rezkaload
-//
-//  Created by Almat Kairatov on 25.07.2024.
-//
-
 import Foundation
-import Combine
-import AppKit
 import SwiftUI
-import NotificationCenter
+import AppKit
 import UserNotifications
 
-class DownloadItem: ObservableObject, Codable {
-    let id: UUID
-    var url: String
-    var movieName: String
-    @Published var status: DownloadStatus
-    @Published var progress: Int
-    @Published var filePath: URL?
-    var directory: String
-    var timeSpend: String
-    var downloadedDate: Date
-    @Published var isSelected: Bool
-    
-    enum CodingKeys: String, CodingKey {
-        case id, url, movieName, status, progress, filePath, directory, timeSpend, downloadedDate, isSelected
+@MainActor
+final class DownloadViewModel: ObservableObject {
+    @Published private(set) var downloadHistory: [DownloadItem] = [] {
+        didSet { saveHistory() }
     }
-    
-    enum DownloadStatus: String, Codable {
-        case downloading = "Downloading"
-        case completed = "Completed"
-        case failed = "Failed"
-        
-        var status: Bool {
-            switch self {
-            case .downloading:
-                return true
-            case .completed:
-                return false
-            case .failed:
-                return false
-            }
-        }
-    }
-    
-    init(url: String, movieName: String, status: DownloadStatus, progress: Int, filePath: URL? = nil, directory: String, timeSpend: String, downloadedDate: Date = Date(), isSelected: Bool = false) {
-        self.id = UUID()
-        self.url = url
-        self.movieName = movieName
-        self.status = status
-        self.progress = progress
-        self.filePath = filePath
-        self.directory = directory
-        self.timeSpend = timeSpend
-        self.downloadedDate = downloadedDate
-        self.isSelected = isSelected
-    }
-    
-    required init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(UUID.self, forKey: .id)
-        url = try container.decode(String.self, forKey: .url)
-        movieName = try container.decode(String.self, forKey: .movieName)
-        status = try container.decode(DownloadStatus.self, forKey: .status)
-        progress = try container.decode(Int.self, forKey: .progress)
-        filePath = try container.decodeIfPresent(URL.self, forKey: .filePath)
-        directory = try container.decode(String.self, forKey: .directory)
-        timeSpend = try container.decode(String.self, forKey: .timeSpend)
-        downloadedDate = try container.decode(Date.self, forKey: .downloadedDate)
-        isSelected = try container.decode(Bool.self, forKey: .isSelected)
-    }
-    
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(id, forKey: .id)
-        try container.encode(url, forKey: .url)
-        try container.encode(movieName, forKey: .movieName)
-        try container.encode(status, forKey: .status)
-        try container.encode(progress, forKey: .progress)
-        try container.encode(filePath, forKey: .filePath)
-        try container.encode(directory, forKey: .directory)
-        try container.encode(timeSpend, forKey: .timeSpend)
-        try container.encode(downloadedDate, forKey: .downloadedDate)
-        try container.encode(isSelected, forKey: .isSelected)
-    }
-}
-
-
-class DownloadViewModel: ObservableObject {
-    @Published var downloadHistory: [DownloadItem] = [] {
-        didSet {
-            saveToUserDefaults()
-        }
-    }
-    @Published var alertMessage = ""
-    @Published var alertTitle = ""
     @Published var showAlert = false
-    @Published var isEnglish = false
-    @Published var selectedItems: [DownloadItem] = []
-    @Published var showClaerCachePopOver = false
-    @Published var cacheSize: String = "0"
+    @Published var alertMessage = ""
+    @Published var alertTitle = "Ошибка"
+    @Published var parallelism: Int { didSet { defaults.set(parallelism, forKey: "parallelism") } }
+    @Published var maxConcurrent: Int { didSet { defaults.set(maxConcurrent, forKey: "maxConcurrent"); pump() } }
+    @Published var format: OutputFormat { didSet { defaults.set(format.rawValue, forKey: "outputFormat") } }
+    @Published var subtitles: Bool { didSet { defaults.set(subtitles, forKey: "subtitles") } }
+    @Published var seriesFolders: Bool { didSet { defaults.set(seriesFolders, forKey: "seriesFolders") } }
+
+    private enum StopIntent { case pause, cancel }
+    private let defaults = UserDefaults.standard
+    private var jobs: [UUID: Task<Void, Never>] = [:]
+    private var stopIntents: [UUID: StopIntent] = [:]
+    private var meters: [UUID: TransferMeter] = [:]
+    private var lastUIUpdate: [UUID: Date] = [:]
+    private var catalogs: [URL: MediaCatalog] = [:]
+    private let provider = CinemarProvider()
+    private let downloader = HLSDownloader()
 
     init() {
-        loadFromUserDefaults()
-    }
-    
-    func addDownloadItem(url: String, movieName: String, directory: String, timeSpend: String, filePath: URL? = nil) -> DownloadItem {
-        let newItem = DownloadItem(url: url, movieName: movieName, status: .downloading, progress: -1, filePath: filePath, directory: directory, timeSpend: timeSpend)
-        downloadHistory.insert(newItem, at: 0)
-        return newItem
-    }
-
-    func updateDownloadItem(_ item: DownloadItem, status: DownloadItem.DownloadStatus, progress: Int = -1, filePath: URL? = nil, timeSpent: String = "") {
-        DispatchQueue.main.async {
-            if let index = self.downloadHistory.firstIndex(where: { $0.id == item.id }) {
-                let updatedItem = self.downloadHistory[index]
-                updatedItem.status = status
-                updatedItem.progress = progress
-                if let filePath = filePath {
-                    updatedItem.filePath = filePath
-                }
-                updatedItem.timeSpend = timeSpent
-                self.downloadHistory[index] = updatedItem
-            }
-        }
-    }
-    
-    func removeDownloadItem(_ item: DownloadItem) {
-        DispatchQueue.main.async {
-            withAnimation{
-                self.downloadHistory.removeAll { $0.id == item.id }
-            }
-        }
-    }
-    
-    func removeDownloadItemAndData(_ item: DownloadItem) {
-        if let path = item.filePath {
-            removeFile(at: path)
-            print("Remove cache 2")
-        } else {
-            print("File path is missing")
-        }
-        DispatchQueue.main.async {
-            withAnimation{
-                self.downloadHistory.removeAll { $0.id == item.id }
-            }
-        }
-    }
-    
-    func removeAllDownloadItems() {
-        DispatchQueue.main.async {
-            withAnimation{
-                self.downloadHistory.removeAll()
-            }
-        }
-    }
-    
-    func removeAllDownloadItemsAndData() {
-        for item in downloadHistory {
-            if let path = item.filePath {
-                removeFile(at: path)
-            }
-        }
-        DispatchQueue.main.async {
-            withAnimation{
-                self.downloadHistory.removeAll()
-            }
-        }
-    }
-    
-    func removeFile(at pathUrl: URL) {
-        let fileManager = FileManager.default
-        
-        do {
-            try fileManager.removeItem(at: pathUrl)
-            findCachedDataSize()
-        } catch {
-            print("Failed to delete file: \(error.localizedDescription)")
-            self.alertTitle = "Failed to delete file"
-            self.alertMessage = "Failed to delete file: \(error.localizedDescription)"
-            self.showAlert = true
-        }
-    }
-
-
-    func openInFinder(_ filePath: String, item: DownloadItem) {
-        guard FileManager.default.fileExists(atPath: filePath) else {
-            self.alertTitle = "File does not exist"
-            self.alertMessage = "File does not exist at the selected path."
-            self.showAlert = true
-            downloadHistory.removeAll { $0.id == item.id }
-            return
-        }
-        NSWorkspace.shared.selectFile(filePath, inFileViewerRootedAtPath: "")
-    }
-    
-    private func saveToUserDefaults() {
-        if let encoded = try? JSONEncoder().encode(downloadHistory) {
-            UserDefaults.standard.set(encoded, forKey: "downloadHistory")
-        }
-    }
-    
-    private func loadFromUserDefaults() {
-        if let savedHistory = UserDefaults.standard.data(forKey: "downloadHistory"),
-           let decodedHistory = try? JSONDecoder().decode([DownloadItem].self, from: savedHistory) {
-            downloadHistory = decodedHistory
-        }
-    }
-    
-    func cleanUpTemporaryFiles() {
-        let fileManager = FileManager.default
-        let tempDirectory = FileManager.default.temporaryDirectory.path()
-        
-        do {
-            let files = try fileManager.contentsOfDirectory(atPath: tempDirectory)
-            for file in files {
-                if file.hasSuffix(".ts") {
-                    let filePath = (tempDirectory as NSString).appendingPathComponent(file)
-                    try fileManager.removeItem(atPath: filePath)
-                }
-            }
-            
-            self.findCachedDataSize()
-        } catch {
-            print("Error cleaning up temporary files: \(error)")
-        }
-    }
-    
-    private var cancellables = Set<AnyCancellable>()
-    func downloadVideo(url: String, movieName: String, 
-                       directory: URL, numberOfThreads: Int,
-                       movieLength: Int) {
-        let urlParts = url.split(separator: ":seg-").map(String.init)
-        
-        guard urlParts.count == 2 else {
-            self.alertTitle = "Invalid URL"
-            self.alertMessage = "URL is not in the correct format"
-            self.showAlert = true
-            return
-        }
-        
-        let tempDirectory = FileManager.default.temporaryDirectory
-        let tempFileURL = tempDirectory.appendingPathComponent("\(self.isEnglish ? "[Eng] " : "")\(movieName).ts")
-        print(tempDirectory.path())
-        
-        var downloadItem = addDownloadItem(url: url, movieName: movieName, directory: directory.path, timeSpend: "", filePath: tempFileURL)
-        
-        print("Download item filepath", downloadItem.filePath  ?? "Missing file path")
-        
-        let finalFileURL = directory.appendingPathComponent("\(self.isEnglish ? "[Eng] " : "")\(movieName).ts")
-        
-        guard FileManager.default.isWritableFile(atPath: tempDirectory.path) else {
-            self.updateDownloadItem(downloadItem, status: .failed)
-            self.alertTitle = "No write permission"
-            self.alertMessage = "No write permission for the temporary directory. Please check your permissions."
-            self.showAlert = true
-            return
-        }
-        
-        updateDownloadItem(downloadItem, status: .downloading, filePath: tempFileURL)
-        
-        $downloadHistory
-            .sink { [weak self] _ in
-                guard let self = self else { return }
-                if let index = self.downloadHistory.firstIndex(where: { $0.id == downloadItem.id }) {
-                    downloadItem = self.downloadHistory[index]
-                }
-            }
-            .store(in: &cancellables)
-        
-        let urlBase = "\(urlParts[0]):seg-"
-        let urlEnding = "-v1-a1.ts"
-        let group = DispatchGroup()
-        var segmentsQueue = [(index: Int, data: Data)]()
-        let queueAccess = DispatchQueue(label: "queueAccess")
-        var errorAccured = false
-        
-        DispatchQueue.global(qos: .background).async {
-            var run = true
-            var start = 1
-            var end = numberOfThreads
-            let startDate = Date()
-            
-            while run {
-                for i in start...end {
-                    if downloadItem.status == .failed {
-                        DispatchQueue.main.async {
-                            self.findCachedDataSize()
-                            self.downloadHistory.removeAll { $0.id == downloadItem.id }
-                            self.removeFile(at: tempFileURL)
-                        }
-                        run = false
-                        return
-                    }
-                    guard let segmentUrl = URL(string: "\(urlBase)\(i)\(urlEnding)") else { return }
-                    group.enter()
-                    self.downloadSegment(url: segmentUrl, completion: { result, stop, error in
-                        defer { group.leave() }
-                        if let error = error {
-                            self.alertTitle = "Download Failed"
-                            self.alertMessage = "Failed to download " + movieName + "\n" + error.localizedDescription
-                            self.showAlert = true
-                            errorAccured = true
-                            run = false
-                            
-                            self.findCachedDataSize()
-                            return
-                        }
-                        if error == nil, !stop, let data = result {
-                            print("Downloaded segment \(i)")
-                            queueAccess.async {
-                                segmentsQueue.append((index: i, data: data))
-                                segmentsQueue.sort { $0.index < $1.index }
-                            }
-                        }
-                    })
-                }
-                
-                group.wait()
-                
-                queueAccess.sync {
-                    if !segmentsQueue.isEmpty {
-                        do {
-                            let joinedData = segmentsQueue
-                                .map(\.data)
-                                .reduce(Data(), +)
-                            
-                            if FileManager.default.fileExists(atPath: tempFileURL.path) {
-                                let fileHandle = try FileHandle(forWritingTo: tempFileURL)
-                                fileHandle.seekToEndOfFile()
-                                fileHandle.write(joinedData)
-                                fileHandle.closeFile()
-                            } else {
-                                try joinedData.write(to: tempFileURL, options: .atomic)
-                            }
-                            
-                            segmentsQueue.removeAll()
-                        } catch {
-                            print("An error occurred: \(error)")
-                        }
+        parallelism = defaults.object(forKey: "parallelism") as? Int ?? 4
+        maxConcurrent = defaults.object(forKey: "maxConcurrent") as? Int ?? 2
+        format = OutputFormat(rawValue: defaults.string(forKey: "outputFormat") ?? "") ?? .mp4
+        subtitles = defaults.object(forKey: "subtitles") as? Bool ?? true
+        seriesFolders = defaults.object(forKey: "seriesFolders") as? Bool ?? true
+        if let data = defaults.data(forKey: "downloadHistory"),
+           let saved = try? JSONDecoder().decode([DownloadItem].self, from: data) {
+            downloadHistory = saved.map { item in
+                var item = item
+                item.speed = nil; item.remainingSeconds = nil
+                if item.status == .downloading {
+                    if item.spec != nil {
+                        // Continue from the saved checkpoint instead of starting over.
+                        item.status = .queued
+                        item.stage = nil
                     } else {
-                        run = false
+                        item.status = .failed
+                        item.errorMessage = "Загрузка прервана завершением приложения. Начните её заново из карточки."
                     }
                 }
-                
-                start += numberOfThreads
-                end += numberOfThreads
-                
-                if movieLength != 0 {
-                    downloadItem.progress = Int(Double(start * 6) / Double(movieLength) * 100)
-                    self.updateDownloadItem(downloadItem, status: .downloading, progress: downloadItem.progress, filePath: tempFileURL)
-                }
+                return item
             }
-            
-            group.notify(queue: .main) {
+        }
+        Task { pump() }
+    }
+
+    var hasActive: Bool { downloadHistory.contains { $0.status == .queued || $0.status == .downloading } }
+    var hasPaused: Bool { downloadHistory.contains { $0.status == .paused } }
+
+    // MARK: Queue
+
+    func enqueue(_ specs: [DownloadSpec], catalog: MediaCatalog?, directory: URL) {
+        if let catalog { catalogs[catalog.pageURL] = catalog }
+        var position = (downloadHistory.compactMap(\.queuePosition).max() ?? 0) + 1
+        var items: [DownloadItem] = []
+        for var spec in specs {
+            spec.format = format; spec.subtitles = subtitles; spec.seriesFolders = seriesFolders
+            items.append(DownloadItem(spec: spec, directoryURL: directory, position: position))
+            position += 1
+        }
+        downloadHistory.insert(contentsOf: items, at: 0)
+        pump()
+    }
+
+    /// Starts queued jobs in queue order until the concurrency limit is reached.
+    private func pump() {
+        let free = max(0, maxConcurrent - jobs.count)
+        guard free > 0 else { return }
+        let next = downloadHistory.filter { $0.status == .queued && jobs[$0.id] == nil }
+            .sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
+        for item in next.prefix(free) { start(item.id) }
+    }
+
+    private func start(_ id: UUID) {
+        update(id) { $0.status = .downloading; $0.stage = "Подготовка…"; $0.errorMessage = nil; $0.note = nil }
+        meters[id] = TransferMeter()
+        jobs[id] = Task {
+            await run(id)
+            jobs[id] = nil
+            meters[id] = nil
+            lastUIUpdate[id] = nil
+            pump()
+        }
+    }
+
+    func pause(_ item: DownloadItem) {
+        if jobs[item.id] != nil { stopIntents[item.id] = .pause; jobs[item.id]?.cancel() }
+        else if item.status == .queued { update(item.id) { $0.status = .paused } }
+    }
+
+    /// Continues a paused/stopped/failed job from its checkpoint, or downloads a
+    /// completed video again after its file was deleted.
+    func resume(_ item: DownloadItem) {
+        let redownload = item.status == .completed && item.filePath == nil
+        guard item.spec != nil, redownload || [.paused, .failed, .cancelled].contains(item.status) else { return }
+        update(item.id) {
+            $0.status = .queued; $0.errorMessage = nil; $0.stage = nil
+            if redownload { $0.progress = 0; $0.resume = nil; $0.bytesDone = nil; $0.note = nil; $0.watched = nil }
+        }
+        pump()
+    }
+
+    func pauseAll() { for item in downloadHistory where item.status == .queued || item.status == .downloading { pause(item) } }
+    func resumeAll() { for item in downloadHistory where item.status == .paused { resume(item) } }
+
+    /// Stops a job and takes it out of the queue. Received data is kept so it can
+    /// be continued; deleting the record removes it.
+    func cancel(_ item: DownloadItem) {
+        if jobs[item.id] != nil { stopIntents[item.id] = .cancel; jobs[item.id]?.cancel(); return }
+        guard item.status == .queued || item.status == .paused else { return }
+        update(item.id) { $0.status = .cancelled; $0.stage = nil }
+    }
+
+    /// Queue order: lower position starts first.
+    func move(_ item: DownloadItem, by offset: Int) {
+        let queue = downloadHistory.filter { $0.status == .queued || $0.status == .paused }
+            .sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
+        guard let index = queue.firstIndex(where: { $0.id == item.id }), queue.indices.contains(index + offset) else { return }
+        let other = queue[index + offset]
+        let mine = item.queuePosition, theirs = other.queuePosition
+        update(item.id) { $0.queuePosition = theirs }
+        update(other.id) { $0.queuePosition = mine }
+    }
+
+    func moveToFront(_ item: DownloadItem) {
+        let first = downloadHistory.compactMap(\.queuePosition).min() ?? 0
+        update(item.id) { $0.queuePosition = first - 1 }
+    }
+
+    func queueIndex(_ item: DownloadItem) -> (index: Int, count: Int)? {
+        let queue = downloadHistory.filter { $0.status == .queued || $0.status == .paused }
+            .sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
+        return queue.firstIndex { $0.id == item.id }.map { ($0, queue.count) }
+    }
+
+    // MARK: Job
+
+    private func run(_ id: UUID) async {
+        guard let item = downloadHistory.first(where: { $0.id == id }), let spec = item.spec else { return }
+        let started = Date()
+        var root: URL?
+        var scoped = false
+        defer { if scoped { root?.stopAccessingSecurityScopedResource() } }
+        do {
+            let base = try directoryURL(of: item)
+            root = base
+            scoped = base.startAccessingSecurityScopedResource()
+            let location = spec.outputLocation
+            let folder = location.folders.reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let partial = folder.appendingPathComponent(item.partialName)
+            var source: PlaybackSource?
+            for attempt in 0..<2 {
                 do {
-                    if !errorAccured {
-                        if FileManager.default.fileExists(atPath: finalFileURL.path) {
-                            try FileManager.default.removeItem(at: finalFileURL)
-                        }
-                        try FileManager.default.moveItem(at: tempFileURL, to: finalFileURL)
-                        self.handleMergedData(at: finalFileURL, startDate: startDate, downloadItem: downloadItem)
-                    } else {
-                        
-                        DispatchQueue.main.async {
-                            self.removeFile(at: tempFileURL)
-                            self.updateDownloadItem(downloadItem, status: .failed)
-                        }
+                    setStage(id, "Получаем источник…")
+                    let catalog: MediaCatalog
+                    if attempt == 0, let cached = catalogs[spec.pageURL] { catalog = cached }
+                    else {
+                        catalog = try await provider.catalog(at: spec.pageURL)
+                        catalogs[spec.pageURL] = catalog
                     }
-                } catch {
-                    print("Failed to move file to final directory: \(error)")
-                    self.findCachedDataSize()
-                    DispatchQueue.main.async {
-                        self.updateDownloadItem(downloadItem, status: .failed)
+                    // Resolve just before downloading: CDN tokens from the preview can expire.
+                    let resolved = try await provider.source(catalog: catalog, voice: spec.voice(in: catalog))
+                    guard let quality = resolved.quality(closestTo: spec.qualityHeight) else {
+                        throw MediaFailure("Плеер не вернул ни одного качества.")
                     }
+                    setStage(id, nil)
+                    let resume = downloadHistory.first { $0.id == id }?.resume
+                    try await downloader.download(quality: quality, referer: resolved.referer, partial: partial,
+                                                  resume: resume, parallelism: parallelism) { [weak self] progress in
+                        Task { @MainActor in self?.record(id, progress) }
+                    }
+                    source = resolved
+                    break
+                } catch let status as HTTPStatusFailure where attempt == 0 && [403, 410].contains(status.code) {
+                    // Refresh the card once; identical segments continue from the checkpoint.
+                    catalogs[spec.pageURL] = nil
+                    continue
                 }
             }
-        }
-    }
-
-    private func handleMergedData(at fileUrl: URL, startDate: Date, downloadItem: DownloadItem) {
-        let endTime = Date()
-        let timeInterval = endTime.timeIntervalSince(startDate)
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = [.hour, .minute, .second]
-        formatter.unitsStyle = .positional
-        formatter.zeroFormattingBehavior = .pad
-        let timeSpent = formatter.string(from: timeInterval) ?? "00:00:00"
-
-        DispatchQueue.main.async {
-            self.updateDownloadItem(downloadItem, status: .completed, filePath: fileUrl, timeSpent: timeSpent)
-            
-            self.showNotification(title: downloadItem.movieName, subtitle: "Download completed")
-            
-            print("Download completed and merged.")
-        }
-    }
-
-    private func downloadSegment(url: URL, retryCount: Int = 2, completion: @escaping (Data?, Bool, Error?) -> Void) {
-        URLSession.shared.dataTask(with: url) { data, response, error in
-            if let error = error {
-                print("DEBUG URL: \(url)")
-                print(error.localizedDescription)
-                if retryCount > 1 {
-                    self.downloadSegment(url: url, retryCount: retryCount - 1, completion: completion)
-                } else {
-                    completion(nil, false, error)
-                }
-                return
+            guard let source else { throw MediaFailure("Не удалось получить видео.") }
+            let output = try await finish(id, spec: spec, partial: partial, folder: folder, name: location.name)
+            if spec.subtitles, !source.subtitles.isEmpty {
+                setStage(id, "Загружаем субтитры…")
+                if let failure = await saveSubtitles(source, beside: output) { update(id) { $0.note = failure } }
             }
-
-            guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 404 else {
-                completion(nil, true, nil)
-                return
+            update(id) {
+                $0.status = .completed; $0.progress = 100; $0.filePath = output; $0.resume = nil
+                $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil
+                $0.timeSpend = Self.elapsed(Date().timeIntervalSince(started))
             }
-
-            completion(data, false, nil)
-        }.resume()
-    }
-    
-    func showNotification(title: String, subtitle: String) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.subtitle = subtitle
-        content.sound = UNNotificationSound.default
-
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-
-        UNUserNotificationCenter.current().add(request) { error in
-            if let error = error {
-                print("Error sending notification: \(error.localizedDescription)")
+            notify(title: spec.displayName)
+        } catch {
+            let intent = stopIntents.removeValue(forKey: id)
+            let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+            if intent == .pause && cancelled {
+                update(id) { $0.status = .paused; $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil }
+            } else if cancelled {
+                update(id) { $0.status = .cancelled; $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil }
             } else {
-                print("Notification sent successfully")
+                // The partial stays: «Повторить» continues from the checkpoint.
+                update(id) {
+                    $0.status = .failed; $0.errorMessage = error.localizedDescription
+                    $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil
+                }
             }
         }
     }
-    
-    func askNotificationPermission() async {
-        let center = UNUserNotificationCenter.current()
-        let settings = await center.notificationSettings()
-        
-        if settings.authorizationStatus == .authorized {
-            print("Notification permission already granted")
+
+    /// Publishes the finished partial, remuxed to MP4 when requested. A remux
+    /// failure keeps the complete MPEG-TS instead of losing the download.
+    private func finish(_ id: UUID, spec: DownloadSpec, partial: URL, folder: URL, name: String) async throws -> URL {
+        guard spec.format == .mp4 else {
+            return try HLSDownloader.publish(partial, directory: folder, name: name)
+        }
+        setStage(id, "Конвертация в MP4…")
+        let converted = folder.appendingPathComponent(".rezkaload-\(id.uuidString).mp4")
+        do {
+            try await MP4Remuxer.remux(partial, to: converted) { [weak self] value in
+                Task { @MainActor in self?.setStage(id, "Конвертация в MP4… \(Int(value * 100))%") }
+            }
+            let output = try HLSDownloader.publish(converted, directory: folder, name: name, extension: "mp4")
+            try? FileManager.default.removeItem(at: partial)
+            return output
+        } catch is CancellationError {
+            try? FileManager.default.removeItem(at: converted)
+            throw CancellationError()
+        } catch {
+            try? FileManager.default.removeItem(at: converted)
+            let output = try HLSDownloader.publish(partial, directory: folder, name: name)
+            update(id) { $0.note = "MP4 не создан (\(error.localizedDescription)). Сохранено как .ts." }
+            return output
+        }
+    }
+
+    /// Saves SRT files beside the video; returns a warning instead of failing the video.
+    private func saveSubtitles(_ source: PlaybackSource, beside video: URL) async -> String? {
+        let base = video.deletingPathExtension()
+        var failed: [String] = []
+        for track in source.subtitles {
+            do {
+                let document = try await provider.http.document(track.url, referer: source.referer)
+                let text = Subtitles.srt(fromVTT: document.text)
+                guard !text.isEmpty else { throw MediaFailure("пустой файл") }
+                // Hidden like dotfiles so the folder shows only videos.
+                let target = base.deletingLastPathComponent()
+                    .appendingPathComponent(".\(base.lastPathComponent).\(track.code).srt")
+                try Data(text.utf8).write(to: target, options: .withoutOverwriting)
+            } catch { failed.append(track.label) }
+        }
+        return failed.isEmpty ? nil : "Не сохранены субтитры: \(failed.joined(separator: ", "))."
+    }
+
+    private func record(_ id: UUID, _ progress: DownloadProgress) {
+        guard let index = downloadHistory.firstIndex(where: { $0.id == id }),
+              downloadHistory[index].status == .downloading,
+              progress.resume.segmentsDone >= downloadHistory[index].resume?.segmentsDone ?? 0 || downloadHistory[index].resume?.fingerprint != progress.resume.fingerprint
+        else { return }
+        meters[id]?.add(bytes: progress.bytesDone, at: Date().timeIntervalSinceReferenceDate)
+        let estimate = progress.estimatedBytes
+        let remaining = meters[id]?.remainingSeconds(total: estimate, done: progress.bytesDone)
+        let speed = meters[id]?.speed
+        // Persist every checkpoint, but repaint at most twice a second.
+        let now = Date()
+        let repaint = now.timeIntervalSince(lastUIUpdate[id] ?? .distantPast) > 0.5 || progress.segmentsDone == progress.segmentCount
+        if repaint { lastUIUpdate[id] = now }
+        update(id) {
+            $0.resume = progress.resume
+            if repaint {
+                $0.progress = Int(progress.fraction * 100)
+                $0.bytesDone = progress.bytesDone
+                $0.estimatedBytes = estimate
+                $0.speed = speed
+                $0.remainingSeconds = remaining
+            }
+        }
+    }
+
+    // MARK: History
+
+    func remove(_ item: DownloadItem, deleteData: Bool = false) {
+        if jobs[item.id] != nil {
+            cancel(item)
+            // Wait for the job's file handles/temporary data to close before deletion.
             return
         }
-        do {
-            try await center.requestAuthorization(options: [.alert, .sound, .badge])
-        } catch {
-            print(error.localizedDescription)
+        deletePartial(item)
+        if deleteData {
+            do { try trashVideo(item) } catch { present(error); return }
+        }
+        downloadHistory.removeAll { $0.id == item.id }
+    }
+
+    /// Moves the video and its subtitles to the Trash; the record stays.
+    func deleteFile(_ item: DownloadItem) {
+        do { try trashVideo(item) } catch { present(error); return }
+        update(item.id) { $0.filePath = nil; $0.watched = nil; $0.note = nil }
+    }
+
+    func setWatched(_ item: DownloadItem, _ watched: Bool) { update(item.id) { $0.watched = watched ? true : nil } }
+
+    func play(_ item: DownloadItem) {
+        guard let file = item.filePath, FileManager.default.fileExists(atPath: file.path) else {
+            present(MediaFailure("Файл не найден: возможно, он перемещён или удалён.")); return
+        }
+        NSWorkspace.shared.open(file)
+    }
+
+    private func trashVideo(_ item: DownloadItem) throws {
+        guard let file = item.filePath else { return }
+        let directory = try directoryURL(of: item)
+        let scoped = directory.startAccessingSecurityScopedResource()
+        defer { if scoped { directory.stopAccessingSecurityScopedResource() } }
+        let manager = FileManager.default
+        let folder = file.deletingLastPathComponent()
+        let prefix = file.deletingPathExtension().lastPathComponent + "."
+        // Sidecars saved by this app: `.<name>.<language>.srt` (older: visible `<name>.<language>.srt`).
+        let subtitles = ((try? manager.contentsOfDirectory(atPath: folder.path)) ?? [])
+            .filter { ($0.hasPrefix(prefix) || $0.hasPrefix("." + prefix)) && $0.lowercased().hasSuffix(".srt") }
+            .map { folder.appendingPathComponent($0) }
+        for url in [file] + subtitles where manager.fileExists(atPath: url.path) {
+            try manager.trashItem(at: url, resultingItemURL: nil)
         }
     }
-    
-    func updateAllDownloadingToFailed() {
-        for index in self.downloadHistory.indices {
-            if self.downloadHistory[index].status == .downloading {
-                DispatchQueue.main.async {
-                    self.updateDownloadItem(self.downloadHistory[index], status: .failed)
-                }
-                if let filePath = self.downloadHistory[index].filePath {
-                    self.removeFile(at: filePath)
-                }
-            }
+
+    func clearHistory() {
+        for item in downloadHistory where !item.status.isActive { deletePartial(item) }
+        downloadHistory.removeAll { !$0.status.isActive }
+    }
+
+    func openInFinder(_ item: DownloadItem) {
+        guard let file = item.filePath else { return }
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            present(MediaFailure("Файл не найден: возможно, он перемещён или удалён.")); return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([file])
+    }
+
+    func askNotificationPermission() async {
+        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+    }
+
+    private func directoryURL(of item: DownloadItem) throws -> URL {
+        guard let bookmark = item.directoryBookmark else { return URL(fileURLWithPath: item.directory, isDirectory: true) }
+        var stale = false
+        return try URL(resolvingBookmarkData: bookmark, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale)
+    }
+
+    private func deletePartial(_ item: DownloadItem) {
+        guard let spec = item.spec, item.status != .completed, let base = try? directoryURL(of: item) else { return }
+        let scoped = base.startAccessingSecurityScopedResource()
+        defer { if scoped { base.stopAccessingSecurityScopedResource() } }
+        let folder = spec.outputLocation.folders.reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent(item.partialName))
+    }
+
+    private func update(_ id: UUID, change: (inout DownloadItem) -> Void) {
+        guard let index = downloadHistory.firstIndex(where: { $0.id == id }) else { return }
+        change(&downloadHistory[index])
+    }
+    private func setStage(_ id: UUID, _ stage: String?) {
+        update(id) { item in
+            guard item.status == .downloading else { return }
+            item.stage = stage
         }
     }
-    
-    func findCachedDataSize() {
-        let fileManager = FileManager.default
-        let tempDirectory = FileManager.default.temporaryDirectory.path()
-        var size: Double = 0
-        do {
-            let files = try fileManager.contentsOfDirectory(atPath: tempDirectory)
-            for file in files {
-                if file.hasSuffix(".ts") {
-                    let filePath = (tempDirectory as NSString).appendingPathComponent(file)
-                    let attributes = try fileManager.attributesOfItem(atPath: filePath)
-                    if let fileSize = attributes[FileAttributeKey.size] as? Double {
-                        size += fileSize
-                    }
-                }
-            }
-        } catch {
-            print("Error finding cached data size: \(error)")
+    private func saveHistory() {
+        if let data = try? JSONEncoder().encode(downloadHistory) {
+            defaults.set(data, forKey: "downloadHistory")
         }
-        cacheSize = ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+    }
+    private func present(_ error: Error) { alertMessage = error.localizedDescription; showAlert = true }
+    private func notify(title: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title; content.body = "Загрузка завершена"; content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+    private static func elapsed(_ interval: TimeInterval) -> String {
+        let seconds = Int(interval)
+        return seconds >= 3600 ? String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+            : String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 }

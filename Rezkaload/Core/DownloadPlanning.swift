@@ -1,0 +1,134 @@
+import Foundation
+
+enum OutputFormat: String, Codable, CaseIterable, Sendable {
+    case mp4, ts
+    var label: String { self == .mp4 ? "MP4" : "MPEG-TS" }
+}
+
+/// Everything needed to start a job again after a pause or an app restart.
+/// Voices and folders are stored by title: catalog ids and CDN tokens are not durable.
+struct DownloadSpec: Codable, Hashable, Sendable {
+    var pageURL: URL
+    var title: String
+    var year: String
+    var folderTitles: [String]
+    var voiceTitle: String?
+    var qualityHeight: Int
+    var format: OutputFormat = .mp4
+    var subtitles = true
+    var seriesFolders = true
+
+    var displayName: String {
+        ([title + (year.isEmpty ? "" : " (\(year))")] + folderTitles
+         + [voiceTitle, qualityHeight > 0 ? "\(qualityHeight)p" : nil].compactMap { $0 })
+            .joined(separator: " — ")
+    }
+
+    /// "S01E03" for a season/episode path, "E03" for an episode-only path.
+    var episodeCode: String? {
+        let numbers = folderTitles.map { HTML.first("(\\d+)", in: $0).flatMap { Int($0) } }
+        guard !numbers.isEmpty, numbers.allSatisfy({ $0 != nil }) else { return nil }
+        let values = numbers.compactMap { $0 }
+        if values.count == 1 { return String(format: "E%02d", values[0]) }
+        return String(format: "S%02dE%02d", values[values.count - 2], values[values.count - 1])
+    }
+
+    /// Subfolders below the chosen directory and the file name without extension,
+    /// e.g. `Игра престолов/Сезон 01/S01E01`.
+    var outputLocation: (folders: [String], name: String) {
+        guard seriesFolders, let code = episodeCode else { return ([], displayName.safeFilename) }
+        var folders = [title.safeFilename]
+        if folderTitles.count >= 2, let season = HTML.first("(\\d+)", in: folderTitles[folderTitles.count - 2]).flatMap({ Int($0) }) {
+            folders.append(String(format: "Сезон %02d", season))
+        }
+        return (folders, code)
+    }
+
+    /// Finds the voice for this spec in a freshly loaded catalog.
+    func voice(in catalog: MediaCatalog) throws -> CatalogNode? {
+        guard catalog.directURL == nil else { return nil }
+        var nodes = catalog.nodes
+        for title in folderTitles {
+            guard let folder = nodes.first(where: { $0.isFolder && $0.title == title }) else {
+                throw MediaFailure("«\(title)» больше нет в плеере.")
+            }
+            nodes = folder.folder ?? []
+        }
+        let voices = nodes.filter { !$0.isFolder }
+        guard let voice = voices.first(where: { $0.title == voiceTitle }) ?? (voiceTitle == nil ? voices.first : nil) else {
+            throw MediaFailure("Озвучка «\(voiceTitle ?? "")» недоступна для этой серии.")
+        }
+        return voice
+    }
+}
+
+struct ResumeState: Codable, Equatable, Sendable {
+    /// Identifies the exact segment list; a different list restarts from zero.
+    var fingerprint: String
+    var segmentsDone: Int
+    var bytesDone: Int64
+}
+
+struct DownloadProgress: Sendable {
+    let segmentsDone: Int
+    let segmentCount: Int
+    let bytesDone: Int64
+    let durationDone: Double
+    let totalDuration: Double
+    let resume: ResumeState
+    var fraction: Double { totalDuration > 0 ? min(1, durationDone / totalDuration) : 0 }
+    /// Extrapolated from the average bitrate of the part already on disk.
+    var estimatedBytes: Int64? {
+        guard durationDone > 0, bytesDone > 0 else { return nil }
+        return Int64(Double(bytesDone) / durationDone * totalDuration)
+    }
+}
+
+/// Speed over a sliding window, so a burst or a stall does not dominate.
+struct TransferMeter: Sendable {
+    private var samples: [(time: TimeInterval, bytes: Int64)] = []
+    let window: TimeInterval
+
+    init(window: TimeInterval = 15) { self.window = window }
+
+    mutating func add(bytes: Int64, at time: TimeInterval) {
+        samples.append((time, bytes))
+        while let first = samples.first, samples.count > 2, time - first.time > window { samples.removeFirst() }
+    }
+
+    var speed: Double? {
+        guard let first = samples.first, let last = samples.last, last.time - first.time >= 1, last.bytes >= first.bytes else { return nil }
+        return Double(last.bytes - first.bytes) / (last.time - first.time)
+    }
+
+    func remainingSeconds(total: Int64?, done: Int64) -> Double? {
+        guard let total, let speed, speed > 0 else { return nil }
+        return Double(max(0, total - done)) / speed
+    }
+}
+
+extension MediaPlaylist {
+    /// Durations and file names only: query strings and path tokens change on refresh.
+    var fingerprint: String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for segment in segments {
+            for byte in "\(segment.url.lastPathComponent)|\(segment.duration);".utf8 {
+                hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3
+            }
+        }
+        return "\(segments.count)-\(String(hash, radix: 16))"
+    }
+}
+
+/// Paths to every folder that directly contains voices, e.g. [Сезон 1, Серия 3].
+enum CatalogTree {
+    static func episodePaths(_ nodes: [CatalogNode], prefix: [CatalogNode] = []) -> [[CatalogNode]] {
+        var result: [[CatalogNode]] = []
+        for node in nodes {
+            guard let children = node.folder else { continue }
+            if children.contains(where: { !$0.isFolder }) { result.append(prefix + [node]) }
+            result += episodePaths(children, prefix: prefix + [node])
+        }
+        return result
+    }
+}
