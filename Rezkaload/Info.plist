@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>SUFeedURL</key>
-	<string>https://github.com/almatkai/Rezkaload/releases/latest/download/appcast.xml</string>
+	<string>https://github.com/almatkai/Rezkaload-updates/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>f+wBFipFQSD2A8Tx8ZXhUlBRoxKo+JfGWor3PRbvQkA=</string>
 	<key>SURequireSignedFeed</key>
