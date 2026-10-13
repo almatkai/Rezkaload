@@ -24,6 +24,7 @@ final class DownloadViewModel: ObservableObject {
     private var meters: [UUID: TransferMeter] = [:]
     private var lastUIUpdate: [UUID: Date] = [:]
     private var catalogs: [URL: MediaCatalog] = [:]
+    private var preparingForAppUpdate = false
     private let provider = CinemarProvider()
     private let downloader = HLSDownloader()
 
@@ -74,6 +75,7 @@ final class DownloadViewModel: ObservableObject {
 
     /// Starts queued jobs in queue order until the concurrency limit is reached.
     private func pump() {
+        guard !preparingForAppUpdate else { return }
         let free = max(0, maxConcurrent - jobs.count)
         guard free > 0 else { return }
         let next = downloadHistory.filter { $0.status == .queued && jobs[$0.id] == nil }
@@ -112,6 +114,33 @@ final class DownloadViewModel: ObservableObject {
 
     func pauseAll() { for item in downloadHistory where item.status == .queued || item.status == .downloading { pause(item) } }
     func resumeAll() { for item in downloadHistory where item.status == .paused { resume(item) } }
+
+    /// Called only when the user commits to installing an app update. Stops the
+    /// queue, drains writers/requests, and persists resume checkpoints before
+    /// Sparkle is allowed to terminate this process. Partial files are not deleted.
+    func prepareForAppUpdate() async {
+        if preparingForAppUpdate {
+            for task in Array(jobs.values) { await task.value }
+            return
+        }
+        preparingForAppUpdate = true
+        let plan = UpdateRestartPlan(items: downloadHistory)
+        let running = Array(jobs.values)
+        pauseAll()
+        for task in running { await task.value }
+        downloadHistory = downloadHistory.map(plan.restored)
+        saveHistory()
+        // This is a termination barrier, not periodic preferences flushing.
+        defaults.synchronize()
+    }
+
+    /// If installation/authorization is cancelled, restart only the jobs that
+    /// were active before the update; previously paused jobs remain paused.
+    func cancelAppUpdatePreparation() {
+        guard preparingForAppUpdate else { return }
+        preparingForAppUpdate = false
+        pump()
+    }
 
     /// Stops a job and takes it out of the queue. Received data is kept so it can
     /// be continued; deleting the record removes it.
@@ -220,6 +249,7 @@ final class DownloadViewModel: ObservableObject {
     /// Publishes the finished partial, remuxed to MP4 when requested. A remux
     /// failure keeps the complete MPEG-TS instead of losing the download.
     private func finish(_ id: UUID, spec: DownloadSpec, partial: URL, folder: URL, name: String) async throws -> URL {
+        try Task.checkCancellation()
         guard spec.format == .mp4 else {
             return try HLSDownloader.publish(partial, directory: folder, name: name)
         }
@@ -229,6 +259,7 @@ final class DownloadViewModel: ObservableObject {
             try await MP4Remuxer.remux(partial, to: converted) { [weak self] value in
                 Task { @MainActor in self?.setStage(id, "Конвертация в MP4… \(Int(value * 100))%") }
             }
+            try Task.checkCancellation()
             let output = try HLSDownloader.publish(converted, directory: folder, name: name, extension: "mp4")
             try? FileManager.default.removeItem(at: partial)
             return output
@@ -237,6 +268,7 @@ final class DownloadViewModel: ObservableObject {
             throw CancellationError()
         } catch {
             try? FileManager.default.removeItem(at: converted)
+            try Task.checkCancellation()
             let output = try HLSDownloader.publish(partial, directory: folder, name: name)
             update(id) { $0.note = "MP4 не создан (\(error.localizedDescription)). Сохранено как .ts." }
             return output
