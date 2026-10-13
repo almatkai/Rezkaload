@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local HTTP fixtures for integration tests. No connection to a movie site."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import time
 
 
@@ -16,10 +17,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Location', '/cdn/master.m3u8')
             self.end_headers()
             return
-        if path == '/cdn/master.m3u8':
+        if path == '/sample.m3u8':
+            body = b'#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n/sample.ts\n#EXT-X-ENDLIST\n'
+        elif path == '/sample.ts':
+            body = (Path(__file__).resolve().parent.parent / 'Tests/RezkaloadCoreTests/Fixtures/sample.ts').read_bytes()
+        elif path == '/cdn/master.m3u8':
             body = b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=42,RESOLUTION=1280x720\n./media-v1-a4.m3u8\n'
-        elif path in ['/cdn/media-v1-a4.m3u8', '/failure.m3u8', '/invalid.m3u8', '/cancel.m3u8', '/partial.m3u8']:
-            second = '/missing.ts' if path == '/failure.m3u8' else '/html.ts' if path == '/invalid.m3u8' else '/partial.ts' if path == '/partial.m3u8' else '/second-v1-a4.ts'
+        elif path in ['/cdn/media-v1-a4.m3u8', '/failure.m3u8', '/invalid.m3u8', '/cancel.m3u8', '/partial.m3u8', '/delete-active.m3u8']:
+            second = '/missing.ts' if path == '/failure.m3u8' else '/html.ts' if path == '/invalid.m3u8' else '/partial.ts' if path == '/partial.m3u8' else '/slow.ts' if path == '/delete-active.m3u8' else '/second-v1-a4.ts'
             first = '/slow.ts' if path == '/cancel.m3u8' else '/first-v1-a4.ts'
             body = f'#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n{first}\n#EXTINF:1.25,\n{second}\n#EXT-X-ENDLIST\n'.encode()
         elif path == '/missing.ts':
