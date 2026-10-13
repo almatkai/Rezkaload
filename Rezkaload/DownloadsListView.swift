@@ -22,16 +22,20 @@ struct DownloadsList: View {
                 }
             }
         }
-        .confirmationDialog(deletion?.removeRecord == true ? "Удалить запись и видео?" : "Удалить файл видео?",
+        .confirmationDialog(deletion?.item.status != .completed ? "Удалить незавершённую загрузку?"
+                            : deletion?.removeRecord == true ? "Удалить запись и видео?" : "Удалить файл видео?",
                             isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
                             titleVisibility: .visible, presenting: deletion) { pending in
-            Button(pending.removeRecord ? "Удалить запись и видео" : "Удалить файл", role: .destructive) {
+            Button(pending.item.status != .completed ? "Удалить загрузку и части"
+                   : pending.removeRecord ? "Удалить запись и видео" : "Удалить файл", role: .destructive) {
                 if pending.removeRecord { downloadVM.remove(pending.item, deleteData: true) }
                 else { downloadVM.deleteFile(pending.item) }
             }
             Button("Отмена", role: .cancel) {}
         } message: { pending in
-            Text(pending.removeRecord ? "Видео и его субтитры будут перемещены в Корзину, запись исчезнет из списка."
+            Text(pending.item.status != .completed
+                 ? "Скачивание остановится. Все полученные части и временные файлы этой загрузки будут удалены, запись исчезнет из списка. Для повторной загрузки нужно снова открыть карточку."
+                 : pending.removeRecord ? "Видео и его субтитры будут перемещены в Корзину, запись исчезнет из списка."
                  : "Видео и его субтитры будут перемещены в Корзину. Запись останется — видео можно скачать снова.")
         }
     }
@@ -44,14 +48,14 @@ struct DownloadsList: View {
                 Button { downloadVM.pauseAll() } label: { Image(systemName: "pause.fill") }.help("Приостановить все")
             }
             if downloadVM.hasPaused {
-                Button { downloadVM.resumeAll() } label: { Image(systemName: "play.fill") }.help("Продолжить все")
+                Button { downloadVM.resumeAll() } label: { Image(systemName: "arrow.down.to.line") }.help("Продолжить все загрузки")
             }
             Menu {
                 Button("Очистить историю") { downloadVM.clearHistory() }
                     .disabled(!downloadVM.downloadHistory.contains { !$0.status.isActive })
             } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton).fixedSize()
-                .help("Очистка удаляет завершённые и отменённые записи; видео на диске не удаляются")
+                .help("Удаляет неактивные записи и их незавершённые части; готовые видео на диске остаются")
         }
         .buttonStyle(.borderless)
     }
@@ -81,30 +85,33 @@ private struct DownloadRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             statusIcon.frame(width: 18).padding(.top, 2)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(item.movieName).font(.callout.weight(.medium)).lineLimit(compact ? 2 : nil)
-                    .foregroundStyle(watched ? .secondary : .primary)
-                    .help(item.movieName)
-                Text(statusLine).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(2)
-                if item.status == .downloading || (item.status != .completed && item.progress > 0 && item.resume != nil) {
-                    ProgressView(value: Double(min(100, max(0, item.progress))), total: 100)
-                        .controlSize(.small).tint(item.status == .downloading ? .accentColor : .secondary)
-                }
-                if let message = item.errorMessage {
-                    Text(message).font(.caption).foregroundStyle(.orange).lineLimit(3).textSelection(.enabled)
-                }
-                if let note = item.note {
-                    Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                }
+            AdaptiveDownloadRowLayout {
+                details
                 controls
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity)
         }
         .padding(compact ? 6 : 12)
         .background(compact ? Color.clear : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { if hasFile { downloadVM.play(item) } }
         .contextMenu { actions }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(item.movieName).font(.callout.weight(.medium)).lineLimit(compact ? 2 : nil)
+                .foregroundStyle(watched ? .secondary : .primary).help(item.movieName)
+            Text(statusLine).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(2)
+            if item.status == .downloading || (item.status != .completed && item.progress > 0 && item.resume != nil) {
+                ProgressView(value: Double(min(100, max(0, item.progress))), total: 100)
+                    .controlSize(.small).tint(item.status == .downloading ? .accentColor : .secondary)
+            }
+            if let message = item.errorMessage {
+                Text(message).font(.caption).foregroundStyle(.orange).lineLimit(3).textSelection(.enabled)
+            }
+            if let note = item.note { Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder private var statusIcon: some View {
@@ -126,35 +133,49 @@ private struct DownloadRow: View {
         }
     }
 
-    /// The one or two actions that matter for the current state; the rest is in «…».
+    /// Primary actions and explicit cleanup; secondary actions remain in «…».
     @ViewBuilder private var controls: some View {
         HStack(spacing: 6) {
-            switch item.status {
-            case .downloading:
-                Button { downloadVM.pause(item) } label: { Label("Пауза", systemImage: "pause.fill") }
-                Button { downloadVM.cancel(item) } label: { Label("Остановить", systemImage: "stop.fill") }
-            case .queued:
-                Button { downloadVM.pause(item) } label: { Label("Пауза", systemImage: "pause.fill") }
-                queueButtons
-            case .paused, .cancelled:
-                Button { downloadVM.resume(item) } label: { Label("Продолжить скачивание", systemImage: "play.fill") }
-                    .disabled(item.spec == nil)
-                if item.status == .paused { queueButtons }
-            case .failed:
-                if item.spec != nil {
-                    Button { downloadVM.resume(item) } label: { Label("Попробовать снова", systemImage: "arrow.clockwise") }
+            if downloadVM.removingIDs.contains(item.id) {
+                ProgressView().controlSize(.mini)
+                Text("Удаляем…").foregroundStyle(.secondary)
+            } else {
+                primaryActions
+                if item.status != .completed {
+                    Button(role: .destructive) { requestDeletion(true) } label: { Label("Удалить", systemImage: "trash") }
+                        .help("Остановить загрузку и удалить все её временные данные")
                 }
-            case .completed:
-                if hasFile {
-                    Button { downloadVM.play(item) } label: { Label("Смотреть", systemImage: "play.fill") }
-                    Button { downloadVM.openInFinder(item) } label: { Label("В Finder", systemImage: "folder") }
-                } else if item.spec != nil {
-                    Button { downloadVM.resume(item) } label: { Label("Скачать снова", systemImage: "arrow.down.to.line") }
-                }
+                menu
             }
-            menu
         }
         .buttonStyle(.bordered).controlSize(.small).labelStyle(.titleAndIcon)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder private var primaryActions: some View {
+        switch item.status {
+        case .downloading:
+            Button { downloadVM.pause(item) } label: { Label("Пауза", systemImage: "pause.fill") }
+            Button { downloadVM.cancel(item) } label: { Label("Остановить", systemImage: "stop.fill") }
+        case .queued:
+            Button { downloadVM.pause(item) } label: { Label("Пауза", systemImage: "pause.fill") }
+            queueButtons
+        case .paused, .cancelled:
+            Button { downloadVM.resume(item) } label: { Label("Продолжить скачивание", systemImage: "arrow.down.to.line") }
+                .disabled(item.spec == nil)
+            if item.status == .paused { queueButtons }
+        case .failed:
+            if item.spec != nil {
+                Button { downloadVM.resume(item) } label: { Label("Попробовать снова", systemImage: "arrow.clockwise") }
+            }
+        case .completed:
+            if hasFile {
+                Button { downloadVM.play(item) } label: { Label("Смотреть", systemImage: "play.fill") }
+                Button { downloadVM.openInFinder(item) } label: { Label("В Finder", systemImage: "folder") }
+            } else if item.spec != nil {
+                Button { downloadVM.resume(item) } label: { Label("Скачать снова", systemImage: "arrow.down.to.line") }
+            }
+        }
     }
 
     @ViewBuilder private var queueButtons: some View {
@@ -189,12 +210,13 @@ private struct DownloadRow: View {
         if hasFile {
             Button("Удалить файл видео…", role: .destructive) { requestDeletion(false) }
         }
-        if item.status != .downloading {
-            Button("Удалить запись") { downloadVM.remove(item) }
-                .help(item.resume != nil ? "Незавершённая часть тоже удаляется" : "Видео на диске остаётся")
-            if hasFile {
-                Button("Удалить запись и видео…", role: .destructive) { requestDeletion(true) }
-            }
+        if item.status != .completed {
+            Button("Удалить загрузку и части…", role: .destructive) { requestDeletion(true) }
+                .disabled(downloadVM.removingIDs.contains(item.id))
+        } else {
+            Button("Удалить запись") { downloadVM.remove(item) }.help("Готовое видео на диске остаётся")
+                .disabled(downloadVM.removingIDs.contains(item.id))
+            if hasFile { Button("Удалить запись и видео…", role: .destructive) { requestDeletion(true) } }
         }
     }
 
@@ -228,5 +250,40 @@ private struct DownloadRow: View {
         let minutes = Int((seconds / 60).rounded(.up))
         if minutes < 1 { return "меньше минуты" }
         return minutes < 60 ? "~\(minutes) мин" : "~\(minutes / 60) ч \(minutes % 60) мин"
+    }
+}
+
+/// Keeps actions at the trailing edge when they fit, while reserving useful
+/// title space. In a narrow sidebar the exact same controls move below the text.
+private struct AdaptiveDownloadRowLayout: Layout {
+    private let gap: CGFloat = 12
+    private let minimumTextWidth: CGFloat = 320
+
+    private func metrics(width: CGFloat, subviews: Subviews) -> (text: CGSize, actions: CGSize, inline: Bool) {
+        let actions = subviews[1].sizeThatFits(.unspecified)
+        let inline = width >= minimumTextWidth + gap + actions.width
+        let textWidth = inline ? width - actions.width - gap : width
+        let text = subviews[0].sizeThatFits(ProposedViewSize(width: textWidth, height: nil))
+        return (text, actions, inline)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else { return .zero }
+        let width = proposal.width ?? 640
+        let value = metrics(width: width, subviews: subviews)
+        return CGSize(width: width, height: value.inline ? max(value.text.height, value.actions.height)
+                      : value.text.height + 8 + value.actions.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let value = metrics(width: bounds.width, subviews: subviews)
+        let textWidth = value.inline ? bounds.width - value.actions.width - gap : bounds.width
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.minY), anchor: .topLeading,
+                          proposal: ProposedViewSize(width: textWidth, height: value.text.height))
+        let x = value.inline ? bounds.maxX - value.actions.width : bounds.minX
+        let y = value.inline ? bounds.midY - value.actions.height / 2 : bounds.minY + value.text.height + 8
+        subviews[1].place(at: CGPoint(x: x, y: y), anchor: .topLeading,
+                          proposal: ProposedViewSize(value.actions))
     }
 }

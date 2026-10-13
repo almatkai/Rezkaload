@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000010 /* DownloadCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000010; };
 		A10000000000000000000001 /* MediaModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001; };
 		A10000000000000000000002 /* HTTPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002; };
 		A10000000000000000000003 /* CinemarProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003; };
@@ -26,6 +27,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A20000000000000000000010 /* DownloadCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadCache.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* MediaModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaModels.swift; sourceTree = "<group>"; };
 		A20000000000000000000002 /* HTTPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTTPClient.swift; sourceTree = "<group>"; };
 		A20000000000000000000003 /* CinemarProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CinemarProvider.swift; sourceTree = "<group>"; };
@@ -66,6 +68,7 @@
 				A20000000000000000000003 /* CinemarProvider.swift */,
 				A20000000000000000000004 /* HLSDownloader.swift */,
 				A20000000000000000000006 /* DownloadPlanning.swift */,
+				A20000000000000000000010 /* DownloadCache.swift */,
 				A20000000000000000000007 /* Subtitles.swift */,
 				A20000000000000000000008 /* MP4Remuxer.swift */,
 			);
@@ -192,6 +195,7 @@
 				A10000000000000000000005 /* MediaViewModel.swift in Sources */,
 				A10000000000000000000009 /* DownloadsListView.swift in Sources */,
 				A10000000000000000000006 /* DownloadPlanning.swift in Sources */,
+				A10000000000000000000010 /* DownloadCache.swift in Sources */,
 				A10000000000000000000007 /* Subtitles.swift in Sources */,
 				A10000000000000000000008 /* MP4Remuxer.swift in Sources */,
 				3F7E0D042C55214D00A603D0 /* DirectoryViewModel.swift in Sources */,
@@ -331,7 +335,7 @@
 				CODE_SIGN_ENTITLEMENTS = Rezkaload/Rezkaload.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_ASSET_PATHS = "\"Rezkaload/Preview Content\"";
 				DEVELOPMENT_TEAM = UBRTH86SZ3;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -345,7 +349,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "kairatovalmat.Food-Inform.Rezkaload";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -361,7 +365,7 @@
 				CODE_SIGN_ENTITLEMENTS = Rezkaload/Rezkaload.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_ASSET_PATHS = "\"Rezkaload/Preview Content\"";
 				DEVELOPMENT_TEAM = UBRTH86SZ3;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -375,7 +379,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.1.0;
+				MARKETING_VERSION = 2.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = "kairatovalmat.Food-Inform.Rezkaload";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

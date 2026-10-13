@@ -16,18 +16,29 @@ final class DownloadViewModel: ObservableObject {
     @Published var format: OutputFormat { didSet { defaults.set(format.rawValue, forKey: "outputFormat") } }
     @Published var subtitles: Bool { didSet { defaults.set(subtitles, forKey: "subtitles") } }
     @Published var seriesFolders: Bool { didSet { defaults.set(seriesFolders, forKey: "seriesFolders") } }
+    @Published private(set) var cacheBytes: Int64 = 0
+    @Published private(set) var cacheAccessWarning: String?
+    @Published private(set) var removingIDs: Set<UUID> = []
 
     private enum StopIntent { case pause, cancel }
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let cache: DownloadCache
     private var jobs: [UUID: Task<Void, Never>] = [:]
     private var stopIntents: [UUID: StopIntent] = [:]
     private var meters: [UUID: TransferMeter] = [:]
     private var lastUIUpdate: [UUID: Date] = [:]
     private var catalogs: [URL: MediaCatalog] = [:]
-    private let provider = CinemarProvider()
-    private let downloader = HLSDownloader()
+    private var cacheScanID = UUID()
+    private var cacheRefreshTask: Task<Void, Never>?
+    private let provider: CinemarProvider
+    private let downloader: HLSDownloader
 
-    init() {
+    init(defaults: UserDefaults = .standard, cache: DownloadCache = DownloadCache(),
+         http: HTTPClient = HTTPClient(), automaticallyStart: Bool = true) {
+        self.defaults = defaults
+        self.cache = cache
+        provider = CinemarProvider(http: http)
+        downloader = HLSDownloader(http: http)
         parallelism = defaults.object(forKey: "parallelism") as? Int ?? 4
         maxConcurrent = defaults.object(forKey: "maxConcurrent") as? Int ?? 2
         format = OutputFormat(rawValue: defaults.string(forKey: "outputFormat") ?? "") ?? .mp4
@@ -51,7 +62,15 @@ final class DownloadViewModel: ObservableObject {
                 return item
             }
         }
-        Task { pump() }
+        Task {
+            await refreshCacheUsage()
+            if automaticallyStart { pump() }
+        }
+    }
+
+    var cacheSizeText: String {
+        let size = ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)
+        return cacheAccessWarning == nil ? size : "не менее \(size)"
     }
 
     var hasActive: Bool { downloadHistory.contains { $0.status == .queued || $0.status == .downloading } }
@@ -76,7 +95,7 @@ final class DownloadViewModel: ObservableObject {
     private func pump() {
         let free = max(0, maxConcurrent - jobs.count)
         guard free > 0 else { return }
-        let next = downloadHistory.filter { $0.status == .queued && jobs[$0.id] == nil }
+        let next = downloadHistory.filter { $0.status == .queued && jobs[$0.id] == nil && !removingIDs.contains($0.id) }
             .sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
         for item in next.prefix(free) { start(item.id) }
     }
@@ -87,6 +106,7 @@ final class DownloadViewModel: ObservableObject {
         jobs[id] = Task {
             await run(id)
             jobs[id] = nil
+            stopIntents[id] = nil
             meters[id] = nil
             lastUIUpdate[id] = nil
             pump()
@@ -94,6 +114,7 @@ final class DownloadViewModel: ObservableObject {
     }
 
     func pause(_ item: DownloadItem) {
+        guard !removingIDs.contains(item.id) else { return }
         if jobs[item.id] != nil { stopIntents[item.id] = .pause; jobs[item.id]?.cancel() }
         else if item.status == .queued { update(item.id) { $0.status = .paused } }
     }
@@ -102,7 +123,8 @@ final class DownloadViewModel: ObservableObject {
     /// completed video again after its file was deleted.
     func resume(_ item: DownloadItem) {
         let redownload = item.status == .completed && item.filePath == nil
-        guard item.spec != nil, redownload || [.paused, .failed, .cancelled].contains(item.status) else { return }
+        guard !removingIDs.contains(item.id), jobs[item.id] == nil,
+              item.spec != nil, redownload || [.paused, .failed, .cancelled].contains(item.status) else { return }
         update(item.id) {
             $0.status = .queued; $0.errorMessage = nil; $0.stage = nil
             if redownload { $0.progress = 0; $0.resume = nil; $0.bytesDone = nil; $0.note = nil; $0.watched = nil }
@@ -177,7 +199,8 @@ final class DownloadViewModel: ObservableObject {
                     setStage(id, nil)
                     let resume = downloadHistory.first { $0.id == id }?.resume
                     try await downloader.download(quality: quality, referer: resolved.referer, partial: partial,
-                                                  resume: resume, parallelism: parallelism) { [weak self] progress in
+                                                  resume: resume, parallelism: parallelism,
+                                                  scratchDirectory: cache.chunksDirectory(for: id)) { [weak self] progress in
                         Task { @MainActor in self?.record(id, progress) }
                     }
                     source = resolved
@@ -190,10 +213,15 @@ final class DownloadViewModel: ObservableObject {
             }
             guard let source else { throw MediaFailure("Не удалось получить видео.") }
             let output = try await finish(id, spec: spec, partial: partial, folder: folder, name: location.name)
+            // Remember a published file immediately, even if a deletion request
+            // arrives while subtitles are finishing.
+            update(id) { $0.filePath = output }
             if spec.subtitles, !source.subtitles.isEmpty {
                 setStage(id, "Загружаем субтитры…")
                 if let failure = await saveSubtitles(source, beside: output) { update(id) { $0.note = failure } }
             }
+            do { try cache.remove(for: id, outputDirectory: folder) }
+            catch { update(id) { $0.note = [$0.note, "Не удалось полностью очистить кеш: \(error.localizedDescription)"].compactMap { $0 }.joined(separator: " ") } }
             update(id) {
                 $0.status = .completed; $0.progress = 100; $0.filePath = output; $0.resume = nil
                 $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil
@@ -220,6 +248,7 @@ final class DownloadViewModel: ObservableObject {
     /// Publishes the finished partial, remuxed to MP4 when requested. A remux
     /// failure keeps the complete MPEG-TS instead of losing the download.
     private func finish(_ id: UUID, spec: DownloadSpec, partial: URL, folder: URL, name: String) async throws -> URL {
+        try Task.checkCancellation()
         guard spec.format == .mp4 else {
             return try HLSDownloader.publish(partial, directory: folder, name: name)
         }
@@ -229,6 +258,7 @@ final class DownloadViewModel: ObservableObject {
             try await MP4Remuxer.remux(partial, to: converted) { [weak self] value in
                 Task { @MainActor in self?.setStage(id, "Конвертация в MP4… \(Int(value * 100))%") }
             }
+            try Task.checkCancellation()
             let output = try HLSDownloader.publish(converted, directory: folder, name: name, extension: "mp4")
             try? FileManager.default.removeItem(at: partial)
             return output
@@ -237,6 +267,7 @@ final class DownloadViewModel: ObservableObject {
             throw CancellationError()
         } catch {
             try? FileManager.default.removeItem(at: converted)
+            try Task.checkCancellation()
             let output = try HLSDownloader.publish(partial, directory: folder, name: name)
             update(id) { $0.note = "MP4 не создан (\(error.localizedDescription)). Сохранено как .ts." }
             return output
@@ -262,7 +293,8 @@ final class DownloadViewModel: ObservableObject {
     }
 
     private func record(_ id: UUID, _ progress: DownloadProgress) {
-        guard let index = downloadHistory.firstIndex(where: { $0.id == id }),
+        guard !removingIDs.contains(id),
+              let index = downloadHistory.firstIndex(where: { $0.id == id }),
               downloadHistory[index].status == .downloading,
               progress.resume.segmentsDone >= downloadHistory[index].resume?.segmentsDone ?? 0 || downloadHistory[index].resume?.fingerprint != progress.resume.fingerprint
         else { return }
@@ -289,16 +321,26 @@ final class DownloadViewModel: ObservableObject {
     // MARK: History
 
     func remove(_ item: DownloadItem, deleteData: Bool = false) {
-        if jobs[item.id] != nil {
-            cancel(item)
-            // Wait for the job's file handles/temporary data to close before deletion.
-            return
+        guard downloadHistory.contains(where: { $0.id == item.id }),
+              removingIDs.insert(item.id).inserted else { return }
+        let job = jobs[item.id]
+        if let job {
+            stopIntents[item.id] = .cancel
+            job.cancel()
         }
-        deletePartial(item)
-        if deleteData {
-            do { try trashVideo(item) } catch { present(error); return }
+        Task {
+            // Cancellation alone is not deletion. Await all segment requests and
+            // the writer/remuxer before unlinking any working data.
+            if let job { await job.value }
+            defer { removingIDs.remove(item.id); pump() }
+            guard let current = downloadHistory.first(where: { $0.id == item.id }) else { return }
+            do {
+                try deleteTemporaryFiles(current)
+                if deleteData { try trashVideo(current) }
+                downloadHistory.removeAll { $0.id == item.id }
+            } catch { present(error) } // Keep the record if cleanup failed: allow a retry.
+            await refreshCacheUsage()
         }
-        downloadHistory.removeAll { $0.id == item.id }
     }
 
     /// Moves the video and its subtitles to the Trash; the record stays.
@@ -334,8 +376,7 @@ final class DownloadViewModel: ObservableObject {
     }
 
     func clearHistory() {
-        for item in downloadHistory where !item.status.isActive { deletePartial(item) }
-        downloadHistory.removeAll { !$0.status.isActive }
+        for item in downloadHistory where !item.status.isActive { remove(item) }
     }
 
     func openInFinder(_ item: DownloadItem) {
@@ -356,12 +397,64 @@ final class DownloadViewModel: ObservableObject {
         return try URL(resolvingBookmarkData: bookmark, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale)
     }
 
-    private func deletePartial(_ item: DownloadItem) {
-        guard let spec = item.spec, item.status != .completed, let base = try? directoryURL(of: item) else { return }
+    private func deleteTemporaryFiles(_ item: DownloadItem) throws {
+        let base: URL
+        do { base = try directoryURL(of: item) }
+        catch {
+            try cache.remove(for: item.id, outputDirectory: nil)
+            throw error
+        }
         let scoped = base.startAccessingSecurityScopedResource()
         defer { if scoped { base.stopAccessingSecurityScopedResource() } }
-        let folder = spec.outputLocation.folders.reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
-        try? FileManager.default.removeItem(at: folder.appendingPathComponent(item.partialName))
+        let folder = (item.spec?.outputLocation.folders ?? []).reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
+        try cache.remove(for: item.id, outputDirectory: folder)
+    }
+
+    /// Driven by the visible window's .task; cancels on close. Enumeration runs
+    /// off the UI actor and includes actual files, not the stored progress estimate.
+    func monitorCacheUsage() async {
+        while !Task.isCancelled {
+            await refreshCacheUsage()
+            do { try await Task.sleep(nanoseconds: 2_000_000_000) }
+            catch { break }
+        }
+    }
+
+    func refreshCacheUsage() async {
+        // Serialize scans: a scan started before deletion must not overwrite the
+        // fresh zero-byte result, and await guarantees the new count is applied.
+        let scanID = UUID()
+        let previous = cacheRefreshTask
+        let task = Task {
+            if let previous { await previous.value }
+            await scanCacheUsage()
+        }
+        cacheScanID = scanID
+        cacheRefreshTask = task
+        await task.value
+        if cacheScanID == scanID { cacheRefreshTask = nil }
+    }
+
+    private func scanCacheUsage() async {
+        var leased: [URL] = []
+        var files: [URL] = []
+        var unavailable: [String] = []
+        for item in downloadHistory {
+            do {
+                let base = try directoryURL(of: item)
+                if base.startAccessingSecurityScopedResource() { leased.append(base) }
+                let folder = (item.spec?.outputLocation.folders ?? []).reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
+                files += cache.workingFiles(for: item.id, outputDirectory: folder)
+            } catch { unavailable.append(item.directory) }
+        }
+        defer { for url in leased { url.stopAccessingSecurityScopedResource() } }
+        let store = cache
+        let extra = files
+        let usage = await Task.detached(priority: .utility) { store.usage(additionalFiles: extra) }.value
+        guard !Task.isCancelled else { return }
+        cacheBytes = usage.bytes
+        unavailable += usage.unavailablePaths
+        cacheAccessWarning = unavailable.isEmpty ? nil : "Часть временных данных недоступна. Подключите диск или заново выберите папку."
     }
 
     private func update(_ id: UUID, change: (inout DownloadItem) -> Void) {
@@ -381,6 +474,7 @@ final class DownloadViewModel: ObservableObject {
     }
     private func present(_ error: Error) { alertMessage = error.localizedDescription; showAlert = true }
     private func notify(title: String) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
         content.title = title; content.body = "Загрузка завершена"; content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))

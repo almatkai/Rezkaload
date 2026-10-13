@@ -99,6 +99,7 @@ struct HLSDownloader: Sendable {
     /// playlist has the same segments and the file still holds the checkpoint's bytes.
     @discardableResult
     func download(quality: VideoQuality, referer: URL, partial: URL, resume: ResumeState?, parallelism: Int,
+                  scratchDirectory: URL? = nil,
                   progress: @escaping @Sendable (DownloadProgress) -> Void) async throws -> MediaPlaylist {
         let document = try await http.document(quality.url, referer: referer)
         let playlist = try HLSParser.media(document.text, url: document.url)
@@ -119,7 +120,8 @@ struct HLSDownloader: Sendable {
         // Drop bytes written after the last checkpoint (e.g. an interrupted append).
         try writer.truncate(atOffset: UInt64(bytes))
         try writer.seekToEnd()
-        let scratch = manager.temporaryDirectory.appendingPathComponent("Rezkaload-\(UUID().uuidString)", isDirectory: true)
+        let scratch = (scratchDirectory ?? manager.temporaryDirectory)
+            .appendingPathComponent("Rezkaload-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? manager.removeItem(at: scratch) }
         let total = playlist.duration

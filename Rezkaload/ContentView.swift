@@ -81,6 +81,18 @@ struct ContentView: View {
                     }
                 }
             }
+            Divider()
+            HStack(spacing: 12) {
+                Label("Кеш загрузок: \(downloadVM.cacheSizeText)", systemImage: "internaldrive")
+                    .monospacedDigit()
+                    .help("Размер полученных частей, незавершённых .partial и временных MP4. Готовые видео и субтитры не учитываются.")
+                if let warning = downloadVM.cacheAccessWarning {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help(warning)
+                }
+                Spacer()
+                Text("Удаление загрузки очищает её временные данные").foregroundStyle(.secondary)
+            }
+            .font(.caption).padding(.horizontal, 20).padding(.vertical, 10)
         }
         .frame(minWidth: 820, minHeight: 680)
         .alert(downloadVM.alertTitle, isPresented: $downloadVM.showAlert) {
@@ -102,6 +114,7 @@ struct ContentView: View {
             await downloadVM.askNotificationPermission()
             if ProcessInfo.processInfo.arguments.contains("--media-url"), media.catalog == nil { media.load() }
         }
+        .task { await downloadVM.monitorCacheUsage() }
         // Closing a window must not delete files or release another job's folder lease.
     }
 
