@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var directoryVM: DirectoryViewModel
     @ObservedObject var downloadVM: DownloadViewModel
+    @ObservedObject var player: PlayerViewModel
     @StateObject private var media = MediaViewModel()
     @State private var showEpisodes = false
 
@@ -63,7 +64,7 @@ struct ContentView: View {
             GeometryReader { geometry in
                 if hasContent && geometry.size.width >= 1150 {
                     HStack(spacing: 0) {
-                        DownloadsList(downloadVM: downloadVM, sidebar: true)
+                        DownloadsList(downloadVM: downloadVM, player: player, sidebar: true)
                             .frame(width: min(460, geometry.size.width * 0.36))
                         Divider()
                         ScrollView { content.padding(24) }
@@ -75,7 +76,7 @@ struct ContentView: View {
                                 content
                                 Divider()
                             }
-                            DownloadsList(downloadVM: downloadVM, sidebar: false)
+                            DownloadsList(downloadVM: downloadVM, player: player, sidebar: false)
                         }
                         .padding(24)
                     }

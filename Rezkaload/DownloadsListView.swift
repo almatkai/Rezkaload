@@ -3,6 +3,7 @@ import SwiftUI
 /// Downloads as a sidebar list (wide window) or inline below the card.
 struct DownloadsList: View {
     @ObservedObject var downloadVM: DownloadViewModel
+    let player: PlayerViewModel
     let sidebar: Bool
     @State private var deletion: Deletion?
 
@@ -62,7 +63,7 @@ struct DownloadsList: View {
                 .frame(maxWidth: .infinity, minHeight: 60)
         }
         ForEach(downloadVM.downloadHistory) { item in
-            DownloadRow(item: item, downloadVM: downloadVM, compact: sidebar) { removeRecord in
+            DownloadRow(item: item, downloadVM: downloadVM, player: player, compact: sidebar) { removeRecord in
                 deletion = Deletion(item: item, removeRecord: removeRecord)
             }
         }
@@ -72,11 +73,23 @@ struct DownloadsList: View {
 private struct DownloadRow: View {
     let item: DownloadItem
     @ObservedObject var downloadVM: DownloadViewModel
+    let player: PlayerViewModel
     let compact: Bool
     let requestDeletion: (_ removeRecord: Bool) -> Void
+    @Environment(\.openWindow) private var openWindow
 
     private var hasFile: Bool { item.status == .completed && item.filePath != nil }
     private var watched: Bool { item.watched == true }
+    private var resumePosition: Double? {
+        PlaybackResume.position(saved: item.playbackPosition, duration: item.playbackDuration)
+    }
+
+    /// Plays in the app's own window; the bookmark is kept by the player.
+    private func watch() {
+        guard downloadVM.playableFile(item) != nil else { return }
+        player.open(item)
+        openWindow(id: "player")
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -103,7 +116,7 @@ private struct DownloadRow: View {
         .padding(compact ? 6 : 12)
         .background(compact ? Color.clear : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if hasFile { downloadVM.play(item) } }
+        .onTapGesture(count: 2) { if hasFile { watch() } }
         .contextMenu { actions }
     }
 
@@ -146,7 +159,7 @@ private struct DownloadRow: View {
                 }
             case .completed:
                 if hasFile {
-                    Button { downloadVM.play(item) } label: { Label("Смотреть", systemImage: "play.fill") }
+                    Button { watch() } label: { Label(resumePosition == nil ? "Смотреть" : "Продолжить", systemImage: "play.fill") }
                     Button { downloadVM.openInFinder(item) } label: { Label("В Finder", systemImage: "folder") }
                 } else if item.spec != nil {
                     Button { downloadVM.resume(item) } label: { Label("Скачать снова", systemImage: "arrow.down.to.line") }
@@ -174,7 +187,8 @@ private struct DownloadRow: View {
 
     @ViewBuilder private var actions: some View {
         if hasFile {
-            Button("Смотреть") { downloadVM.play(item) }
+            Button("Смотреть") { watch() }
+            Button("Открыть во внешнем плеере") { downloadVM.openExternal(item) }
             Button("Показать в Finder") { downloadVM.openInFinder(item) }
             Button(watched ? "Снять отметку «Просмотрено»" : "Отметить как просмотренное") { downloadVM.setWatched(item, !watched) }
             Divider()
@@ -204,6 +218,7 @@ private struct DownloadRow: View {
         case .completed:
             if item.filePath == nil { parts = ["Файл удалён"] }
             else if watched { parts.append("просмотрено") }
+            if let resume = resumePosition { parts.append("смотрели до " + PlaybackResume.clock(resume)) }
             if !item.timeSpend.isEmpty, item.filePath != nil { parts.append(item.timeSpend) }
             if let ext = item.filePath?.pathExtension, !ext.isEmpty { parts.append(ext.uppercased()) }
         case .downloading:

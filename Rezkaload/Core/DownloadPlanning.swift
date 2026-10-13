@@ -132,3 +132,32 @@ enum CatalogTree {
         return result
     }
 }
+
+/// Playback bookmark decisions shared by the player and the downloads list.
+enum PlaybackResume {
+    /// Watching to this share of a known duration counts as finished.
+    static let finishFraction = 0.95
+    /// A bookmark this close to the start is not worth resuming.
+    static let startThreshold: TimeInterval = 5
+
+    /// nil when there is nothing to resume: never watched, only just started,
+    /// or already watched to the end.
+    static func position(saved: Double?, duration: Double?) -> Double? {
+        guard let saved, saved.isFinite, saved > startThreshold else { return nil }
+        if isFinished(position: saved, duration: duration) { return nil }
+        return saved
+    }
+
+    /// Reached the end: the video counts as watched and the bookmark is dropped.
+    static func isFinished(position: Double, duration: Double?) -> Bool {
+        guard let duration, duration.isFinite, duration > 0 else { return false }
+        return position >= duration * finishFraction
+    }
+
+    /// 1:02:03 or 42:05, matching the card duration style.
+    static func clock(_ seconds: Double) -> String {
+        let value = max(0, Int(seconds.rounded()))
+        return value >= 3600 ? String(format: "%d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
+            : String(format: "%02d:%02d", value / 60, value % 60)
+    }
+}

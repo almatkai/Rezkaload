@@ -87,6 +87,10 @@ struct DownloadItem: Identifiable, Codable {
     var remainingSeconds: Double?
     var note: String?
     var watched: Bool?
+    // In-app player: where the user stopped and the file duration once known.
+    // Optional so older histories decode without losing completed downloads.
+    var playbackPosition: Double?
+    var playbackDuration: Double?
 
     enum DownloadStatus: String, Codable {
         case queued = "Queued"
@@ -123,6 +127,7 @@ struct DownloadItem: Identifiable, Codable {
         id = UUID(); self.url = url; self.movieName = movieName; directory = directoryURL.path
         status = .downloading; progress = 0; filePath = nil; timeSpend = ""
         downloadedDate = Date(); isSelected = false; errorMessage = nil
+        playbackPosition = nil; playbackDuration = nil
         directoryBookmark = try? directoryURL.bookmarkData(options: .withSecurityScope,
                                                           includingResourceValuesForKeys: nil, relativeTo: nil)
     }

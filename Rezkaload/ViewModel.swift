@@ -105,7 +105,8 @@ final class DownloadViewModel: ObservableObject {
         guard item.spec != nil, redownload || [.paused, .failed, .cancelled].contains(item.status) else { return }
         update(item.id) {
             $0.status = .queued; $0.errorMessage = nil; $0.stage = nil
-            if redownload { $0.progress = 0; $0.resume = nil; $0.bytesDone = nil; $0.note = nil; $0.watched = nil }
+            if redownload { $0.progress = 0; $0.resume = nil; $0.bytesDone = nil; $0.note = nil; $0.watched = nil
+                            $0.playbackPosition = nil; $0.playbackDuration = nil }
         }
         pump()
     }
@@ -304,17 +305,42 @@ final class DownloadViewModel: ObservableObject {
     /// Moves the video and its subtitles to the Trash; the record stays.
     func deleteFile(_ item: DownloadItem) {
         do { try trashVideo(item) } catch { present(error); return }
-        update(item.id) { $0.filePath = nil; $0.watched = nil; $0.note = nil }
+        update(item.id) { $0.filePath = nil; $0.watched = nil; $0.note = nil
+                          $0.playbackPosition = nil; $0.playbackDuration = nil }
     }
 
     func setWatched(_ item: DownloadItem, _ watched: Bool) { update(item.id) { $0.watched = watched ? true : nil } }
 
-    func play(_ item: DownloadItem) {
+    // MARK: Playback
+
+    /// The completed file to play, or nil after presenting why it cannot play.
+    func playableFile(_ item: DownloadItem) -> URL? {
         guard let file = item.filePath, FileManager.default.fileExists(atPath: file.path) else {
-            present(MediaFailure("Файл не найден: возможно, он перемещён или удалён.")); return
+            present(MediaFailure("Файл не найден: возможно, он перемещён или удалён.")); return nil
         }
+        return file
+    }
+
+    /// The previous behaviour: hand the file to the system player.
+    func openExternal(_ item: DownloadItem) {
+        guard let file = playableFile(item) else { return }
         NSWorkspace.shared.open(file)
     }
+
+    /// Stores the player bookmark. Near the end of a known duration the video
+    /// counts as watched and the bookmark is dropped instead of saved.
+    func savePlayback(_ id: UUID, position: Double, duration: Double?) {
+        update(id) {
+            if let duration, duration.isFinite, duration > 0 { $0.playbackDuration = duration }
+            if PlaybackResume.isFinished(position: position, duration: $0.playbackDuration) {
+                $0.playbackPosition = nil; $0.watched = true
+            } else {
+                $0.playbackPosition = position
+            }
+        }
+    }
+
+    func markPlaybackFinished(_ id: UUID) { update(id) { $0.playbackPosition = nil; $0.watched = true } }
 
     private func trashVideo(_ item: DownloadItem) throws {
         guard let file = item.filePath else { return }
@@ -350,7 +376,8 @@ final class DownloadViewModel: ObservableObject {
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
     }
 
-    private func directoryURL(of item: DownloadItem) throws -> URL {
+    /// Also used by the player to open the folder's security scope.
+    func directoryURL(of item: DownloadItem) throws -> URL {
         guard let bookmark = item.directoryBookmark else { return URL(fileURLWithPath: item.directory, isDirectory: true) }
         var stale = false
         return try URL(resolvingBookmarkData: bookmark, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale)
