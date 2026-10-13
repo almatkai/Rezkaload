@@ -30,6 +30,7 @@ final class DownloadViewModel: ObservableObject {
     private var catalogs: [URL: MediaCatalog] = [:]
     private var cacheScanID = UUID()
     private var cacheRefreshTask: Task<Void, Never>?
+    private var preparingForAppUpdate = false
     private let provider: CinemarProvider
     private let downloader: HLSDownloader
 
@@ -93,6 +94,7 @@ final class DownloadViewModel: ObservableObject {
 
     /// Starts queued jobs in queue order until the concurrency limit is reached.
     private func pump() {
+        guard !preparingForAppUpdate else { return }
         let free = max(0, maxConcurrent - jobs.count)
         guard free > 0 else { return }
         let next = downloadHistory.filter { $0.status == .queued && jobs[$0.id] == nil && !removingIDs.contains($0.id) }
@@ -135,6 +137,33 @@ final class DownloadViewModel: ObservableObject {
 
     func pauseAll() { for item in downloadHistory where item.status == .queued || item.status == .downloading { pause(item) } }
     func resumeAll() { for item in downloadHistory where item.status == .paused { resume(item) } }
+
+    /// Called only when the user commits to installing an app update. Stops the
+    /// queue, drains writers/requests, and persists resume checkpoints before
+    /// Sparkle is allowed to terminate this process. Partial files are not deleted.
+    func prepareForAppUpdate() async {
+        if preparingForAppUpdate {
+            for task in Array(jobs.values) { await task.value }
+            return
+        }
+        preparingForAppUpdate = true
+        let plan = UpdateRestartPlan(items: downloadHistory)
+        let running = Array(jobs.values)
+        pauseAll()
+        for task in running { await task.value }
+        downloadHistory = downloadHistory.map(plan.restored)
+        saveHistory()
+        // This is a termination barrier, not periodic preferences flushing.
+        defaults.synchronize()
+    }
+
+    /// If installation/authorization is cancelled, restart only the jobs that
+    /// were active before the update; previously paused jobs remain paused.
+    func cancelAppUpdatePreparation() {
+        guard preparingForAppUpdate else { return }
+        preparingForAppUpdate = false
+        pump()
+    }
 
     /// Stops a job and takes it out of the queue. Received data is kept so it can
     /// be continued; deleting the record removes it.
