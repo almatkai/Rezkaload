@@ -49,6 +49,58 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(roundtrip.first?.playbackPosition, 42)
         XCTAssertEqual(roundtrip.first?.playbackDuration, 1800)
     }
+
+    func testStreamItemHttpHeadersIncludeUserAgentAndReferer() {
+        let streamWithReferer = StreamItem(
+            id: "1",
+            title: "Movie",
+            url: URL(string: "https://example.com/video.m3u8")!,
+            referer: URL(string: "https://cinemar.cc/embed/1")!,
+            duration: 7200,
+            qualityHeight: 1080
+        )
+        XCTAssertEqual(streamWithReferer.httpHeaders["Referer"], "https://cinemar.cc/embed/1")
+        XCTAssertTrue(streamWithReferer.httpHeaders["User-Agent"]?.contains("Safari") == true)
+
+        let streamWithoutReferer = StreamItem(
+            id: "2",
+            title: "Direct",
+            url: URL(string: "https://example.com/direct.m3u8")!
+        )
+        XCTAssertNil(streamWithoutReferer.httpHeaders["Referer"])
+        XCTAssertNotNil(streamWithoutReferer.httpHeaders["User-Agent"])
+    }
+
+    func testStreamResumeStoreSaveAndRetrieve() {
+        let suite = "test-stream-resume-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let streamId = "stream-test-1"
+        XCTAssertNil(StreamResumeStore.position(for: streamId, duration: 1800, defaults: defaults))
+
+        StreamResumeStore.save(for: streamId, position: 120, duration: 1800, defaults: defaults)
+        XCTAssertEqual(StreamResumeStore.position(for: streamId, duration: 1800, defaults: defaults), 120)
+
+        // Clear removes the bookmark
+        StreamResumeStore.clear(for: streamId, defaults: defaults)
+        XCTAssertNil(StreamResumeStore.position(for: streamId, duration: 1800, defaults: defaults))
+    }
+
+    func testStreamResumeStoreFinishedPositionReturnsNil() {
+        let suite = "test-stream-resume-finished-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let streamId = "stream-test-finished"
+        // Near the end (>95%)
+        StreamResumeStore.save(for: streamId, position: 1750, duration: 1800, defaults: defaults)
+        XCTAssertNil(StreamResumeStore.position(for: streamId, duration: 1800, defaults: defaults))
+
+        // Just started (<5s)
+        StreamResumeStore.save(for: streamId, position: 3, duration: 1800, defaults: defaults)
+        XCTAssertNil(StreamResumeStore.position(for: streamId, duration: 1800, defaults: defaults))
+    }
 }
 
 final class FloatingWindowGeometryTests: XCTestCase {

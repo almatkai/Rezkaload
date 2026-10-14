@@ -3,6 +3,7 @@ import SwiftUI
 
 /// The in-app player window: a video surface with the system controls and
 /// the button that moves the video into the floating mini player.
+/// Supports streaming directly from the app as well as playing downloaded local files.
 struct PlayerView: View {
     @ObservedObject var player: PlayerViewModel
     @Environment(\.openWindow) private var openWindow
@@ -16,11 +17,34 @@ struct PlayerView: View {
                     Button("Вернуть в окно") { player.returnFromFloating() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if player.hasVideo {
-                PlayerStage(player: player)
+                ZStack {
+                    PlayerStage(player: player)
+                    if let error = player.playbackError {
+                        VStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 36))
+                                .foregroundStyle(.orange)
+                            Text("Не удалось воспроизвести видео")
+                                .font(.headline)
+                            Text(error)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                            Button("Повторить") {
+                                player.retry()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(24)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "play.rectangle").font(.system(size: 42)).foregroundStyle(.secondary)
-                    Text("Выберите «Смотреть» у загруженного видео.").foregroundStyle(.secondary)
+                    Text("Выберите «Смотреть онлайн» в карточке видео или «Смотреть» у загруженного файла.")
+                        .foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
