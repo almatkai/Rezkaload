@@ -83,14 +83,65 @@ private struct PlayerStage: View {
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
 
+    func makeCoordinator() -> PinchToFullScreen { PinchToFullScreen() }
+
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.player = player
         view.controlsStyle = .default
         view.videoGravity = .resizeAspect
         view.allowsPictureInPicturePlayback = false
+        context.coordinator.attach(to: view)
         return view
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: PinchToFullScreen) {
+        coordinator.detach()
+    }
+}
+
+/// Fingers apart on the trackpad enter full screen, fingers together leave it,
+/// once per gesture. AVPlayerView ignores the pinch, so a local monitor catches it.
+@MainActor
+final class PinchToFullScreen {
+    private static let threshold: CGFloat = 0.15
+
+    private var monitor: Any?
+    private var scale: CGFloat = 0
+    private var handled = false
+
+    func attach(to view: NSView) {
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self, weak view] event in
+            let point = event.locationInWindow
+            let (phase, magnification, eventWindow) = (event.phase, event.magnification, event.window)
+            let consumed = MainActor.assumeIsolated {
+                guard let self, let view, let window = view.window, eventWindow === window,
+                      view.bounds.contains(view.convert(point, from: nil)) else { return false }
+                self.handle(phase: phase, magnification: magnification, in: window)
+                return true
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    func detach() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+
+    private func handle(phase: NSEvent.Phase, magnification: CGFloat, in window: NSWindow) {
+        if phase == .began {
+            scale = 0
+            handled = false
+        }
+        scale += magnification
+        guard !handled else { return }
+        let fullScreen = window.styleMask.contains(.fullScreen)
+        if (scale > Self.threshold && !fullScreen) || (scale < -Self.threshold && fullScreen) {
+            handled = true
+            window.toggleFullScreen(nil)
+        }
+    }
 }
