@@ -179,6 +179,7 @@ private struct DownloadRow: View {
             .accessibilityLabel(item.isSelected ? "Снять выбор: \(item.movieName)" : "Выбрать: \(item.movieName)")
             .accessibilityValue("\(item.displayState.label). \(item.isSelected ? "Выбрано" : "Не выбрано")")
             .help("\(item.displayState.label). Нажмите, чтобы \(item.isSelected ? "снять выбор" : "выбрать для массовых действий").")
+            PosterThumbnail(item: item, downloadVM: downloadVM, compact: compact)
             AdaptiveDownloadRowLayout {
                 details
                 controls
@@ -471,5 +472,28 @@ private struct AdaptiveDownloadRowLayout: Layout {
         let y = value.inline ? bounds.midY - value.actions.height / 2 : bounds.minY + value.text.height + 8
         subviews[1].place(at: CGPoint(x: x, y: y), anchor: .topLeading,
                           proposal: ProposedViewSize(value.actions))
+    }
+}
+
+/// The saved cover beside a row; a film glyph until it loads or when there is none.
+private struct PosterThumbnail: View {
+    let item: DownloadItem
+    @ObservedObject var downloadVM: DownloadViewModel
+    let compact: Bool
+    @State private var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(nsImage: image).resizable().scaledToFill()
+            } else {
+                Color.secondary.opacity(0.15)
+                Image(systemName: "film").foregroundStyle(.tertiary)
+            }
+        }
+        .frame(width: compact ? 30 : 38, height: compact ? 45 : 57)
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .accessibilityHidden(true)
+        .task(id: item.spec?.posterURL ?? item.spec?.pageURL) { image = await downloadVM.poster(for: item) }
     }
 }

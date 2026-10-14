@@ -126,7 +126,7 @@ final class MediaViewModel: ObservableObject {
 
     private func spec(catalog: MediaCatalog, folderTitles: [String], voiceTitle: String?, height: Int) -> DownloadSpec {
         DownloadSpec(pageURL: catalog.pageURL, title: catalog.title, year: catalog.year,
-                     folderTitles: folderTitles, voiceTitle: voiceTitle, qualityHeight: height)
+                     folderTitles: folderTitles, voiceTitle: voiceTitle, qualityHeight: height, posterURL: catalog.posterURL)
     }
 
     var episodes: [EpisodeOption] {

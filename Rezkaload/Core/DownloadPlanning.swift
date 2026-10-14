@@ -20,6 +20,8 @@ struct DownloadSpec: Codable, Hashable, Sendable {
     /// Download from this point of the video to its end; nil is the whole video.
     /// Once the file is published it holds the exact start of the first segment.
     var startTime: Double?
+    /// Cover for the downloads list; older records find it on the page.
+    var posterURL: URL?
 
     var displayName: String {
         ([title + (year.isEmpty ? "" : " (\(year))")] + folderTitles
