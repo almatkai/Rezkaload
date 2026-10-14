@@ -7,38 +7,92 @@ struct DownloadsList: View {
     let sidebar: Bool
     @State private var deletion: Deletion?
 
-    private struct Deletion { let item: DownloadItem; let removeRecord: Bool }
+    private struct Deletion {
+        let items: [DownloadItem]
+        let removeRecord: Bool
+        var title: String { items.count > 1 ? "Удалить выбранные загрузки (\(items.count))?" : "Удалить загрузку?" }
+    }
+
+    private var orderedItems: [DownloadItem] {
+        downloadVM.downloadHistory.sorted {
+            if $0.status.isActive != $1.status.isActive { return $0.status.isActive }
+            if $0.status.isActive { return ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
+            return $0.downloadedDate > $1.downloadedDate
+        }
+    }
+
+    private var allSelected: Bool {
+        let available = downloadVM.downloadHistory.filter { !downloadVM.removingIDs.contains($0.id) }
+        return !available.isEmpty && available.allSatisfy(\.isSelected)
+    }
 
     var body: some View {
         Group {
             if sidebar {
                 List {
-                    Section { rows } header: { header.padding(.bottom, 6) }
+                    Section { rows } header: {
+                        VStack(alignment: .leading, spacing: 10) { header; selectionControls }.padding(.bottom, 6)
+                    }
                 }
                 .listStyle(.sidebar)
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     header
+                    selectionControls
                     LazyVStack(spacing: 8) { rows }
                 }
             }
         }
-        .confirmationDialog(deletion?.item.status != .completed ? "Удалить незавершённую загрузку?"
-                            : deletion?.removeRecord == true ? "Удалить запись и видео?" : "Удалить файл видео?",
+        .confirmationDialog(deletion?.title ?? "Удалить загрузку?",
                             isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
                             titleVisibility: .visible, presenting: deletion) { pending in
-            Button(pending.item.status != .completed ? "Удалить загрузку и части"
-                   : pending.removeRecord ? "Удалить запись и видео" : "Удалить файл", role: .destructive) {
-                if pending.removeRecord { downloadVM.remove(pending.item, deleteData: true) }
-                else { downloadVM.deleteFile(pending.item) }
+            if pending.removeRecord {
+                Button("Удалить записи и видео", role: .destructive) {
+                    downloadVM.removeItems(pending.items, deleteData: true)
+                }
+                if pending.items.contains(where: { $0.status == .completed && $0.filePath != nil }) {
+                    Button("Удалить записи, оставить готовые видео", role: .destructive) {
+                        downloadVM.removeItems(pending.items, deleteData: false)
+                    }
+                }
+            } else {
+                Button("Удалить файл видео", role: .destructive) {
+                    for item in pending.items { downloadVM.deleteFile(item) }
+                }
             }
             Button("Отмена", role: .cancel) {}
         } message: { pending in
-            Text(pending.item.status != .completed
-                 ? "Скачивание остановится. Все полученные части и временные файлы этой загрузки будут удалены, запись исчезнет из списка. Для повторной загрузки нужно снова открыть карточку."
-                 : pending.removeRecord ? "Видео и его субтитры будут перемещены в Корзину, запись исчезнет из списка."
-                 : "Видео и его субтитры будут перемещены в Корзину. Запись останется — видео можно скачать снова.")
+            Text(pending.removeRecord
+                 ? "Незавершённые загрузки остановятся, их части и временные файлы будут удалены. Готовые видео и субтитры можно переместить в Корзину или оставить на диске."
+                 : "Видео и субтитры будут перемещены в Корзину. Запись останется — видео можно скачать снова.")
         }
+    }
+
+    private var selectionControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button(allSelected ? "Снять выбор" : "Выбрать все") { downloadVM.selectAll(!allSelected) }
+                    .disabled(downloadVM.downloadHistory.isEmpty)
+                Spacer()
+                if !downloadVM.selectedItems.isEmpty {
+                    Text("Выбрано: \(downloadVM.selectedItems.count)").monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+            if !downloadVM.selectedItems.isEmpty {
+                HStack(spacing: 12) {
+                    Menu {
+                        Button("Отметить как просмотренные") { downloadVM.markSelectionWatched(true) }
+                        Button("Снять отметку «Просмотрено»") { downloadVM.markSelectionWatched(false) }
+                    } label: { Label("Просмотрено", systemImage: "checkmark.circle") }
+                        .disabled(downloadVM.watchableSelection.isEmpty)
+                    Spacer()
+                    Button(role: .destructive) {
+                        deletion = Deletion(items: downloadVM.selectedItems, removeRecord: true)
+                    } label: { Label("Удалить выбранные…", systemImage: "trash") }
+                }
+            }
+        }
+        .font(.caption).buttonStyle(.borderless)
     }
 
     private var header: some View {
@@ -66,9 +120,9 @@ struct DownloadsList: View {
             Text("Здесь появятся загруженные видео.").foregroundStyle(.secondary).font(.callout)
                 .frame(maxWidth: .infinity, minHeight: 60)
         }
-        ForEach(downloadVM.downloadHistory) { item in
+        ForEach(orderedItems) { item in
             DownloadRow(item: item, downloadVM: downloadVM, player: player, compact: sidebar) { removeRecord in
-                deletion = Deletion(item: item, removeRecord: removeRecord)
+                deletion = Deletion(items: [item], removeRecord: removeRecord)
             }
         }
     }
@@ -97,7 +151,15 @@ private struct DownloadRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            statusIcon.frame(width: 18).padding(.top, 2)
+            Button { downloadVM.select(item, !item.isSelected) } label: {
+                Image(systemName: item.isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 17)).foregroundStyle(item.isSelected ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.borderless).frame(width: 18).padding(.top, 2)
+            .disabled(downloadVM.removingIDs.contains(item.id))
+            .accessibilityLabel(item.isSelected ? "Снять выбор: \(item.movieName)" : "Выбрать: \(item.movieName)")
+            .accessibilityValue(item.isSelected ? "Выбрано" : "Не выбрано")
+            .help("Выбрать для массовых действий")
             AdaptiveDownloadRowLayout {
                 details
                 controls
@@ -115,7 +177,10 @@ private struct DownloadRow: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(item.movieName).font(.callout.weight(.medium)).lineLimit(compact ? 2 : nil)
                 .foregroundStyle(watched ? .secondary : .primary).help(item.movieName)
-            Text(statusLine).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(2)
+            HStack(alignment: .top, spacing: 5) {
+                statusIcon
+                Text(statusLine).monospacedDigit().lineLimit(2)
+            }.font(.caption).foregroundStyle(.secondary)
             if item.status == .downloading || (item.status != .completed && item.progress > 0 && item.resume != nil) {
                 ProgressView(value: Double(min(100, max(0, item.progress))), total: 100)
                     .controlSize(.small).tint(item.status == .downloading ? .accentColor : .secondary)
@@ -136,13 +201,7 @@ private struct DownloadRow: View {
         case .cancelled: Image(systemName: "stop.circle").foregroundStyle(.secondary)
         case .completed:
             if item.filePath == nil { Image(systemName: "trash").foregroundStyle(.secondary) }
-            else {
-                Button { downloadVM.setWatched(item, !watched) } label: {
-                    Image(systemName: watched ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(watched ? Color.green : Color.secondary)
-                }
-                .buttonStyle(.borderless).help(watched ? "Просмотрено — снять отметку" : "Отметить как просмотренное")
-            }
+            else { Image(systemName: watched ? "eye.fill" : "checkmark.circle").foregroundStyle(watched ? Color.green : Color.secondary) }
         }
     }
 
@@ -154,6 +213,22 @@ private struct DownloadRow: View {
                 Text("Удаляем…").foregroundStyle(.secondary)
             } else {
                 primaryActions
+                if item.spec != nil && item.status != .completed {
+                    Menu {
+                        Button("По умолчанию (\(downloadVM.parallelism))") { downloadVM.setParallelism(nil, for: item) }
+                        Divider()
+                        ForEach(1...16, id: \.self) { value in
+                            Button {
+                                downloadVM.setParallelism(value, for: item)
+                            } label: {
+                                if item.parallelism == value { Label("\(value)", systemImage: "checkmark") }
+                                else { Text("\(value)") }
+                            }
+                        }
+                    } label: { Text("Потоки: \(downloadVM.parallelism(for: item))") }
+                        .menuStyle(.button).fixedSize()
+                        .help("Потоки этого видео. Новые запросы используют изменённый лимит без перезапуска загрузки.")
+                }
                 if item.status != .completed {
                     Button(role: .destructive) { requestDeletion(true) } label: { Label("Удалить", systemImage: "trash") }
                         .help("Остановить загрузку и удалить все её временные данные")
@@ -193,6 +268,9 @@ private struct DownloadRow: View {
 
     @ViewBuilder private var queueButtons: some View {
         if let position = downloadVM.queueIndex(item), position.count > 1 {
+            Button { downloadVM.moveToFront(item) } label: { Image(systemName: "arrow.up.to.line") }
+                .help("Скачать первым — начать сейчас с сохранением частей других загрузок")
+                .disabled(position.index == 0 && item.status == .queued && !downloadVM.downloadHistory.contains { $0.status == .downloading })
             Button { downloadVM.move(item, by: -1) } label: { Image(systemName: "chevron.up") }
                 .help("Выше в очереди").disabled(position.index == 0)
             Button { downloadVM.move(item, by: 1) } label: { Image(systemName: "chevron.down") }
@@ -214,8 +292,9 @@ private struct DownloadRow: View {
             Button(watched ? "Снять отметку «Просмотрено»" : "Отметить как просмотренное") { downloadVM.setWatched(item, !watched) }
             Divider()
         }
-        if let position = downloadVM.queueIndex(item), position.index > 0 {
-            Button("Первым в очереди") { downloadVM.moveToFront(item) }
+        if item.spec != nil && item.status != .completed {
+            Button("Скачать первым") { downloadVM.moveToFront(item) }
+                .disabled(downloadVM.removingIDs.contains(item.id))
         }
         if item.status == .downloading || item.status == .queued { Button("Остановить") { downloadVM.cancel(item) } }
         if item.status.isActive || item.status == .cancelled {

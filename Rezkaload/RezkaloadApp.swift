@@ -34,9 +34,53 @@ struct RezkaloadApp: App {
                 ))
             }
         }
+        Settings {
+            DownloadSettingsView(directoryVM: directoryVM, downloadVM: downloadVM)
+        }
         Window("Плеер", id: "player") {
             PlayerView(player: player)
         }
         .defaultSize(width: 960, height: 540)
+    }
+}
+
+/// Shared preferences live in a native Settings window (Rezkaload → Настройки… / ⌘,).
+private struct DownloadSettingsView: View {
+    @ObservedObject var directoryVM: DirectoryViewModel
+    @ObservedObject var downloadVM: DownloadViewModel
+
+    var body: some View {
+        Form {
+            Section("Сохранение видео") {
+                LabeledContent("Папка по умолчанию") {
+                    VStack(alignment: .trailing, spacing: 8) {
+                        Text(directoryVM.directory?.path ?? "Не выбрана")
+                            .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                            .help(directoryVM.directory?.path ?? "")
+                        Button("Выбрать папку…") { directoryVM.chooseDirectory { _ in } }
+                    }
+                }
+                Picker("Формат", selection: $downloadVM.format) {
+                    ForEach(OutputFormat.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                Toggle("Сохранять субтитры", isOn: $downloadVM.subtitles)
+                Toggle("Создавать папки для сериалов и сезонов", isOn: $downloadVM.seriesFolders)
+                Text("Эти параметры применяются к новым загрузкам. Папка и формат уже добавленных видео не изменятся.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Очередь и скорость") {
+                Picker("Одновременные загрузки", selection: $downloadVM.maxConcurrent) {
+                    ForEach(1...4, id: \.self) { Text("\($0) видео").tag($0) }
+                }
+                Picker("Потоки на видео по умолчанию", selection: $downloadVM.parallelism) {
+                    ForEach(1...16, id: \.self) { Text("\($0)").tag($0) }
+                }
+                Text("Изменения работают во время скачивания. Для отдельного видео потоки можно задать в его строке. Уже начатые запросы завершаются; новые используют выбранный лимит.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("При уменьшении числа одновременных загрузок лишние видео возвращаются в очередь с сохранением полученных частей.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped).padding(12).frame(width: 570, height: 490)
     }
 }

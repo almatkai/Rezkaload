@@ -87,6 +87,8 @@ struct DownloadItem: Identifiable, Codable {
     var remainingSeconds: Double?
     var note: String?
     var watched: Bool?
+    // Optional for backward-compatible decoding of earlier histories.
+    var parallelism: Int?
     // In-app player: where the user stopped and the file duration once known.
     // Optional so older histories decode without losing completed downloads.
     var playbackPosition: Double?

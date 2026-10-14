@@ -74,6 +74,19 @@ enum HLSParser {
     }
 }
 
+/// Mutable per-job request budget shared by the UI and downloader. Changes do
+/// not cancel completed data or running requests; the next refill uses the new budget.
+final class DownloadRequestBudget: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Int
+    init(_ value: Int) { stored = Self.clamp(value) }
+    static func clamp(_ value: Int) -> Int { max(1, min(value, HLSDownloader.maxParallelism)) }
+    var value: Int {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = Self.clamp(newValue); lock.unlock() }
+    }
+}
+
 /// Bounded parallel downloads to disk, ordered writes, and atomic publication.
 /// A missing segment always fails the job; a 404 is never treated as EOF.
 struct HLSDownloader: Sendable {
@@ -99,7 +112,7 @@ struct HLSDownloader: Sendable {
     /// playlist has the same segments and the file still holds the checkpoint's bytes.
     @discardableResult
     func download(quality: VideoQuality, referer: URL, partial: URL, resume: ResumeState?, parallelism: Int,
-                  scratchDirectory: URL? = nil,
+                  scratchDirectory: URL? = nil, requestBudget: DownloadRequestBudget? = nil,
                   progress: @escaping @Sendable (DownloadProgress) -> Void) async throws -> MediaPlaylist {
         let document = try await http.document(quality.url, referer: referer)
         let playlist = try HLSParser.media(document.text, url: document.url)
@@ -132,7 +145,7 @@ struct HLSDownloader: Sendable {
                                       resume: ResumeState(fingerprint: fingerprint, segmentsDone: done, bytesDone: bytes)))
         }
         report(start)
-        let limit = max(1, min(parallelism, Self.maxParallelism))
+        let budget = requestBudget ?? DownloadRequestBudget(parallelism)
         let count = playlist.segments.count
         // Sliding window: a new request starts as soon as any finishes, so one slow
         // segment no longer idles the rest. Finished segments wait in scratch until
@@ -143,6 +156,7 @@ struct HLSDownloader: Sendable {
             var inFlight = 0
             var ready: [Int: URL] = [:]
             func launch() {
+                let limit = budget.value
                 while inFlight < limit, next < count, next < appended + limit * 3 {
                     let index = next
                     let segment = playlist.segments[index]

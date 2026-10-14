@@ -11,8 +11,13 @@ final class DownloadViewModel: ObservableObject {
     @Published var showAlert = false
     @Published var alertMessage = ""
     @Published var alertTitle = "Ошибка"
-    @Published var parallelism: Int { didSet { defaults.set(parallelism, forKey: "parallelism") } }
-    @Published var maxConcurrent: Int { didSet { defaults.set(maxConcurrent, forKey: "maxConcurrent"); pump() } }
+    @Published var parallelism: Int {
+        didSet {
+            defaults.set(parallelism, forKey: "parallelism")
+            for item in downloadHistory where item.parallelism == nil { budgets[item.id]?.value = parallelism }
+        }
+    }
+    @Published var maxConcurrent: Int { didSet { defaults.set(maxConcurrent, forKey: "maxConcurrent"); rebalance() } }
     @Published var format: OutputFormat { didSet { defaults.set(format.rawValue, forKey: "outputFormat") } }
     @Published var subtitles: Bool { didSet { defaults.set(subtitles, forKey: "subtitles") } }
     @Published var seriesFolders: Bool { didSet { defaults.set(seriesFolders, forKey: "seriesFolders") } }
@@ -20,7 +25,8 @@ final class DownloadViewModel: ObservableObject {
     @Published private(set) var cacheAccessWarning: String?
     @Published private(set) var removingIDs: Set<UUID> = []
 
-    private enum StopIntent { case pause, cancel }
+    private enum StopIntent { case pause, cancel, yield }
+    private var budgets: [UUID: DownloadRequestBudget] = [:]
     private let defaults: UserDefaults
     private let cache: DownloadCache
     private var jobs: [UUID: Task<Void, Never>] = [:]
@@ -49,7 +55,7 @@ final class DownloadViewModel: ObservableObject {
            let saved = try? JSONDecoder().decode([DownloadItem].self, from: data) {
             downloadHistory = saved.map { item in
                 var item = item
-                item.speed = nil; item.remainingSeconds = nil
+                item.speed = nil; item.remainingSeconds = nil; item.isSelected = false
                 if item.status == .downloading {
                     if item.spec != nil {
                         // Continue from the saved checkpoint instead of starting over.
@@ -74,6 +80,34 @@ final class DownloadViewModel: ObservableObject {
         return cacheAccessWarning == nil ? size : "не менее \(size)"
     }
 
+    var selectedItems: [DownloadItem] { downloadHistory.filter { $0.isSelected && !removingIDs.contains($0.id) } }
+    var watchableSelection: [DownloadItem] { selectedItems.filter { $0.status == .completed && $0.filePath != nil } }
+
+    func select(_ item: DownloadItem, _ selected: Bool) {
+        guard !removingIDs.contains(item.id) else { return }
+        update(item.id) { $0.isSelected = selected }
+    }
+    func selectAll(_ selected: Bool) {
+        downloadHistory = downloadHistory.map {
+            var item = $0
+            item.isSelected = selected && !removingIDs.contains(item.id)
+            return item
+        }
+    }
+    func markSelectionWatched(_ watched: Bool) {
+        for item in watchableSelection { setWatched(item, watched) }
+    }
+    func removeItems(_ items: [DownloadItem], deleteData: Bool) {
+        // Reserve every removal synchronously before any freed slot can restart it.
+        for item in items { remove(item, deleteData: deleteData) }
+    }
+    func parallelism(for item: DownloadItem) -> Int { DownloadRequestBudget.clamp(item.parallelism ?? parallelism) }
+    func setParallelism(_ value: Int?, for item: DownloadItem) {
+        guard !removingIDs.contains(item.id) else { return }
+        update(item.id) { $0.parallelism = value.map(DownloadRequestBudget.clamp) }
+        budgets[item.id]?.value = value ?? parallelism
+    }
+
     var hasActive: Bool { downloadHistory.contains { $0.status == .queued || $0.status == .downloading } }
     var hasPaused: Bool { downloadHistory.contains { $0.status == .paused } }
 
@@ -95,14 +129,32 @@ final class DownloadViewModel: ObservableObject {
     /// Starts queued jobs in queue order until the concurrency limit is reached.
     private func pump() {
         guard !preparingForAppUpdate else { return }
-        let free = max(0, maxConcurrent - jobs.count)
+        let free = max(0, max(1, maxConcurrent) - jobs.count)
         guard free > 0 else { return }
         let next = downloadHistory.filter { $0.status == .queued && jobs[$0.id] == nil && !removingIDs.contains($0.id) }
             .sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
         for item in next.prefix(free) { start(item.id) }
     }
 
+    /// Lowering concurrency or choosing «Скачать первым» yields excess jobs,
+    /// drains their writers, then resumes them from checkpoints in queue order.
+    private func rebalance() {
+        guard !preparingForAppUpdate else { return }
+        let candidates = downloadHistory.filter {
+            ($0.status == .queued || jobs[$0.id] != nil) && stopIntents[$0.id] == nil && !removingIDs.contains($0.id)
+        }.sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
+        let desired = Set(candidates.prefix(max(1, maxConcurrent)).map(\.id))
+        for item in candidates where jobs[item.id] != nil && !desired.contains(item.id) {
+            stopIntents[item.id] = .yield
+            jobs[item.id]?.cancel()
+        }
+        pump()
+    }
+
     private func start(_ id: UUID) {
+        if let item = downloadHistory.first(where: { $0.id == id }) {
+            budgets[id] = DownloadRequestBudget(parallelism(for: item))
+        }
         update(id) { $0.status = .downloading; $0.stage = "Подготовка…"; $0.errorMessage = nil; $0.note = nil }
         meters[id] = TransferMeter()
         jobs[id] = Task {
@@ -110,6 +162,7 @@ final class DownloadViewModel: ObservableObject {
             jobs[id] = nil
             stopIntents[id] = nil
             meters[id] = nil
+            budgets[id] = nil
             lastUIUpdate[id] = nil
             pump()
         }
@@ -182,11 +235,21 @@ final class DownloadViewModel: ObservableObject {
         let mine = item.queuePosition, theirs = other.queuePosition
         update(item.id) { $0.queuePosition = theirs }
         update(other.id) { $0.queuePosition = mine }
+        rebalance()
     }
 
     func moveToFront(_ item: DownloadItem) {
+        guard let current = downloadHistory.first(where: { $0.id == item.id }), current.spec != nil,
+              !removingIDs.contains(item.id), !preparingForAppUpdate,
+              current.status != .completed else { return }
         let first = downloadHistory.compactMap(\.queuePosition).min() ?? 0
-        update(item.id) { $0.queuePosition = first - 1 }
+        update(item.id) {
+            $0.queuePosition = first - 1
+            if jobs[item.id] == nil { $0.status = .queued; $0.errorMessage = nil; $0.stage = nil }
+        }
+        // A paused job may still be draining. Resume only after its writer closes.
+        if stopIntents[item.id] == .pause { stopIntents[item.id] = .yield }
+        rebalance()
     }
 
     func queueIndex(_ item: DownloadItem) -> (index: Int, count: Int)? {
@@ -230,7 +293,7 @@ final class DownloadViewModel: ObservableObject {
                     let resume = downloadHistory.first { $0.id == id }?.resume
                     try await downloader.download(quality: quality, referer: resolved.referer, partial: partial,
                                                   resume: resume, parallelism: parallelism,
-                                                  scratchDirectory: cache.chunksDirectory(for: id)) { [weak self] progress in
+                                                  scratchDirectory: cache.chunksDirectory(for: id), requestBudget: budgets[id]) { [weak self] progress in
                         Task { @MainActor in self?.record(id, progress) }
                     }
                     source = resolved
@@ -261,7 +324,9 @@ final class DownloadViewModel: ObservableObject {
         } catch {
             let intent = stopIntents.removeValue(forKey: id)
             let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
-            if intent == .pause && cancelled {
+            if intent == .yield && cancelled {
+                update(id) { $0.status = .queued; $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil }
+            } else if intent == .pause && cancelled {
                 update(id) { $0.status = .paused; $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil }
             } else if cancelled {
                 update(id) { $0.status = .cancelled; $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil }

@@ -6,6 +6,7 @@ struct ContentView: View {
     @ObservedObject var player: PlayerViewModel
     @StateObject private var media = MediaViewModel()
     @State private var showEpisodes = false
+    @Environment(\.openSettings) private var openSettings
 
     private var isLink: Bool {
         let value = media.link.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -19,6 +20,15 @@ struct ContentView: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                Text(media.catalog == nil ? "Поиск и предпросмотр" : "Карточка видео")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button { media.closePreview() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless)
+                    .help("Закрыть карточку — загрузки продолжатся")
+                    .accessibilityLabel("Закрыть карточку")
+            }
             if media.searchResults != nil, media.catalog != nil || media.isLoading {
                 Button { media.backToResults() } label: { Label("К результатам поиска", systemImage: "chevron.left") }
                     .buttonStyle(.link)
@@ -57,6 +67,8 @@ struct ContentView: View {
                 Button(isLink ? "Открыть" : "Найти") { media.submit() }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(media.link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button { openSettings() } label: { Image(systemName: "gearshape") }
+                    .help("Настройки загрузок").accessibilityLabel("Настройки загрузок")
             }
             .padding(20)
             Divider()
@@ -222,35 +234,11 @@ struct ContentView: View {
     private var saveControls: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button {
-                    directoryVM.chooseDirectory { _ in }
-                } label: {
-                    Label(directoryVM.directory == nil ? "Выбрать папку" : "Папка сохранения", systemImage: "folder")
-                }
-                Text(directoryVM.directory?.path ?? "Выберите папку для видео")
-                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Label(directoryVM.directory?.path ?? "Выберите папку по умолчанию в настройках", systemImage: "folder")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     .help(directoryVM.directory?.path ?? "")
                 Spacer()
-            }
-            HStack(spacing: 18) {
-                Picker("Формат", selection: $downloadVM.format) {
-                    ForEach(OutputFormat.allCases, id: \.self) { Text($0.label).tag($0) }
-                }.pickerStyle(.segmented).frame(width: 200)
-                    .help("MP4 — без перекодирования, удобнее для ТВ и телефонов")
-                Toggle("Субтитры", isOn: $downloadVM.subtitles)
-                    .help("Сохранить доступные субтитры рядом с видео (.srt)")
-                Toggle("Папки для сериалов", isOn: $downloadVM.seriesFolders)
-                    .help("Например: Игра престолов/Сезон 01/S01E01")
-                Spacer()
-            }
-            HStack(spacing: 18) {
-                Picker("Потоки", selection: $downloadVM.parallelism) {
-                    ForEach([1, 2, 4, 8, 12, 16], id: \.self) { Text("\($0)").tag($0) }
-                }.frame(width: 110).help("Количество одновременных запросов сегментов одного видео")
-                Picker("Видео сразу", selection: $downloadVM.maxConcurrent) {
-                    ForEach([1, 2, 3, 4], id: \.self) { Text("\($0)").tag($0) }
-                }.frame(width: 140).help("Сколько видео из очереди загружаются одновременно")
-                Spacer()
+                Button("Настройки…") { openSettings() }
             }
             HStack {
                 Text("Только доступные варианты плеера").font(.caption).foregroundStyle(.secondary)
