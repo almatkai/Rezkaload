@@ -1,15 +1,22 @@
 import AVKit
 import SwiftUI
 
-/// The in-app player window: a video surface with the system controls,
-/// including the Picture in Picture button.
+/// The in-app player window: a video surface with the system controls and
+/// the button that moves the video into the floating mini player.
 struct PlayerView: View {
     @ObservedObject var player: PlayerViewModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Group {
-            if player.hasVideo {
-                PlayerSurface(player: player.player)
+            if player.isFloating {
+                VStack(spacing: 12) {
+                    Image(systemName: "pip").font(.system(size: 42)).foregroundStyle(.secondary)
+                    Text("Видео в мини-плеере").foregroundStyle(.secondary)
+                    Button("Вернуть в окно") { player.returnFromFloating() }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if player.hasVideo {
+                PlayerStage(player: player)
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "play.rectangle").font(.system(size: 42)).foregroundStyle(.secondary)
@@ -19,13 +26,60 @@ struct PlayerView: View {
         }
         .frame(minWidth: 640, minHeight: 360)
         .navigationTitle(player.title)
+        .onAppear {
+            player.showWindow = {
+                openWindow(id: "player")
+                NSApp.activate()
+            }
+        }
         .onDisappear { player.windowClosed() }
     }
 }
 
-/// AVKit's own view: timeline, volume, speed, fullscreen and the PIP button.
-/// The system PIP window floats above all apps and is moved anywhere with the
-/// trackpad or the mouse.
+/// The video with the mini player button in the top-left corner, where the
+/// system PIP button used to be; it shows while the pointer moves over the video.
+private struct PlayerStage: View {
+    @ObservedObject var player: PlayerViewModel
+    @State private var showsButton = false
+    @State private var hideButton: Task<Void, Never>?
+
+    var body: some View {
+        PlayerSurface(player: player.player)
+            .overlay(alignment: .topLeading) {
+                Button { player.enterFloating() } label: {
+                    Image(systemName: "pip.enter")
+                        .font(.system(size: 17, weight: .medium))
+                        .frame(width: 52, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white)
+                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .help("Мини-плеер (⌥⌘P)")
+                .keyboardShortcut("p", modifiers: [.command, .option])
+                .padding(12)
+                .opacity(showsButton ? 1 : 0)
+                .animation(.easeOut(duration: 0.2), value: showsButton)
+            }
+            .onContinuousHover { phase in
+                hideButton?.cancel()
+                switch phase {
+                case .active:
+                    showsButton = true
+                    hideButton = Task {
+                        try? await Task.sleep(for: .seconds(3))
+                        if !Task.isCancelled { showsButton = false }
+                    }
+                case .ended:
+                    showsButton = false
+                }
+            }
+    }
+}
+
+/// AVKit's own view: timeline, volume, speed and fullscreen. Its PIP is off:
+/// the system PIP window cannot be moved with trackpad gestures, the app's
+/// mini player can.
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
 
@@ -34,7 +88,7 @@ struct PlayerSurface: NSViewRepresentable {
         view.player = player
         view.controlsStyle = .default
         view.videoGravity = .resizeAspect
-        view.allowsPictureInPicturePlayback = true
+        view.allowsPictureInPicturePlayback = false
         return view
     }
 

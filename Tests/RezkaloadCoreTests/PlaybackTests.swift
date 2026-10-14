@@ -50,3 +50,54 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(roundtrip.first?.playbackDuration, 1800)
     }
 }
+
+final class FloatingWindowGeometryTests: XCTestCase {
+    private let screen = CGRect(x: 0, y: 0, width: 1440, height: 875)
+    private let frame = CGRect(x: 500, y: 300, width: 400, height: 225)
+
+    func testWindowFollowsTheFingers() {
+        // Natural scrolling: fingers right and up give positive x, negative y deltas.
+        let natural = FloatingWindowGeometry.moved(frame, scrollDeltaX: 30, scrollDeltaY: -20, natural: true, screens: [screen])
+        XCTAssertEqual(natural.origin, CGPoint(x: 530, y: 320))
+        // Classic scrolling reports the same finger motion with opposite signs.
+        let classic = FloatingWindowGeometry.moved(frame, scrollDeltaX: -30, scrollDeltaY: 20, natural: false, screens: [screen])
+        XCTAssertEqual(classic.origin, CGPoint(x: 530, y: 320))
+        XCTAssertEqual(natural.size, frame.size)
+    }
+
+    func testWindowStaysOnScreen() {
+        let moved = FloatingWindowGeometry.moved(frame, scrollDeltaX: 5000, scrollDeltaY: 5000, natural: true, screens: [screen])
+        XCTAssertEqual(moved.origin, CGPoint(x: 1040, y: 0))
+    }
+
+    func testWindowCrossesToAnotherDisplayWithItsCenter() {
+        let right = CGRect(x: 1440, y: 0, width: 1920, height: 1055)
+        let start = CGRect(x: 1000, y: 300, width: 400, height: 225)
+        // The center is still on the first display: the window stops at its edge.
+        let edge = FloatingWindowGeometry.moved(start, scrollDeltaX: 100, scrollDeltaY: 0, natural: true, screens: [screen, right])
+        XCTAssertEqual(edge.minX, 1040)
+        // The center crossed: the window continues on the second display.
+        let crossed = FloatingWindowGeometry.moved(start, scrollDeltaX: 300, scrollDeltaY: 0, natural: true, screens: [screen, right])
+        XCTAssertEqual(crossed.minX, 1440)
+    }
+
+    func testPinchScalesAroundCenterKeepingAspect() {
+        let bigger = FloatingWindowGeometry.resized(frame, scale: 1.5, aspect: 16 / 9, screens: [screen])
+        XCTAssertEqual(bigger.width, 600)
+        XCTAssertEqual(bigger.height, 337.5)
+        XCTAssertEqual(bigger.midX, frame.midX)
+        XCTAssertEqual(bigger.midY, frame.midY)
+        let tiny = FloatingWindowGeometry.resized(frame, scale: 0.1, aspect: 16 / 9, screens: [screen])
+        XCTAssertEqual(tiny.width, FloatingWindowGeometry.minWidth)
+        let huge = FloatingWindowGeometry.resized(frame, scale: 10, aspect: 16 / 9, screens: [screen])
+        XCTAssertLessThanOrEqual(huge.height, screen.height)
+        XCTAssertTrue(screen.contains(huge))
+    }
+
+    func testFirstAppearanceInBottomRightCorner() {
+        let frame = FloatingWindowGeometry.initial(aspect: 16 / 9, screen: screen)
+        XCTAssertEqual(frame.maxX, screen.maxX - FloatingWindowGeometry.margin)
+        XCTAssertEqual(frame.minY, FloatingWindowGeometry.margin)
+        XCTAssertEqual(frame.width, FloatingWindowGeometry.defaultWidth)
+    }
+}
