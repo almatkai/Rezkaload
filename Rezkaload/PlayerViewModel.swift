@@ -51,45 +51,50 @@ final class PlayerViewModel: ObservableObject {
 
     /// Plays the video, continuing from the saved bookmark when there is one.
     /// Opening the video that is already loaded just continues playing it.
+    /// If the local file is not downloaded or missing, falls back immediately to online streaming.
     func open(_ item: DownloadItem) {
-        guard let file = downloadVM.playableFile(item) else { return }
-        leaveFloating()
-        activeItemID = item.id
-        if self.item?.id == item.id && self.stream == nil {
-            if finishedCurrent {
-                player.seek(to: .zero) { _ in }
-                finishedCurrent = false
+        if let file = downloadVM.playableFile(item) {
+            leaveFloating()
+            activeItemID = item.id
+            if self.item?.id == item.id && self.stream == nil {
+                if finishedCurrent {
+                    player.seek(to: .zero) { _ in }
+                    finishedCurrent = false
+                }
+                player.play()
+                return
             }
-            player.play()
-            return
-        }
-        persist()
-        self.stream = nil
-        self.playbackError = nil
-        self.item = item
-        duration = item.playbackDuration
-        finishedCurrent = false
-        player.automaticallyWaitsToMinimizeStalling = false
-        startScope(for: item)
+            persist()
+            self.stream = nil
+            self.playbackError = nil
+            self.item = item
+            duration = item.playbackDuration
+            finishedCurrent = false
+            player.automaticallyWaitsToMinimizeStalling = false
+            startScope(for: item)
 
-        let media = AVPlayerItem(url: file)
-        observe(media: media)
-        player.replaceCurrentItem(with: media)
+            let media = AVPlayerItem(url: file)
+            observe(media: media)
+            player.replaceCurrentItem(with: media)
 
-        if let saved = PlaybackResume.position(saved: item.playbackPosition, duration: item.playbackDuration) {
-            Task { @MainActor in
-                await player.seek(to: CMTime(seconds: saved, preferredTimescale: 600),
-                                  toleranceBefore: .zero, toleranceAfter: .zero)
+            if let saved = PlaybackResume.position(saved: item.playbackPosition, duration: item.playbackDuration) {
+                Task { @MainActor in
+                    await player.seek(to: CMTime(seconds: saved, preferredTimescale: 600),
+                                      toleranceBefore: .zero, toleranceAfter: .zero)
+                    player.play()
+                }
+            } else {
                 player.play()
             }
+            // The row needs the duration for «осталось ~18 мин»; local files load it quickly.
+            Task { [weak self] in
+                guard let seconds = try? await media.asset.load(.duration).seconds,
+                      seconds.isFinite, seconds > 0 else { return }
+                self?.duration = seconds
+            }
         } else {
-            player.play()
-        }
-        // The row needs the duration for «осталось ~18 мин»; local files load it quickly.
-        Task { [weak self] in
-            guard let seconds = try? await media.asset.load(.duration).seconds,
-                  seconds.isFinite, seconds > 0 else { return }
-            self?.duration = seconds
+            // Local file is not on disk: immediately stream online without error!
+            streamItem(item)
         }
     }
 
@@ -120,6 +125,7 @@ final class PlayerViewModel: ObservableObject {
         player.replaceCurrentItem(with: media)
 
         let savedPosition = StreamResumeStore.position(for: stream.id, duration: stream.duration)
+            ?? (downloadItemID.flatMap { id in downloadVM.downloadHistory.first { $0.id == id }?.playbackPosition })
         if let saved = PlaybackResume.position(saved: savedPosition, duration: stream.duration) {
             Task { @MainActor in
                 await player.seek(to: CMTime(seconds: saved, preferredTimescale: 600),

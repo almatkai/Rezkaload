@@ -539,17 +539,20 @@ final class DownloadViewModel: ObservableObject {
 
     // MARK: Playback
 
-    /// The completed file to play, or nil after presenting why it cannot play.
+    /// The completed file to play if present on disk, else nil for online streaming fallback.
     func playableFile(_ item: DownloadItem) -> URL? {
         guard let file = item.filePath, FileManager.default.fileExists(atPath: file.path) else {
-            present(MediaFailure("Файл не найден: возможно, он перемещён или удалён.")); return nil
+            return nil
         }
         return file
     }
 
     /// The previous behaviour: hand the file to the system player.
     func openExternal(_ item: DownloadItem) {
-        guard let file = playableFile(item) else { return }
+        guard let file = playableFile(item) else {
+            present(MediaFailure("Файл не найден: возможно, он перемещён или удалён."))
+            return
+        }
         NSWorkspace.shared.open(file)
     }
 

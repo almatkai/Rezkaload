@@ -138,19 +138,24 @@ private struct DownloadRow: View {
     @Environment(\.openWindow) private var openWindow
     @State private var hoveringStatus = false
 
-    private var hasFile: Bool { item.status == .completed && item.filePath != nil }
+    private var hasFileOnDisk: Bool {
+        guard let file = item.filePath else { return false }
+        return FileManager.default.fileExists(atPath: file.path)
+    }
+    private var hasFile: Bool { item.status == .completed && hasFileOnDisk }
     private var watched: Bool { item.watched == true }
     private var resumePosition: Double? {
         PlaybackResume.position(saved: item.playbackPosition, duration: item.playbackDuration)
     }
 
-    /// Plays in the app's own window; the bookmark is kept by the player.
+    /// Plays in the app's own window; if the local file is present it plays locally,
+    /// otherwise it immediately streams online without showing an error dialog.
     private func watch() {
-        if hasFile {
+        if hasFileOnDisk {
             player.open(item)
             openWindow(id: "player")
             NSApp.activate()
-        } else if item.status == .streamed {
+        } else {
             player.streamItem(item)
             openWindow(id: "player")
             NSApp.activate()
@@ -183,7 +188,7 @@ private struct DownloadRow: View {
         .padding(compact ? 6 : 12)
         .background(compact ? Color.clear : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if hasFile || item.status == .streamed { watch() } }
+        .onTapGesture(count: 2) { watch() }
         .contextMenu { actions }
     }
 
@@ -302,11 +307,12 @@ private struct DownloadRow: View {
                 .help("Скачать видео, чтобы продолжить просмотр в офлайне с места остановки")
             }
         case .completed:
-            if hasFile {
-                Button { watch() } label: { Label(resumePosition == nil ? "Смотреть" : "Продолжить", systemImage: "play.fill") }
+            Button { watch() } label: { Label(resumePosition == nil ? "Смотреть" : "Продолжить", systemImage: "play.fill") }
+            if hasFileOnDisk {
                 Button { downloadVM.openInFinder(item) } label: { Label("В Finder", systemImage: "folder") }
             } else if item.spec != nil {
-                Button { downloadVM.resume(item) } label: { Label("Скачать снова", systemImage: "arrow.down.to.line") }
+                Button { downloadVM.enqueueStreamForDownload(item) } label: { Label("Скачать", systemImage: "arrow.down.to.line") }
+                    .help("Файл не на диске. Нажмите, чтобы скачать для просмотра в офлайне.")
             }
         }
         }
@@ -331,13 +337,13 @@ private struct DownloadRow: View {
     }
 
     @ViewBuilder private var actions: some View {
-        if hasFile {
+        if hasFileOnDisk {
             Button("Смотреть") { watch() }
             Button("Открыть во внешнем плеере") { downloadVM.openExternal(item) }
             Button("Показать в Finder") { downloadVM.openInFinder(item) }
             Button(watched ? "Снять отметку «Просмотрено»" : "Отметить как просмотренное") { downloadVM.setWatched(item, !watched) }
             Divider()
-        } else if item.status == .streamed {
+        } else {
             Button(resumePosition == nil ? "Смотреть онлайн" : "Продолжить онлайн") { watch() }
             if item.spec != nil {
                 Button("Скачать для офлайна") { downloadVM.enqueueStreamForDownload(item) }
@@ -372,11 +378,11 @@ private struct DownloadRow: View {
         var parts = [item.displayState.label]
         switch item.status {
         case .completed:
-            if item.filePath == nil { parts = ["Файл удалён"] }
+            if !hasFileOnDisk { parts = ["Файл не на диске (доступен онлайн)"] }
             else if watched { parts.append("просмотрено") }
             if let resume = resumePosition { parts.append("смотрели до " + PlaybackResume.clock(resume)) }
-            if !item.timeSpend.isEmpty, item.filePath != nil { parts.append(item.timeSpend) }
-            if let ext = item.filePath?.pathExtension, !ext.isEmpty { parts.append(ext.uppercased()) }
+            if !item.timeSpend.isEmpty, hasFileOnDisk { parts.append(item.timeSpend) }
+            if let ext = item.filePath?.pathExtension, !ext.isEmpty, hasFileOnDisk { parts.append(ext.uppercased()) }
         case .streamed:
             if watched { parts.append("просмотрено") }
             else if let resume = resumePosition { parts.append("смотрели до " + PlaybackResume.clock(resume)) }
