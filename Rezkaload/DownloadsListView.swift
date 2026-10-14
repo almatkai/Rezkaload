@@ -196,10 +196,7 @@ private struct DownloadRow: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(item.movieName).font(.callout.weight(.medium)).lineLimit(compact ? 2 : nil)
                 .foregroundStyle(watched ? .secondary : .primary).help(item.movieName)
-            HStack(alignment: .top, spacing: 5) {
-                statusIcon
-                Text(statusLine).monospacedDigit().lineLimit(2)
-            }.font(.caption).foregroundStyle(.secondary)
+            Text(statusLine).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(2)
             if item.displayState != .restartRequired && item.displayState != .unavailable &&
                 (item.status == .downloading || (item.status != .completed && item.progress > 0 && item.resume != nil)) {
                 ProgressView(value: Double(min(100, max(0, item.progress))), total: 100)
@@ -220,11 +217,6 @@ private struct DownloadRow: View {
         case .unavailable: return .red
         case .queued, .stopped: return .secondary
         }
-    }
-
-    private var statusIcon: some View {
-        Image(systemName: watched && hasFile ? "eye.fill" : item.displayState.symbol)
-            .foregroundStyle(stateColor)
     }
 
     /// Primary actions and explicit cleanup; secondary actions remain in «…».
