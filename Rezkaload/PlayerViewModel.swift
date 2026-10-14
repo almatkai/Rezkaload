@@ -3,13 +3,15 @@ import Combine
 import Foundation
 
 /// One player window over the downloads history: continues from the saved
-/// bookmark, saves the position while watching, and moves the video into the
-/// floating mini player above everything.
+/// bookmark, saves the position while watching, streams live HLS media
+/// directly without downloading, and moves the video into the floating mini player.
 @MainActor
 final class PlayerViewModel: ObservableObject {
     @Published private(set) var item: DownloadItem?
+    @Published private(set) var stream: StreamItem?
     @Published private(set) var duration: Double?
     @Published private(set) var isFloating = false
+    @Published private(set) var playbackError: String?
 
     /// Brings the player window to the front; the window sets it when it appears.
     var showWindow: (() -> Void)?
@@ -19,6 +21,7 @@ final class PlayerViewModel: ObservableObject {
     private let downloadVM: DownloadViewModel
     private var timeObserver: Any?
     private var endObservation: AnyCancellable?
+    private var statusObservation: AnyCancellable?
     // Security scopes stay open for the session: reopening an already loaded
     // video must keep working after its window was closed.
     private var scopes: Set<URL> = []
@@ -41,16 +44,16 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    var title: String { item?.movieName ?? "Плеер" }
+    var title: String { stream?.title ?? item?.movieName ?? "Плеер" }
     var hasVideo: Bool { player.currentItem != nil }
+    var isStreaming: Bool { stream != nil }
 
     /// Plays the video, continuing from the saved bookmark when there is one.
     /// Opening the video that is already loaded just continues playing it.
     func open(_ item: DownloadItem) {
         guard let file = downloadVM.playableFile(item) else { return }
-        // «Смотреть» plays in the window it opens.
         leaveFloating()
-        if self.item?.id == item.id {
+        if self.item?.id == item.id && self.stream == nil {
             if finishedCurrent {
                 player.seek(to: .zero) { _ in }
                 finishedCurrent = false
@@ -59,16 +62,17 @@ final class PlayerViewModel: ObservableObject {
             return
         }
         persist()
+        self.stream = nil
+        self.playbackError = nil
         self.item = item
         duration = item.playbackDuration
         finishedCurrent = false
+        player.automaticallyWaitsToMinimizeStalling = false
         startScope(for: item)
 
         let media = AVPlayerItem(url: file)
+        observe(media: media)
         player.replaceCurrentItem(with: media)
-        endObservation = NotificationCenter.default
-            .publisher(for: NSNotification.Name.AVPlayerItemDidPlayToEndTime, object: media)
-            .sink { [weak self] _ in Task { @MainActor in self?.playbackEnded() } }
 
         if let saved = PlaybackResume.position(saved: item.playbackPosition, duration: item.playbackDuration) {
             Task { @MainActor in
@@ -85,6 +89,55 @@ final class PlayerViewModel: ObservableObject {
                   seconds.isFinite, seconds > 0 else { return }
             self?.duration = seconds
         }
+    }
+
+    /// Streams an HLS video directly from the network without downloading.
+    func stream(_ stream: StreamItem) {
+        leaveFloating()
+        if self.stream?.id == stream.id && self.item == nil {
+            if finishedCurrent {
+                player.seek(to: .zero) { _ in }
+                finishedCurrent = false
+            }
+            player.play()
+            return
+        }
+        persist()
+        self.item = nil
+        self.playbackError = nil
+        self.stream = stream
+        duration = stream.duration
+        finishedCurrent = false
+        // Online streams need stalling minimization enabled to buffer before playback.
+        player.automaticallyWaitsToMinimizeStalling = true
+
+        let asset = AVURLAsset(url: stream.url, options: ["AVURLAssetHTTPHeaderFieldsKey": stream.httpHeaders])
+        let media = AVPlayerItem(asset: asset)
+        observe(media: media)
+        player.replaceCurrentItem(with: media)
+
+        let savedPosition = StreamResumeStore.position(for: stream.id, duration: stream.duration)
+        if let saved = PlaybackResume.position(saved: savedPosition, duration: stream.duration) {
+            Task { @MainActor in
+                await player.seek(to: CMTime(seconds: saved, preferredTimescale: 600),
+                                  toleranceBefore: .zero, toleranceAfter: .zero)
+                player.play()
+            }
+        } else {
+            player.play()
+        }
+
+        Task { [weak self] in
+            guard let seconds = try? await media.asset.load(.duration).seconds,
+                  seconds.isFinite, seconds > 0 else { return }
+            self?.duration = seconds
+        }
+    }
+
+    /// Retries playing the current stream or file if an error occurred.
+    func retry() {
+        if let stream { self.stream(stream) }
+        else if let item { self.open(item) }
     }
 
     /// The player window closed: the bookmark is saved, the video stays loaded
@@ -121,17 +174,41 @@ final class PlayerViewModel: ObservableObject {
         isFloating = false
     }
 
+    private func observe(media: AVPlayerItem) {
+        endObservation = NotificationCenter.default
+            .publisher(for: NSNotification.Name.AVPlayerItemDidPlayToEndTime, object: media)
+            .sink { [weak self] _ in Task { @MainActor in self?.playbackEnded() } }
+
+        statusObservation = media.publisher(for: \.status)
+            .sink { [weak self] status in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if status == .failed {
+                        self.playbackError = media.error?.localizedDescription ?? "Ошибка воспроизведения потока"
+                    } else if status == .readyToPlay {
+                        self.playbackError = nil
+                    }
+                }
+            }
+    }
+
     private func playbackEnded() {
         finishedCurrent = true
-        guard let item else { return }
-        downloadVM.markPlaybackFinished(item.id)
+        if let item {
+            downloadVM.markPlaybackFinished(item.id)
+        } else if let stream {
+            StreamResumeStore.clear(for: stream.id)
+        }
     }
 
     private func persist(position: Double? = nil) {
-        guard let item else { return }
         let position = position ?? player.currentTime().seconds
         guard position.isFinite, position > 0 else { return }
-        downloadVM.savePlayback(item.id, position: position, duration: duration)
+        if let item {
+            downloadVM.savePlayback(item.id, position: position, duration: duration)
+        } else if let stream {
+            StreamResumeStore.save(for: stream.id, position: position, duration: duration)
+        }
     }
 
     private func startScope(for item: DownloadItem) {

@@ -64,6 +64,41 @@ struct MediaPlaylist: Sendable {
     var duration: Double { segments.reduce(0) { $0 + $1.duration } }
 }
 
+/// Streaming playback descriptor: can be played directly in-app via AVPlayer
+/// without downloading files or writing anything to disk.
+struct StreamItem: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    let title: String
+    let url: URL
+    let referer: URL?
+    let duration: Double?
+    let qualityHeight: Int?
+    let subtitles: [SubtitleTrack]
+
+    init(id: String, title: String, url: URL, referer: URL? = nil, duration: Double? = nil,
+         qualityHeight: Int? = nil, subtitles: [SubtitleTrack] = []) {
+        self.id = id
+        self.title = title
+        self.url = url
+        self.referer = referer
+        self.duration = duration
+        self.qualityHeight = qualityHeight
+        self.subtitles = subtitles
+    }
+
+    /// Headers required by HLS servers (such as Cinemar / Rezka CDN)
+    /// to authenticate and allow stream playlist and segment requests.
+    var httpHeaders: [String: String] {
+        var headers: [String: String] = [
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 Safari/605.1.15"
+        ]
+        if let referer {
+            headers["Referer"] = referer.absoluteString
+        }
+        return headers
+    }
+}
+
 // Value semantics keep UI/persistence mutations on the main actor. Optional new
 // fields allow existing v2 histories to decode without losing completed downloads.
 struct DownloadItem: Identifiable, Codable {

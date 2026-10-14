@@ -7,6 +7,7 @@ struct ContentView: View {
     @StateObject private var media = MediaViewModel()
     @State private var showEpisodes = false
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     private var isLink: Bool {
         let value = media.link.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -175,7 +176,27 @@ struct ContentView: View {
 
     private func movieCard(_ catalog: MediaCatalog) -> some View {
         HStack(alignment: .top, spacing: 24) {
-            poster(catalog.posterURL).frame(width: 130, height: 195)
+            ZStack(alignment: .center) {
+                poster(catalog.posterURL)
+                if media.streamItem != nil {
+                    Button { watchStream() } label: {
+                        Circle()
+                            .fill(.ultraThinMaterial)
+                            .frame(width: 44, height: 44)
+                            .overlay(
+                                Image(systemName: "play.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.primary)
+                                    .offset(x: 1.5)
+                            )
+                            .shadow(color: .black.opacity(0.35), radius: 4, x: 0, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Смотреть онлайн")
+                    .accessibilityLabel("Смотреть онлайн")
+                }
+            }
+            .frame(width: 130, height: 195)
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(catalog.title).font(.system(size: 25, weight: .semibold)).textSelection(.enabled)
@@ -240,7 +261,7 @@ struct ContentView: View {
                 Spacer()
                 Button("Настройки…") { openSettings() }
             }
-            HStack {
+            HStack(spacing: 12) {
                 Text("Только доступные варианты плеера").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if !media.episodes.isEmpty {
@@ -252,10 +273,23 @@ struct ContentView: View {
                         downloadVM.enqueue([spec], catalog: media.catalog, directory: directory)
                     }
                 } label: { Label("Скачать видео", systemImage: "arrow.down.to.line") }
-                    .buttonStyle(.borderedProminent)
                     .disabled(media.spec == nil || directoryVM.directory == nil)
+
+                Button {
+                    watchStream()
+                } label: { Label("Смотреть онлайн", systemImage: "play.fill") }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(media.streamItem == nil)
+                    .help("Смотреть в плеере приложения без скачивания на диск")
             }
         }
+    }
+
+    private func watchStream() {
+        guard let stream = media.streamItem else { return }
+        player.stream(stream)
+        openWindow(id: "player")
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func durationText(_ value: Double) -> String {

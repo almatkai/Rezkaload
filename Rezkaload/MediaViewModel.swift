@@ -84,6 +84,46 @@ final class MediaViewModel: ObservableObject {
         }, voiceTitle: selectedVoice?.title, height: quality.height)
     }
 
+    /// Current stream title for display in the player window.
+    var streamTitle: String {
+        guard let catalog else { return "Видео" }
+        var parts: [String] = [catalog.title + (catalog.year.isEmpty ? "" : " (\(catalog.year))")]
+        let folders = folderChoices.compactMap { choice in
+            choice.nodes.first { $0.id == choice.selection }?.title
+        }
+        parts += folders
+        if let voice = selectedVoice?.title, !voice.isEmpty {
+            parts.append(voice)
+        }
+        if let quality = selectedQuality {
+            parts.append(quality.label)
+        }
+        return parts.joined(separator: " — ")
+    }
+
+    /// Streamable item ready for in-app AVPlayer streaming without downloading.
+    var streamItem: StreamItem? {
+        guard let catalog, let source, !isLoading, !isResolving,
+              let quality = selectedQuality,
+              catalog.directURL != nil || selectedVoice != nil else { return nil }
+        let id = streamID(catalog: catalog, quality: quality)
+        return StreamItem(
+            id: id,
+            title: streamTitle,
+            url: quality.url,
+            referer: source.referer,
+            duration: source.duration,
+            qualityHeight: quality.height,
+            subtitles: source.subtitles
+        )
+    }
+
+    private func streamID(catalog: MediaCatalog, quality: VideoQuality) -> String {
+        let folderPart = folderIDs.joined(separator: "/")
+        let voicePart = selectedVoice?.id ?? selectedVoice?.title ?? ""
+        return "\(catalog.pageURL.absoluteString)#\(folderPart)#\(voicePart)#\(quality.height)"
+    }
+
     private func spec(catalog: MediaCatalog, folderTitles: [String], voiceTitle: String?, height: Int) -> DownloadSpec {
         DownloadSpec(pageURL: catalog.pageURL, title: catalog.title, year: catalog.year,
                      folderTitles: folderTitles, voiceTitle: voiceTitle, qualityHeight: height)

@@ -161,3 +161,31 @@ enum PlaybackResume {
             : String(format: "%02d:%02d", value / 60, value % 60)
     }
 }
+
+/// Stores and retrieves stream bookmarks in UserDefaults so that in-app
+/// streaming can resume where the user left off even without downloading.
+enum StreamResumeStore {
+    private static let keyPrefix = "rezkaload_stream_bookmark_"
+
+    static func position(for id: String, duration: Double?, defaults: UserDefaults = .standard) -> Double? {
+        let key = keyPrefix + id
+        guard let dict = defaults.dictionary(forKey: key),
+              let pos = dict["pos"] as? Double else { return nil }
+        let dur = (dict["dur"] as? Double) ?? duration
+        return PlaybackResume.position(saved: pos, duration: dur)
+    }
+
+    static func save(for id: String, position: Double, duration: Double?, defaults: UserDefaults = .standard) {
+        guard position.isFinite, position > 0 else { return }
+        let key = keyPrefix + id
+        var dict: [String: Any] = ["pos": position, "updated": Date().timeIntervalSince1970]
+        if let duration, duration.isFinite, duration > 0 {
+            dict["dur"] = duration
+        }
+        defaults.set(dict, forKey: key)
+    }
+
+    static func clear(for id: String, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: keyPrefix + id)
+    }
+}
