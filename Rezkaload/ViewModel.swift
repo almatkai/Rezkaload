@@ -141,7 +141,8 @@ final class DownloadViewModel: ObservableObject {
     private func rebalance() {
         guard !preparingForAppUpdate else { return }
         let candidates = downloadHistory.filter {
-            ($0.status == .queued || jobs[$0.id] != nil) && stopIntents[$0.id] == nil && !removingIDs.contains($0.id)
+            ($0.status == .queued || jobs[$0.id] != nil) && $0.displayState != .unavailable &&
+                stopIntents[$0.id] == nil && !removingIDs.contains($0.id)
         }.sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
         let desired = Set(candidates.prefix(max(1, maxConcurrent)).map(\.id))
         for item in candidates where jobs[item.id] != nil && !desired.contains(item.id) {
@@ -255,7 +256,7 @@ final class DownloadViewModel: ObservableObject {
             }
         }
         // A paused job may still be draining. Resume only after its writer closes.
-        if stopIntents[item.id] == .pause { stopIntents[item.id] = .yield }
+        if stopIntents[item.id] != nil { stopIntents[item.id] = .yield }
         rebalance()
     }
 
