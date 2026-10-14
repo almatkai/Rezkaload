@@ -21,7 +21,7 @@ ARCHIVE="$OUTPUT/Rezkaload-$TAG.zip"
 [[ ! -e "$ARCHIVE" ]] || { echo 'Output archive already exists; use a fresh output directory' >&2; exit 1; }
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$ARCHIVE"
 if [[ -n "${4:-}" ]]; then cp "$4" "${ARCHIVE%.zip}.md"; fi
-PREFIX="${UPDATE_DOWNLOAD_PREFIX:-https://github.com/almatkai/Rezkaload/releases/download/$TAG/}"
+PREFIX="${UPDATE_DOWNLOAD_PREFIX:-https://github.com/almatkai/Rezkaload-updates/releases/download/$TAG/}"
 "$TOOLS/generate_appcast" --account "$ACCOUNT" --maximum-deltas 0 --embed-release-notes \
   --download-url-prefix "$PREFIX" -o "$OUTPUT/appcast.xml" "$OUTPUT"
 "$TOOLS/sign_update" --account "$ACCOUNT" --verify "$OUTPUT/appcast.xml"
