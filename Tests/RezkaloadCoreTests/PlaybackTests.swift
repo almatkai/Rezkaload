@@ -101,6 +101,40 @@ final class PlaybackTests: XCTestCase {
         StreamResumeStore.save(for: streamId, position: 3, duration: 1800, defaults: defaults)
         XCTAssertNil(StreamResumeStore.position(for: streamId, duration: 1800, defaults: defaults))
     }
+
+    func testStreamDownloadItemPreservesBookmarkWhenQueuedForDownload() throws {
+        let spec = DownloadSpec(pageURL: URL(string: "https://example.com/movie.html")!,
+                                title: "Movie", year: "2024", folderTitles: [], voiceTitle: "Dub", qualityHeight: 1080)
+        let streamURL = URL(string: "https://example.com/stream.m3u8")!
+        let referer = URL(string: "https://example.com/embed")!
+        var item = DownloadItem(streamSpec: spec, streamURL: streamURL, referer: referer, directoryURL: nil)
+
+        XCTAssertEqual(item.status, .streamed)
+        XCTAssertEqual(item.displayState, .streamed)
+        XCTAssertEqual(item.displayState.symbol, "play.circle.fill")
+        XCTAssertEqual(item.displayState.label, "Онлайн-просмотр")
+        XCTAssertFalse(item.status.isActive)
+
+        // Save position while streaming
+        item.playbackPosition = 900
+        item.playbackDuration = 1800
+
+        // User decides to download for offline viewing
+        item.status = .queued
+        item.directory = "/tmp"
+
+        XCTAssertEqual(item.playbackPosition, 900)
+        XCTAssertEqual(item.playbackDuration, 1800)
+
+        // Encode and decode roundtrip
+        let data = try JSONEncoder().encode([item])
+        let decoded = try JSONDecoder().decode([DownloadItem].self, from: data)[0]
+
+        XCTAssertEqual(decoded.playbackPosition, 900)
+        XCTAssertEqual(decoded.playbackDuration, 1800)
+        XCTAssertEqual(decoded.streamURL, streamURL)
+        XCTAssertEqual(decoded.streamReferer, referer)
+    }
 }
 
 final class FloatingWindowGeometryTests: XCTestCase {
