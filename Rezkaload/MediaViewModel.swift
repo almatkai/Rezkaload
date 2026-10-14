@@ -142,6 +142,15 @@ final class MediaViewModel: ObservableObject {
         load(keepingResults: true)
     }
 
+    /// Dismiss the preview without touching queued downloads or their catalogs.
+    func closePreview() {
+        searchTask?.cancel(); loadTask?.cancel(); sourceTask?.cancel()
+        loadID = UUID(); sourceID = UUID()
+        catalog = nil; source = nil; searchResults = nil; errorMessage = nil
+        isLoading = false; isResolving = false; isSearching = false
+        folderIDs = []; voiceID = ""; qualityID = ""
+    }
+
     func backToResults() {
         loadTask?.cancel(); sourceTask?.cancel()
         loadID = UUID(); sourceID = UUID()

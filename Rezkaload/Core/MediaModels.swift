@@ -2,8 +2,11 @@ import Foundation
 
 struct MediaFailure: LocalizedError, Sendable {
     let message: String
+    let preventsContinuation: Bool
     var errorDescription: String? { message }
-    init(_ message: String) { self.message = message }
+    init(_ message: String, preventsContinuation: Bool = false) {
+        self.message = message; self.preventsContinuation = preventsContinuation
+    }
 }
 
 struct CatalogNode: Codable, Identifiable, Sendable {
@@ -87,6 +90,9 @@ struct DownloadItem: Identifiable, Codable {
     var remainingSeconds: Double?
     var note: String?
     var watched: Bool?
+    // Optional for backward-compatible decoding of earlier histories.
+    var parallelism: Int?
+    var recovery: DownloadRecovery?
     // In-app player: where the user stopped and the file duration once known.
     // Optional so older histories decode without losing completed downloads.
     var playbackPosition: Double?
@@ -110,6 +116,51 @@ struct DownloadItem: Identifiable, Codable {
             }
         }
         var isActive: Bool { self == .queued || self == .downloading || self == .paused }
+    }
+
+    enum DownloadRecovery: String, Codable { case restartRequired, unavailable }
+
+    enum DisplayState: Equatable {
+        case downloaded, downloading, queued, paused, stopped, retryableError, unavailable, restartRequired
+        var label: String {
+            switch self {
+            case .downloaded: return "Скачано"
+            case .downloading: return "В процессе"
+            case .queued: return "В очереди"
+            case .paused: return "На паузе"
+            case .stopped: return "Остановлено"
+            case .retryableError: return "Ошибка — можно повторить"
+            case .unavailable: return "Невозможно продолжить"
+            case .restartRequired: return "Нужно скачать заново"
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .downloaded: return "checkmark.circle.fill"
+            case .downloading: return "arrow.down.circle.fill"
+            case .queued: return "clock.fill"
+            case .paused: return "pause.circle.fill"
+            case .stopped: return "stop.circle.fill"
+            case .retryableError: return "exclamationmark.triangle.fill"
+            case .unavailable: return "xmark.octagon.fill"
+            case .restartRequired: return "arrow.clockwise.circle.fill"
+            }
+        }
+    }
+
+    var displayState: DisplayState {
+        if status == .downloading { return .downloading }
+        if status == .completed, filePath != nil { return .downloaded }
+        if recovery == .unavailable || spec == nil { return .unavailable }
+        if recovery == .restartRequired || (status == .completed && filePath == nil) { return .restartRequired }
+        switch status {
+        case .completed: return .downloaded
+        case .downloading: return .downloading
+        case .queued: return .queued
+        case .paused: return .paused
+        case .cancelled: return .stopped
+        case .failed: return .retryableError
+        }
     }
 
     /// Hidden partial beside the destination: a same-volume atomic move, and a

@@ -73,12 +73,21 @@ final class FloatingWindowGeometryTests: XCTestCase {
     func testWindowCrossesToAnotherDisplayWithItsCenter() {
         let right = CGRect(x: 1440, y: 0, width: 1920, height: 1055)
         let start = CGRect(x: 1000, y: 300, width: 400, height: 225)
-        // The center is still on the first display: the window stops at its edge.
+        // The video can straddle an adjacent boundary without snapping.
         let edge = FloatingWindowGeometry.moved(start, scrollDeltaX: 100, scrollDeltaY: 0, natural: true, screens: [screen, right])
-        XCTAssertEqual(edge.minX, 1040)
-        // The center crossed: the window continues on the second display.
+        XCTAssertEqual(edge.minX, 1100)
+        // The center crossed: the window continues smoothly on the second display.
         let crossed = FloatingWindowGeometry.moved(start, scrollDeltaX: 300, scrollDeltaY: 0, natural: true, screens: [screen, right])
-        XCTAssertEqual(crossed.minX, 1440)
+        XCTAssertEqual(crossed.minX, 1300)
+    }
+
+    func testSmallGestureDeltasCanCrossAdjacentDisplayBoundary() {
+        let right = CGRect(x: 1440, y: 0, width: 1920, height: 1055)
+        var value = CGRect(x: 1000, y: 300, width: 400, height: 225)
+        for _ in 0..<100 {
+            value = FloatingWindowGeometry.moved(value, scrollDeltaX: 5, scrollDeltaY: 0, natural: true, screens: [screen, right])
+        }
+        XCTAssertEqual(value.minX, 1500, "Clamping each small delta must not trap the player on the first screen")
     }
 
     func testPinchScalesAroundCenterKeepingAspect() {

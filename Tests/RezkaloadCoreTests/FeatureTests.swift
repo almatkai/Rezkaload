@@ -133,12 +133,24 @@ final class FeatureTests: XCTestCase {
         var item = DownloadItem(spec: spec(["Сезон 1", "Серия 1"]), directoryURL: folder, position: 3)
         item.resume = ResumeState(fingerprint: "2-abc", segmentsDone: 1, bytesDone: 376)
         item.status = .paused
+        item.parallelism = 12
         let decoded = try JSONDecoder().decode([DownloadItem].self, from: JSONEncoder().encode([item]))[0]
         XCTAssertEqual(decoded.spec, item.spec)
         XCTAssertEqual(decoded.resume, item.resume)
         XCTAssertEqual(decoded.status, .paused)
         XCTAssertEqual(decoded.queuePosition, 3)
+        XCTAssertEqual(decoded.parallelism, 12)
         XCTAssertEqual(decoded.partialName, ".rezkaload-\(item.id.uuidString).partial")
+    }
+
+    func testLegacyHistoryWithoutPerJobLimitDecodes() throws {
+        let item = DownloadItem(spec: spec([]), directoryURL: FileManager.default.temporaryDirectory, position: 1)
+        let data = try JSONEncoder().encode(item)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "parallelism")
+        let decoded = try JSONDecoder().decode(DownloadItem.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertNil(decoded.parallelism)
+        XCTAssertEqual(decoded.id, item.id)
     }
 
     func testRemuxTransportStreamToPlayableMP4() async throws {

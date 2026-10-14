@@ -11,8 +11,13 @@ final class DownloadViewModel: ObservableObject {
     @Published var showAlert = false
     @Published var alertMessage = ""
     @Published var alertTitle = "Ошибка"
-    @Published var parallelism: Int { didSet { defaults.set(parallelism, forKey: "parallelism") } }
-    @Published var maxConcurrent: Int { didSet { defaults.set(maxConcurrent, forKey: "maxConcurrent"); pump() } }
+    @Published var parallelism: Int {
+        didSet {
+            defaults.set(parallelism, forKey: "parallelism")
+            for item in downloadHistory where item.parallelism == nil { budgets[item.id]?.value = parallelism }
+        }
+    }
+    @Published var maxConcurrent: Int { didSet { defaults.set(maxConcurrent, forKey: "maxConcurrent"); rebalance() } }
     @Published var format: OutputFormat { didSet { defaults.set(format.rawValue, forKey: "outputFormat") } }
     @Published var subtitles: Bool { didSet { defaults.set(subtitles, forKey: "subtitles") } }
     @Published var seriesFolders: Bool { didSet { defaults.set(seriesFolders, forKey: "seriesFolders") } }
@@ -20,7 +25,8 @@ final class DownloadViewModel: ObservableObject {
     @Published private(set) var cacheAccessWarning: String?
     @Published private(set) var removingIDs: Set<UUID> = []
 
-    private enum StopIntent { case pause, cancel }
+    private enum StopIntent { case pause, cancel, yield }
+    private var budgets: [UUID: DownloadRequestBudget] = [:]
     private let defaults: UserDefaults
     private let cache: DownloadCache
     private var jobs: [UUID: Task<Void, Never>] = [:]
@@ -49,7 +55,7 @@ final class DownloadViewModel: ObservableObject {
            let saved = try? JSONDecoder().decode([DownloadItem].self, from: data) {
             downloadHistory = saved.map { item in
                 var item = item
-                item.speed = nil; item.remainingSeconds = nil
+                item.speed = nil; item.remainingSeconds = nil; item.isSelected = false
                 if item.status == .downloading {
                     if item.spec != nil {
                         // Continue from the saved checkpoint instead of starting over.
@@ -74,6 +80,34 @@ final class DownloadViewModel: ObservableObject {
         return cacheAccessWarning == nil ? size : "не менее \(size)"
     }
 
+    var selectedItems: [DownloadItem] { downloadHistory.filter { $0.isSelected && !removingIDs.contains($0.id) } }
+    var watchableSelection: [DownloadItem] { selectedItems.filter { $0.status == .completed && $0.filePath != nil } }
+
+    func select(_ item: DownloadItem, _ selected: Bool) {
+        guard !removingIDs.contains(item.id) else { return }
+        update(item.id) { $0.isSelected = selected }
+    }
+    func selectAll(_ selected: Bool) {
+        downloadHistory = downloadHistory.map {
+            var item = $0
+            item.isSelected = selected && !removingIDs.contains(item.id)
+            return item
+        }
+    }
+    func markSelectionWatched(_ watched: Bool) {
+        for item in watchableSelection { setWatched(item, watched) }
+    }
+    func removeItems(_ items: [DownloadItem], deleteData: Bool) {
+        // Reserve every removal synchronously before any freed slot can restart it.
+        for item in items { remove(item, deleteData: deleteData) }
+    }
+    func parallelism(for item: DownloadItem) -> Int { DownloadRequestBudget.clamp(item.parallelism ?? parallelism) }
+    func setParallelism(_ value: Int?, for item: DownloadItem) {
+        guard !removingIDs.contains(item.id) else { return }
+        update(item.id) { $0.parallelism = value.map(DownloadRequestBudget.clamp) }
+        budgets[item.id]?.value = value ?? parallelism
+    }
+
     var hasActive: Bool { downloadHistory.contains { $0.status == .queued || $0.status == .downloading } }
     var hasPaused: Bool { downloadHistory.contains { $0.status == .paused } }
 
@@ -95,21 +129,43 @@ final class DownloadViewModel: ObservableObject {
     /// Starts queued jobs in queue order until the concurrency limit is reached.
     private func pump() {
         guard !preparingForAppUpdate else { return }
-        let free = max(0, maxConcurrent - jobs.count)
+        let free = max(0, max(1, maxConcurrent) - jobs.count)
         guard free > 0 else { return }
-        let next = downloadHistory.filter { $0.status == .queued && jobs[$0.id] == nil && !removingIDs.contains($0.id) }
+        let next = downloadHistory.filter { $0.status == .queued && $0.displayState != .unavailable && jobs[$0.id] == nil && !removingIDs.contains($0.id) }
             .sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
         for item in next.prefix(free) { start(item.id) }
     }
 
+    /// Lowering concurrency or choosing «Скачать первым» yields excess jobs,
+    /// drains their writers, then resumes them from checkpoints in queue order.
+    private func rebalance() {
+        guard !preparingForAppUpdate else { return }
+        let candidates = downloadHistory.filter {
+            ($0.status == .queued || jobs[$0.id] != nil) && $0.displayState != .unavailable &&
+                stopIntents[$0.id] == nil && !removingIDs.contains($0.id)
+        }.sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
+        let desired = Set(candidates.prefix(max(1, maxConcurrent)).map(\.id))
+        for item in candidates where jobs[item.id] != nil && !desired.contains(item.id) {
+            stopIntents[item.id] = .yield
+            jobs[item.id]?.cancel()
+        }
+        pump()
+    }
+
     private func start(_ id: UUID) {
-        update(id) { $0.status = .downloading; $0.stage = "Подготовка…"; $0.errorMessage = nil; $0.note = nil }
+        refreshRecovery(id)
+        update(id) { if $0.recovery == .restartRequired { Self.resetForRestart(&$0) } }
+        if let item = downloadHistory.first(where: { $0.id == id }) {
+            budgets[id] = DownloadRequestBudget(parallelism(for: item))
+        }
+        update(id) { $0.status = .downloading; $0.stage = "Подготовка…"; $0.errorMessage = nil; $0.note = nil; $0.recovery = nil }
         meters[id] = TransferMeter()
         jobs[id] = Task {
             await run(id)
             jobs[id] = nil
             stopIntents[id] = nil
             meters[id] = nil
+            budgets[id] = nil
             lastUIUpdate[id] = nil
             pump()
         }
@@ -124,13 +180,14 @@ final class DownloadViewModel: ObservableObject {
     /// Continues a paused/stopped/failed job from its checkpoint, or downloads a
     /// completed video again after its file was deleted.
     func resume(_ item: DownloadItem) {
-        let redownload = item.status == .completed && item.filePath == nil
-        guard !removingIDs.contains(item.id), jobs[item.id] == nil,
-              item.spec != nil, redownload || [.paused, .failed, .cancelled].contains(item.status) else { return }
+        guard !removingIDs.contains(item.id), jobs[item.id] == nil else { return }
+        refreshRecovery(item.id)
+        guard let current = downloadHistory.first(where: { $0.id == item.id }),
+              current.spec != nil, current.displayState != .unavailable,
+              current.displayState == .restartRequired || [.paused, .failed, .cancelled].contains(current.status) else { return }
         update(item.id) {
+            if current.displayState == .restartRequired { Self.resetForRestart(&$0) }
             $0.status = .queued; $0.errorMessage = nil; $0.stage = nil
-            if redownload { $0.progress = 0; $0.resume = nil; $0.bytesDone = nil; $0.note = nil; $0.watched = nil
-                            $0.playbackPosition = nil; $0.playbackDuration = nil }
         }
         pump()
     }
@@ -182,11 +239,25 @@ final class DownloadViewModel: ObservableObject {
         let mine = item.queuePosition, theirs = other.queuePosition
         update(item.id) { $0.queuePosition = theirs }
         update(other.id) { $0.queuePosition = mine }
+        rebalance()
     }
 
     func moveToFront(_ item: DownloadItem) {
+        guard let current = downloadHistory.first(where: { $0.id == item.id }), current.spec != nil,
+              !removingIDs.contains(item.id), !preparingForAppUpdate,
+              current.status != .completed, current.displayState != .unavailable else { return }
+        refreshRecovery(item.id)
         let first = downloadHistory.compactMap(\.queuePosition).min() ?? 0
-        update(item.id) { $0.queuePosition = first - 1 }
+        update(item.id) {
+            $0.queuePosition = first - 1
+            if jobs[item.id] == nil {
+                if $0.displayState == .restartRequired { Self.resetForRestart(&$0) }
+                $0.status = .queued; $0.errorMessage = nil; $0.stage = nil
+            }
+        }
+        // A paused job may still be draining. Resume only after its writer closes.
+        if stopIntents[item.id] != nil { stopIntents[item.id] = .yield }
+        rebalance()
     }
 
     func queueIndex(_ item: DownloadItem) -> (index: Int, count: Int)? {
@@ -230,7 +301,7 @@ final class DownloadViewModel: ObservableObject {
                     let resume = downloadHistory.first { $0.id == id }?.resume
                     try await downloader.download(quality: quality, referer: resolved.referer, partial: partial,
                                                   resume: resume, parallelism: parallelism,
-                                                  scratchDirectory: cache.chunksDirectory(for: id)) { [weak self] progress in
+                                                  scratchDirectory: cache.chunksDirectory(for: id), requestBudget: budgets[id]) { [weak self] progress in
                         Task { @MainActor in self?.record(id, progress) }
                     }
                     source = resolved
@@ -261,7 +332,9 @@ final class DownloadViewModel: ObservableObject {
         } catch {
             let intent = stopIntents.removeValue(forKey: id)
             let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
-            if intent == .pause && cancelled {
+            if intent == .yield && cancelled {
+                update(id) { $0.status = .queued; $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil }
+            } else if intent == .pause && cancelled {
                 update(id) { $0.status = .paused; $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil }
             } else if cancelled {
                 update(id) { $0.status = .cancelled; $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil }
@@ -269,6 +342,10 @@ final class DownloadViewModel: ObservableObject {
                 // The partial stays: «Повторить» continues from the checkpoint.
                 update(id) {
                     $0.status = .failed; $0.errorMessage = error.localizedDescription
+                    if (error as? MediaFailure)?.preventsContinuation == true ||
+                        [400, 401, 404, 410, 422].contains((error as? HTTPStatusFailure)?.code ?? 0) {
+                        $0.recovery = .unavailable
+                    }
                     $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil
                 }
             }
@@ -376,7 +453,7 @@ final class DownloadViewModel: ObservableObject {
     /// Moves the video and its subtitles to the Trash; the record stays.
     func deleteFile(_ item: DownloadItem) {
         do { try trashVideo(item) } catch { present(error); return }
-        update(item.id) { $0.filePath = nil; $0.watched = nil; $0.note = nil
+        update(item.id) { $0.filePath = nil; $0.watched = nil; $0.note = nil; $0.recovery = .restartRequired
                           $0.playbackPosition = nil; $0.playbackDuration = nil }
     }
 
@@ -466,6 +543,46 @@ final class DownloadViewModel: ObservableObject {
         try cache.remove(for: item.id, outputDirectory: folder)
     }
 
+    private static func resetForRestart(_ item: inout DownloadItem) {
+        item.resume = nil; item.progress = 0; item.bytesDone = nil; item.estimatedBytes = nil
+        item.speed = nil; item.remainingSeconds = nil; item.recovery = nil; item.note = nil
+        item.watched = nil; item.playbackPosition = nil; item.playbackDuration = nil
+    }
+
+    /// Distinguish lost data from a disconnected/inaccessible destination. Never
+    /// inspect an active writer, and never promise resume using a stale checkpoint.
+    private func refreshRecovery(_ id: UUID) {
+        guard jobs[id] == nil, !removingIDs.contains(id),
+              let item = downloadHistory.first(where: { $0.id == id }), item.recovery != .unavailable else { return }
+        do {
+            let base = try directoryURL(of: item)
+            let scoped = base.startAccessingSecurityScopedResource()
+            defer { if scoped { base.stopAccessingSecurityScopedResource() } }
+            // A missing drive is not evidence that its cached video was deleted.
+            _ = try FileManager.default.attributesOfItem(atPath: base.path)
+            let file: URL
+            let minimum: Int64
+            if item.status == .completed, let completed = item.filePath {
+                file = completed; minimum = 1
+            } else if let resume = item.resume, resume.bytesDone > 0 {
+                let folder = (item.spec?.outputLocation.folders ?? []).reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
+                file = folder.appendingPathComponent(item.partialName); minimum = resume.bytesDone
+            } else { return }
+            var lost = false
+            do {
+                let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+                lost = ((attributes[.size] as? NSNumber)?.int64Value ?? 0) < minimum
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+                [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) { lost = true }
+            if lost {
+                update(id) {
+                    $0.recovery = .restartRequired
+                    if $0.status == .completed { $0.filePath = nil; $0.watched = nil }
+                }
+            }
+        } catch { /* Access errors keep the checkpoint; cache scan reports them. */ }
+    }
+
     /// Driven by the visible window's .task; cancels on close. Enumeration runs
     /// off the UI actor and includes actual files, not the stored progress estimate.
     func monitorCacheUsage() async {
@@ -496,6 +613,7 @@ final class DownloadViewModel: ObservableObject {
         var files: [URL] = []
         var unavailable: [String] = []
         for item in downloadHistory {
+            refreshRecovery(item.id)
             do {
                 let base = try directoryURL(of: item)
                 if base.startAccessingSecurityScopedResource() { leased.append(base) }
