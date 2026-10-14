@@ -136,6 +136,7 @@ private struct DownloadRow: View {
     let compact: Bool
     let requestDeletion: (_ removeRecord: Bool) -> Void
     @Environment(\.openWindow) private var openWindow
+    @State private var hoveringStatus = false
 
     private var hasFile: Bool { item.status == .completed && item.filePath != nil }
     private var watched: Bool { item.watched == true }
@@ -153,14 +154,20 @@ private struct DownloadRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Button { downloadVM.select(item, !item.isSelected) } label: {
-                Image(systemName: item.isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 17)).foregroundStyle(item.isSelected ? Color.accentColor : Color.secondary)
+                if item.isSelected {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+                } else if hoveringStatus || !downloadVM.selectedItems.isEmpty {
+                    Image(systemName: "circle").foregroundStyle(.secondary)
+                } else {
+                    Image(systemName: item.displayState.symbol).foregroundStyle(stateColor)
+                }
             }
-            .buttonStyle(.borderless).frame(width: 18).padding(.top, 2)
+            .font(.system(size: 17)).buttonStyle(.borderless).frame(width: 18).padding(.top, 2)
+            .onHover { hoveringStatus = $0 }
             .disabled(downloadVM.removingIDs.contains(item.id))
             .accessibilityLabel(item.isSelected ? "Снять выбор: \(item.movieName)" : "Выбрать: \(item.movieName)")
-            .accessibilityValue(item.isSelected ? "Выбрано" : "Не выбрано")
-            .help("Выбрать для массовых действий")
+            .accessibilityValue("\(item.displayState.label). \(item.isSelected ? "Выбрано" : "Не выбрано")")
+            .help("\(item.displayState.label). Нажмите, чтобы \(item.isSelected ? "снять выбор" : "выбрать для массовых действий").")
             AdaptiveDownloadRowLayout {
                 details
                 controls
@@ -182,7 +189,8 @@ private struct DownloadRow: View {
                 statusIcon
                 Text(statusLine).monospacedDigit().lineLimit(2)
             }.font(.caption).foregroundStyle(.secondary)
-            if item.status == .downloading || (item.status != .completed && item.progress > 0 && item.resume != nil) {
+            if item.displayState != .restartRequired && item.displayState != .unavailable &&
+                (item.status == .downloading || (item.status != .completed && item.progress > 0 && item.resume != nil)) {
                 ProgressView(value: Double(min(100, max(0, item.progress))), total: 100)
                     .controlSize(.small).tint(item.status == .downloading ? .accentColor : .secondary)
             }
@@ -193,17 +201,19 @@ private struct DownloadRow: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private var statusIcon: some View {
-        switch item.status {
-        case .downloading: ProgressView().controlSize(.mini)
-        case .queued: Image(systemName: "clock").foregroundStyle(.secondary)
-        case .paused: Image(systemName: "pause.circle").foregroundStyle(.secondary)
-        case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-        case .cancelled: Image(systemName: "stop.circle").foregroundStyle(.secondary)
-        case .completed:
-            if item.filePath == nil { Image(systemName: "trash").foregroundStyle(.secondary) }
-            else { Image(systemName: watched ? "eye.fill" : "checkmark.circle").foregroundStyle(watched ? Color.green : Color.secondary) }
+    private var stateColor: Color {
+        switch item.displayState {
+        case .downloaded: return .green
+        case .downloading: return .accentColor
+        case .paused, .restartRequired, .retryableError: return .orange
+        case .unavailable: return .red
+        case .queued, .stopped: return .secondary
         }
+    }
+
+    private var statusIcon: some View {
+        Image(systemName: watched && hasFile ? "eye.fill" : item.displayState.symbol)
+            .foregroundStyle(stateColor)
     }
 
     /// Primary actions and explicit cleanup; secondary actions remain in «…».
@@ -251,6 +261,12 @@ private struct DownloadRow: View {
     }
 
     @ViewBuilder private var primaryActions: some View {
+        if item.displayState == .unavailable {
+            Text("Невозможно продолжить").font(.caption).foregroundStyle(.red)
+        } else if item.displayState == .restartRequired {
+            Button { downloadVM.resume(item) } label: { Label("Скачать заново", systemImage: "arrow.clockwise") }
+                .help("Кеш или готовый файл удалён. Загрузка начнётся с нуля.")
+        } else {
         switch item.status {
         case .downloading:
             Button { downloadVM.pause(item) } label: { Label("Пауза", systemImage: "pause.fill") }
@@ -273,6 +289,7 @@ private struct DownloadRow: View {
             } else if item.spec != nil {
                 Button { downloadVM.resume(item) } label: { Label("Скачать снова", systemImage: "arrow.down.to.line") }
             }
+        }
         }
     }
 
@@ -304,7 +321,7 @@ private struct DownloadRow: View {
         }
         if item.spec != nil && item.status != .completed {
             Button("Скачать первым") { downloadVM.moveToFront(item) }
-                .disabled(downloadVM.removingIDs.contains(item.id))
+                .disabled(downloadVM.removingIDs.contains(item.id) || item.displayState == .unavailable)
         }
         if item.status == .downloading || item.status == .queued { Button("Остановить") { downloadVM.cancel(item) } }
         if item.status.isActive || item.status == .cancelled {
@@ -324,7 +341,9 @@ private struct DownloadRow: View {
     }
 
     private var statusLine: String {
-        var parts = [item.status.label]
+        if item.displayState == .unavailable { return "Невозможно продолжить — откройте карточку заново" }
+        if item.displayState == .restartRequired { return "Нужно скачать заново — кеш или файл удалён / повреждён" }
+        var parts = [item.displayState.label]
         switch item.status {
         case .completed:
             if item.filePath == nil { parts = ["Файл удалён"] }

@@ -20,7 +20,8 @@ struct AppStateHarness {
         try await testLiveQueueAndLimits(server: server)
         try await testPriorityPauseAndUpdateBarrier(server: server)
         try await testLivePerJobRequests(server: server)
-        print("APP STATE: 9 lifecycle checks passed")
+        try await testLostCacheAndTerminalFailure(server: server)
+        print("APP STATE: 10 lifecycle checks passed")
     }
 
     static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
@@ -266,6 +267,39 @@ struct AppStateHarness {
         try require(starts.contains { ($0["active"] ?? 0) > 1 }, "Per-job edit must change the actual running downloader")
         try require(starts.filter { ($0["index"] ?? 0) >= 28 }.allSatisfy { $0["active"] == 1 }, "Per-job decrease must affect actual later requests")
         print("PASS: production ViewModel per-video stream edits affect running requests without restart")
+    }
+
+    @MainActor
+    static func testLostCacheAndTerminalFailure(server: URL) async throws {
+        let env = try sandbox()
+        defer { env.defaults.removePersistentDomain(forName: env.suite); try? FileManager.default.removeItem(at: env.base) }
+        var paused = DownloadItem(spec: spec(server, path: "/cdn/media-v1-a4.m3u8", title: "Lost"), directoryURL: env.output, position: 1)
+        paused.directoryBookmark = nil; paused.status = .paused; paused.progress = 50
+        let document = try await HTTPClient().document(paused.spec!.pageURL)
+        paused.resume = ResumeState(fingerprint: try HLSParser.media(document.text, url: document.url).fingerprint,
+                                    segmentsDone: 1, bytesDone: 376)
+        let partial = env.output.appendingPathComponent(paused.partialName)
+        try (Data([0x47, 9]) + Data(count: 186) + Data([0x47, 9]) + Data(count: 186)).write(to: partial)
+        env.defaults.set(try JSONEncoder().encode([paused]), forKey: "downloadHistory")
+        let vm = DownloadViewModel(defaults: env.defaults, cache: env.cache, automaticallyStart: false)
+        await vm.refreshCacheUsage()
+        try require(vm.downloadHistory[0].displayState == .paused, "A valid paused checkpoint must show pause")
+        try FileManager.default.removeItem(at: partial)
+        await vm.refreshCacheUsage()
+        try require(vm.downloadHistory[0].displayState == .restartRequired, "Deleted cache must show restart, not promise continuation")
+        vm.resume(vm.downloadHistory[0])
+        try require(vm.downloadHistory[0].progress == 0 && vm.downloadHistory[0].resume == nil, "Restart must discard the stale progress/checkpoint immediately")
+        try await wait { vm.downloadHistory[0].status == .completed }
+        let restarted = try Data(contentsOf: vm.downloadHistory[0].filePath!)
+        try require(restarted.count == 752 && restarted[1] == 1, "Lost-cache restart must fetch the whole video from the start")
+        vm.enqueue([spec(server, path: "/failure.m3u8", title: "Terminal")], catalog: nil, directory: env.output)
+        try await wait { vm.downloadHistory.first { $0.movieName.hasPrefix("Terminal") }?.status == .failed }
+        let failed = vm.downloadHistory.first { $0.movieName.hasPrefix("Terminal") }!
+        try require(failed.displayState == .unavailable, "A permanent missing source must show a full error")
+        vm.resume(failed); vm.moveToFront(failed)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        try require(vm.downloadHistory.first { $0.id == failed.id }?.status == .failed, "Terminal failure must not be silently resumed or prioritized")
+        print("PASS: initial pause state, deleted-cache restart with zero stale progress, terminal error blocks continuation")
     }
 
     @MainActor

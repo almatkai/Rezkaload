@@ -30,7 +30,7 @@ enum HLSParser {
                 guard pending == nil else { throw MediaFailure("В master-плейлисте пропущена ссылка на качество.") }
                 pending = attributes(line)
                 // Separate audio renditions need muxing; never silently save video only.
-                if pending?["AUDIO"] != nil { throw MediaFailure("Этот HLS использует отдельное аудио. Такой формат пока не поддерживается.") }
+                if pending?["AUDIO"] != nil { throw MediaFailure("Этот HLS использует отдельное аудио. Такой формат пока не поддерживается.", preventsContinuation: true) }
             } else if !line.hasPrefix("#"), let info = pending {
                 let dimensions = (info["RESOLUTION"] ?? "0x0").split(separator: "x").compactMap { Int($0) }
                 result.append(VideoQuality(url: try HTTPClient.webURL(line, relativeTo: url),
@@ -47,16 +47,16 @@ enum HLSParser {
     static func media(_ text: String, url: URL) throws -> MediaPlaylist {
         let content = try lines(text)
         guard content.contains("#EXT-X-ENDLIST") else {
-            throw MediaFailure("Прямые эфиры и незавершённые HLS-плейлисты пока не поддерживаются.")
+            throw MediaFailure("Прямые эфиры и незавершённые HLS-плейлисты пока не поддерживаются.", preventsContinuation: true)
         }
         var duration: Double?
         var segments: [MediaSegment] = []
         for line in content {
             if line.hasPrefix("#EXT-X-KEY:"), attributes(line)["METHOD"] != "NONE" {
-                throw MediaFailure("Зашифрованный HLS/DRM не поддерживается.")
+                throw MediaFailure("Зашифрованный HLS/DRM не поддерживается.", preventsContinuation: true)
             }
             if ["#EXT-X-MAP:", "#EXT-X-BYTERANGE:", "#EXT-X-DISCONTINUITY", "#EXT-X-GAP", "#EXT-X-STREAM-INF:"].contains(where: { line.hasPrefix($0) }) {
-                throw MediaFailure("Этот формат HLS требует отдельной обработки и пока не поддерживается.")
+                throw MediaFailure("Этот формат HLS требует отдельной обработки и пока не поддерживается.", preventsContinuation: true)
             }
             if line.hasPrefix("#EXTINF:") {
                 guard duration == nil,
@@ -195,7 +195,7 @@ struct HLSDownloader: Sendable {
         defer { try? file.close() }
         let bytes = Array(try file.read(upToCount: 564) ?? Data())
         guard bytes.count >= 376, bytes[0] == 0x47, bytes[188] == 0x47 else {
-            throw MediaFailure("Сегмент не является MPEG-TS видео. Файл не сохранён как завершённый.")
+            throw MediaFailure("Сегмент не является MPEG-TS видео. Файл не сохранён как завершённый.", preventsContinuation: true)
         }
     }
 
