@@ -537,11 +537,11 @@ final class DownloadViewModel: ObservableObject {
         }
     }
 
-    /// Moves the video and its subtitles to the Trash; the record stays.
+    /// Moves the video and its subtitles to the Trash; the record stays. The
+    /// bookmark stays too: the video can still be continued online.
     func deleteFile(_ item: DownloadItem) {
         do { try trashVideo(item) } catch { present(error); return }
-        update(item.id) { $0.filePath = nil; $0.watched = nil; $0.note = nil; $0.recovery = .restartRequired
-                          $0.playbackPosition = nil; $0.playbackDuration = nil }
+        update(item.id) { $0.filePath = nil; $0.watched = nil; $0.note = nil; $0.recovery = .restartRequired }
     }
 
     func setWatched(_ item: DownloadItem, _ watched: Bool) { update(item.id) { $0.watched = watched ? true : nil } }

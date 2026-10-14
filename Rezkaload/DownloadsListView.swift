@@ -267,26 +267,38 @@ private struct DownloadRow: View {
     }
 
     /// With a bookmark: the whole video, or only the part that is left to watch.
-    @ViewBuilder private var downloadChoice: some View {
+    private var downloadChoice: some View { downloadChoice("Скачать") }
+
+    @ViewBuilder private func downloadChoice(_ title: String) -> some View {
         if let resume = resumePosition {
             Menu {
                 Button("Скачать целиком") { downloadVM.enqueueStreamForDownload(item) }
                 Button("Скачать с \(PlaybackResume.clock(resume)) до конца") { downloadVM.enqueueStreamForDownload(item, from: resume) }
-            } label: { Label("Скачать", systemImage: "arrow.down.to.line") }
+            } label: { Label(title, systemImage: "arrow.down.to.line") }
                 .menuStyle(.button).fixedSize()
                 .help("Скачать всё видео или только оставшуюся часть — с места, где вы остановились")
         } else {
-            Button { downloadVM.enqueueStreamForDownload(item) } label: { Label("Скачать", systemImage: "arrow.down.to.line") }
+            Button { downloadVM.enqueueStreamForDownload(item) } label: { Label(title, systemImage: "arrow.down.to.line") }
                 .help("Скачать видео для просмотра в офлайне")
         }
     }
+
+    private var canWatchOnline: Bool { item.spec != nil || item.streamURL != nil }
 
     @ViewBuilder private var primaryActions: some View {
         if item.displayState == .unavailable {
             Text("Невозможно продолжить").font(.caption).foregroundStyle(.red)
         } else if item.displayState == .restartRequired {
-            Button { downloadVM.resume(item) } label: { Label("Скачать заново", systemImage: "arrow.clockwise") }
-                .help("Кеш или готовый файл удалён. Загрузка начнётся с нуля.")
+            // Nothing on disk, but the video is still online: watch it there or download again.
+            if canWatchOnline {
+                Button { watch() } label: { Label(resumePosition == nil ? "Смотреть онлайн" : "Продолжить онлайн", systemImage: "play.fill") }
+            }
+            if item.status == .completed && item.spec != nil {
+                downloadChoice("Скачать снова")
+            } else {
+                Button { downloadVM.resume(item) } label: { Label("Скачать заново", systemImage: "arrow.clockwise") }
+                    .help("Кеш или готовый файл удалён. Загрузка начнётся с нуля.")
+            }
         } else {
         switch item.status {
         case .downloading:
@@ -378,7 +390,13 @@ private struct DownloadRow: View {
 
     private var statusLine: String {
         if item.displayState == .unavailable { return "Невозможно продолжить — откройте карточку заново" }
-        if item.displayState == .restartRequired { return "Нужно скачать заново — кеш или файл удалён / повреждён" }
+        if item.displayState == .restartRequired {
+            guard item.status == .completed else { return "Нужно скачать заново — кеш или файл удалён / повреждён" }
+            var parts = ["Файл удалён"]
+            if let resume = resumePosition { parts.append("смотрели до " + PlaybackResume.clock(resume)) }
+            if canWatchOnline { parts.append("можно смотреть онлайн") }
+            return parts.joined(separator: " · ")
+        }
         var parts = [item.displayState.label]
         if item.status != .streamed, let start = item.spec?.startTime { parts.append("с " + PlaybackResume.clock(start) + " до конца") }
         switch item.status {
