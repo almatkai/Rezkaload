@@ -113,6 +113,84 @@ final class DownloadViewModel: ObservableObject {
 
     // MARK: Queue
 
+    /// Resolves the default download folder from user preferences if set.
+    func defaultDirectoryURL() -> URL? {
+        guard let bookmarkData = UserDefaults.standard.data(forKey: "directoryBookmark") else { return nil }
+        var isStale = false
+        return try? URL(resolvingBookmarkData: bookmarkData, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &isStale)
+    }
+
+    /// Records an online stream in download history, preserving its position
+    /// and enabling the user to later download it for offline viewing.
+    @discardableResult
+    func recordStream(spec: DownloadSpec, streamItem: StreamItem, directory: URL?) -> DownloadItem {
+        var spec = spec
+        spec.format = format; spec.subtitles = subtitles; spec.seriesFolders = seriesFolders
+        if let index = downloadHistory.firstIndex(where: {
+            $0.spec?.pageURL == spec.pageURL &&
+            $0.spec?.folderTitles == spec.folderTitles &&
+            $0.spec?.voiceTitle == spec.voiceTitle &&
+            $0.spec?.qualityHeight == spec.qualityHeight
+        }) {
+            var item = downloadHistory[index]
+            item.downloadedDate = Date()
+            item.streamURL = streamItem.url
+            item.streamReferer = streamItem.referer
+            if item.playbackDuration == nil {
+                item.playbackDuration = streamItem.duration
+            }
+            if let saved = StreamResumeStore.position(for: streamItem.id, duration: streamItem.duration) {
+                if item.playbackPosition == nil || item.playbackPosition == 0 {
+                    item.playbackPosition = saved
+                }
+            }
+            downloadHistory[index] = item
+            return item
+        }
+
+        let dir = directory ?? defaultDirectoryURL()
+        var item = DownloadItem(streamSpec: spec, streamURL: streamItem.url, referer: streamItem.referer, directoryURL: dir)
+        item.playbackDuration = streamItem.duration
+        if let saved = StreamResumeStore.position(for: streamItem.id, duration: streamItem.duration) {
+            item.playbackPosition = saved
+        }
+        downloadHistory.insert(item, at: 0)
+        return item
+    }
+
+    /// Queues a previously streamed item for download so that the user can continue
+    /// watching offline from where they stopped.
+    func enqueueStreamForDownload(_ item: DownloadItem, fallbackDirectory: URL? = nil) {
+        guard let index = downloadHistory.firstIndex(where: { $0.id == item.id }),
+              var spec = downloadHistory[index].spec else { return }
+
+        var targetDirectory: URL?
+        if let base = try? directoryURL(of: downloadHistory[index]) {
+            targetDirectory = base
+        } else {
+            targetDirectory = fallbackDirectory ?? defaultDirectoryURL()
+        }
+
+        guard let directory = targetDirectory else {
+            present(MediaFailure("Чтобы скачать видео для просмотра в офлайне, выберите папку в настройках или панели сохранения."))
+            return
+        }
+
+        spec.format = format; spec.subtitles = subtitles; spec.seriesFolders = seriesFolders
+        var updated = downloadHistory[index]
+        updated.spec = spec
+        updated.directory = directory.path
+        updated.directoryBookmark = try? directory.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+        updated.status = .queued
+        updated.queuePosition = (downloadHistory.compactMap(\.queuePosition).max() ?? 0) + 1
+        updated.errorMessage = nil
+        updated.stage = nil
+        updated.recovery = nil
+        // updated.playbackPosition and updated.playbackDuration are preserved!
+        downloadHistory[index] = updated
+        pump()
+    }
+
     func enqueue(_ specs: [DownloadSpec], catalog: MediaCatalog?, directory: URL) {
         if let catalog { catalogs[catalog.pageURL] = catalog }
         var position = (downloadHistory.compactMap(\.queuePosition).max() ?? 0) + 1
@@ -629,6 +707,13 @@ final class DownloadViewModel: ObservableObject {
         cacheBytes = usage.bytes
         unavailable += usage.unavailablePaths
         cacheAccessWarning = unavailable.isEmpty ? nil : "Часть временных данных недоступна. Подключите диск или заново выберите папку."
+    }
+
+    func updateStreamURLs(_ id: UUID, url: URL, referer: URL) {
+        update(id) {
+            $0.streamURL = url
+            $0.streamReferer = referer
+        }
     }
 
     private func update(_ id: UUID, change: (inout DownloadItem) -> Void) {

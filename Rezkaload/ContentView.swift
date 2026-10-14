@@ -287,7 +287,12 @@ struct ContentView: View {
 
     private func watchStream() {
         guard let stream = media.streamItem else { return }
-        player.stream(stream)
+        var itemID: UUID?
+        if let spec = media.spec {
+            let item = downloadVM.recordStream(spec: spec, streamItem: stream, directory: directoryVM.directory)
+            itemID = item.id
+        }
+        player.stream(stream, downloadItemID: itemID)
         openWindow(id: "player")
         NSApp.activate(ignoringOtherApps: true)
     }

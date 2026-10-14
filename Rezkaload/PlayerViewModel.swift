@@ -12,6 +12,7 @@ final class PlayerViewModel: ObservableObject {
     @Published private(set) var duration: Double?
     @Published private(set) var isFloating = false
     @Published private(set) var playbackError: String?
+    @Published private(set) var activeItemID: UUID?
 
     /// Brings the player window to the front; the window sets it when it appears.
     var showWindow: (() -> Void)?
@@ -53,6 +54,7 @@ final class PlayerViewModel: ObservableObject {
     func open(_ item: DownloadItem) {
         guard let file = downloadVM.playableFile(item) else { return }
         leaveFloating()
+        activeItemID = item.id
         if self.item?.id == item.id && self.stream == nil {
             if finishedCurrent {
                 player.seek(to: .zero) { _ in }
@@ -92,8 +94,9 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// Streams an HLS video directly from the network without downloading.
-    func stream(_ stream: StreamItem) {
+    func stream(_ stream: StreamItem, downloadItemID: UUID? = nil) {
         leaveFloating()
+        activeItemID = downloadItemID
         if self.stream?.id == stream.id && self.item == nil {
             if finishedCurrent {
                 player.seek(to: .zero) { _ in }
@@ -131,6 +134,49 @@ final class PlayerViewModel: ObservableObject {
             guard let seconds = try? await media.asset.load(.duration).seconds,
                   seconds.isFinite, seconds > 0 else { return }
             self?.duration = seconds
+        }
+    }
+
+    /// Streams or plays a recorded item from the history list.
+    func streamItem(_ item: DownloadItem) {
+        if downloadVM.playableFile(item) != nil {
+            open(item)
+            return
+        }
+        if let streamURL = item.streamURL {
+            let streamItem = StreamItem(
+                id: item.spec.map { "\($0.pageURL.absoluteString)#\($0.folderTitles.joined(separator: "/"))#\($0.voiceTitle ?? "")#\($0.qualityHeight)" } ?? item.id.uuidString,
+                title: item.movieName,
+                url: streamURL,
+                referer: item.streamReferer,
+                duration: item.playbackDuration,
+                qualityHeight: item.spec?.qualityHeight,
+                subtitles: []
+            )
+            stream(streamItem, downloadItemID: item.id)
+            return
+        }
+        guard let spec = item.spec else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let catalog = try await CinemarProvider().catalog(at: spec.pageURL)
+                let source = try await CinemarProvider().source(catalog: catalog, voice: spec.voice(in: catalog))
+                guard let quality = source.quality(closestTo: spec.qualityHeight) else { return }
+                let streamItem = StreamItem(
+                    id: "\(spec.pageURL.absoluteString)#\(spec.folderTitles.joined(separator: "/"))#\(spec.voiceTitle ?? "")#\(spec.qualityHeight)",
+                    title: spec.displayName,
+                    url: quality.url,
+                    referer: source.referer,
+                    duration: source.duration,
+                    qualityHeight: quality.height,
+                    subtitles: source.subtitles
+                )
+                self.downloadVM.updateStreamURLs(item.id, url: quality.url, referer: source.referer)
+                self.stream(streamItem, downloadItemID: item.id)
+            } catch {
+                self.playbackError = error.localizedDescription
+            }
         }
     }
 
@@ -198,6 +244,9 @@ final class PlayerViewModel: ObservableObject {
             downloadVM.markPlaybackFinished(item.id)
         } else if let stream {
             StreamResumeStore.clear(for: stream.id)
+            if let activeItemID {
+                downloadVM.markPlaybackFinished(activeItemID)
+            }
         }
     }
 
@@ -208,6 +257,9 @@ final class PlayerViewModel: ObservableObject {
             downloadVM.savePlayback(item.id, position: position, duration: duration)
         } else if let stream {
             StreamResumeStore.save(for: stream.id, position: position, duration: duration)
+            if let activeItemID {
+                downloadVM.savePlayback(activeItemID, position: position, duration: duration)
+            }
         }
     }
 

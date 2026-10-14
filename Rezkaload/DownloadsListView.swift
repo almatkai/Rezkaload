@@ -146,9 +146,15 @@ private struct DownloadRow: View {
 
     /// Plays in the app's own window; the bookmark is kept by the player.
     private func watch() {
-        guard downloadVM.playableFile(item) != nil else { return }
-        player.open(item)
-        openWindow(id: "player")
+        if hasFile {
+            player.open(item)
+            openWindow(id: "player")
+            NSApp.activate()
+        } else if item.status == .streamed {
+            player.streamItem(item)
+            openWindow(id: "player")
+            NSApp.activate()
+        }
     }
 
     var body: some View {
@@ -177,7 +183,7 @@ private struct DownloadRow: View {
         .padding(compact ? 6 : 12)
         .background(compact ? Color.clear : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if hasFile { watch() } }
+        .onTapGesture(count: 2) { if hasFile || item.status == .streamed { watch() } }
         .contextMenu { actions }
     }
 
@@ -204,7 +210,7 @@ private struct DownloadRow: View {
     private var stateColor: Color {
         switch item.displayState {
         case .downloaded: return .green
-        case .downloading: return .accentColor
+        case .downloading, .streamed: return .accentColor
         case .paused, .restartRequired, .retryableError: return .orange
         case .unavailable: return .red
         case .queued, .stopped: return .secondary
@@ -253,9 +259,12 @@ private struct DownloadRow: View {
                 .menuStyle(.button).fixedSize()
                 .help("Потоки этого видео. Новые запросы используют изменённый лимит без перезапуска загрузки.")
         }
-        if item.status != .completed {
+        if item.status != .completed && item.status != .streamed {
             Button(role: .destructive) { requestDeletion(true) } label: { Label("Удалить", systemImage: "trash") }
                 .help("Остановить загрузку и удалить все её временные данные")
+        } else if item.status == .streamed {
+            Button(role: .destructive) { downloadVM.remove(item) } label: { Label("Удалить", systemImage: "trash") }
+                .help("Удалить запись из списка")
         }
         menu
     }
@@ -281,6 +290,16 @@ private struct DownloadRow: View {
         case .failed:
             if item.spec != nil {
                 Button { downloadVM.resume(item) } label: { Label("Попробовать снова", systemImage: "arrow.clockwise") }
+            }
+        case .streamed:
+            Button { watch() } label: {
+                Label(resumePosition == nil ? "Смотреть" : "Продолжить", systemImage: "play.fill")
+            }
+            if item.spec != nil {
+                Button { downloadVM.enqueueStreamForDownload(item) } label: {
+                    Label("Скачать", systemImage: "arrow.down.to.line")
+                }
+                .help("Скачать видео, чтобы продолжить просмотр в офлайне с места остановки")
             }
         case .completed:
             if hasFile {
@@ -318,6 +337,13 @@ private struct DownloadRow: View {
             Button("Показать в Finder") { downloadVM.openInFinder(item) }
             Button(watched ? "Снять отметку «Просмотрено»" : "Отметить как просмотренное") { downloadVM.setWatched(item, !watched) }
             Divider()
+        } else if item.status == .streamed {
+            Button(resumePosition == nil ? "Смотреть онлайн" : "Продолжить онлайн") { watch() }
+            if item.spec != nil {
+                Button("Скачать для офлайна") { downloadVM.enqueueStreamForDownload(item) }
+            }
+            Button(watched ? "Снять отметку «Просмотрено»" : "Отметить как просмотренное") { downloadVM.setWatched(item, !watched) }
+            Divider()
         }
         if item.spec != nil && item.status != .completed {
             Button("Скачать первым") { downloadVM.moveToFront(item) }
@@ -351,6 +377,13 @@ private struct DownloadRow: View {
             if let resume = resumePosition { parts.append("смотрели до " + PlaybackResume.clock(resume)) }
             if !item.timeSpend.isEmpty, item.filePath != nil { parts.append(item.timeSpend) }
             if let ext = item.filePath?.pathExtension, !ext.isEmpty { parts.append(ext.uppercased()) }
+        case .streamed:
+            if watched { parts.append("просмотрено") }
+            else if let resume = resumePosition { parts.append("смотрели до " + PlaybackResume.clock(resume)) }
+            if let duration = item.playbackDuration, duration > 0 {
+                parts.append(PlaybackResume.clock(duration))
+            }
+            parts.append("Онлайн")
         case .downloading:
             if let stage = item.stage { parts = [stage]; break }
             if let speed = item.speed { parts.append(Self.bytes(Int64(speed)) + "/с") }

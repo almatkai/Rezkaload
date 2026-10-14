@@ -132,6 +132,8 @@ struct DownloadItem: Identifiable, Codable {
     // Optional so older histories decode without losing completed downloads.
     var playbackPosition: Double?
     var playbackDuration: Double?
+    var streamURL: URL?
+    var streamReferer: URL?
 
     enum DownloadStatus: String, Codable {
         case queued = "Queued"
@@ -140,6 +142,7 @@ struct DownloadItem: Identifiable, Codable {
         case completed = "Completed"
         case failed = "Failed"
         case cancelled = "Cancelled"
+        case streamed = "Streamed"
         var label: String {
             switch self {
             case .queued: return "В очереди"
@@ -148,6 +151,7 @@ struct DownloadItem: Identifiable, Codable {
             case .completed: return "Готово"
             case .failed: return "Ошибка"
             case .cancelled: return "Отменено"
+            case .streamed: return "Онлайн-просмотр"
             }
         }
         var isActive: Bool { self == .queued || self == .downloading || self == .paused }
@@ -156,7 +160,7 @@ struct DownloadItem: Identifiable, Codable {
     enum DownloadRecovery: String, Codable { case restartRequired, unavailable }
 
     enum DisplayState: Equatable {
-        case downloaded, downloading, queued, paused, stopped, retryableError, unavailable, restartRequired
+        case downloaded, downloading, queued, paused, stopped, retryableError, unavailable, restartRequired, streamed
         var label: String {
             switch self {
             case .downloaded: return "Скачано"
@@ -167,6 +171,7 @@ struct DownloadItem: Identifiable, Codable {
             case .retryableError: return "Ошибка — можно повторить"
             case .unavailable: return "Невозможно продолжить"
             case .restartRequired: return "Нужно скачать заново"
+            case .streamed: return "Онлайн-просмотр"
             }
         }
         var symbol: String {
@@ -179,6 +184,7 @@ struct DownloadItem: Identifiable, Codable {
             case .retryableError: return "exclamationmark.triangle.fill"
             case .unavailable: return "xmark.octagon.fill"
             case .restartRequired: return "arrow.clockwise.circle.fill"
+            case .streamed: return "play.circle.fill"
             }
         }
     }
@@ -186,6 +192,7 @@ struct DownloadItem: Identifiable, Codable {
     var displayState: DisplayState {
         if status == .downloading { return .downloading }
         if status == .completed, filePath != nil { return .downloaded }
+        if status == .streamed { return .streamed }
         if recovery == .unavailable || spec == nil { return .unavailable }
         if recovery == .restartRequired || (status == .completed && filePath == nil) { return .restartRequired }
         switch status {
@@ -195,6 +202,7 @@ struct DownloadItem: Identifiable, Codable {
         case .paused: return .paused
         case .cancelled: return .stopped
         case .failed: return .retryableError
+        case .streamed: return .streamed
         }
     }
 
@@ -207,6 +215,29 @@ struct DownloadItem: Identifiable, Codable {
         self.spec = spec
         status = .queued
         queuePosition = position
+    }
+
+    init(streamSpec: DownloadSpec, streamURL: URL, referer: URL?, directoryURL: URL?) {
+        id = UUID()
+        self.url = streamSpec.pageURL.absoluteString
+        self.movieName = streamSpec.displayName
+        self.directory = directoryURL?.path ?? ""
+        self.status = .streamed
+        self.progress = 0
+        self.filePath = nil
+        self.timeSpend = ""
+        self.downloadedDate = Date()
+        self.isSelected = false
+        self.errorMessage = nil
+        self.playbackPosition = nil
+        self.playbackDuration = nil
+        self.spec = streamSpec
+        self.streamURL = streamURL
+        self.streamReferer = referer
+        if let directoryURL {
+            self.directoryBookmark = try? directoryURL.bookmarkData(options: .withSecurityScope,
+                                                                  includingResourceValuesForKeys: nil, relativeTo: nil)
+        }
     }
 
     init(url: String, movieName: String, directoryURL: URL) {
