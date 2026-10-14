@@ -16,7 +16,11 @@ struct AppStateHarness {
         try await testSuccessfulPublication(server: server)
         try await testMP4Publication(server: server)
         try await testCleanupFailureKeepsRecord(server: server)
-        print("APP STATE: 5 lifecycle checks passed")
+        try await testBulkSelectionAndRemoval(server: server)
+        try await testLiveQueueAndLimits(server: server)
+        try await testPriorityPauseAndUpdateBarrier(server: server)
+        try await testLivePerJobRequests(server: server)
+        print("APP STATE: 9 lifecycle checks passed")
     }
 
     static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
@@ -147,6 +151,121 @@ struct AppStateHarness {
         await vm.refreshCacheUsage()
         try require(vm.cacheBytes == 0, "MP4 completion must clean chunks, source partial and converted working file")
         print("PASS: MP4 completion clears both source and conversion working files")
+    }
+
+    @MainActor
+    static func testBulkSelectionAndRemoval(server: URL) async throws {
+        let env = try sandbox()
+        defer { env.defaults.removePersistentDomain(forName: env.suite); try? FileManager.default.removeItem(at: env.base) }
+        let video = env.output.appendingPathComponent("Keep.ts")
+        try Data(count: 100).write(to: video)
+        var records: [DownloadItem] = []
+        for (index, status) in [DownloadItem.DownloadStatus.completed, .paused, .failed].enumerated() {
+            var item = DownloadItem(spec: spec(server, path: "/queue-long.m3u8", title: "Bulk\(index)"), directoryURL: env.output, position: Double(index))
+            item.directoryBookmark = nil; item.status = status
+            if status == .completed { item.filePath = video }
+            else { try Data(count: 50).write(to: env.output.appendingPathComponent(item.partialName)) }
+            records.append(item)
+        }
+        env.defaults.set(try JSONEncoder().encode(records), forKey: "downloadHistory")
+        let vm = DownloadViewModel(defaults: env.defaults, cache: env.cache, automaticallyStart: false)
+        vm.selectAll(true)
+        try require(vm.selectedItems.count == 3, "All statuses must be selectable")
+        try require(vm.watchableSelection.count == 1, "Only completed videos should be marked watched")
+        vm.markSelectionWatched(true)
+        try require(vm.downloadHistory[0].watched == true && vm.downloadHistory[1].watched == nil, "Selection must not become watched state")
+        vm.markSelectionWatched(false)
+        try require(vm.downloadHistory[0].watched == nil && vm.selectedItems.count == 3, "Unwatching must preserve selection")
+        vm.selectAll(false)
+        try require(vm.selectedItems.isEmpty, "Deselect all must clear selection")
+        vm.selectAll(true)
+        vm.removeItems(vm.selectedItems, deleteData: false)
+        try await wait { vm.downloadHistory.isEmpty && vm.removingIDs.isEmpty }
+        try require(FileManager.default.fileExists(atPath: video.path), "Bulk record-only deletion must preserve completed video")
+        await vm.refreshCacheUsage()
+        try require(vm.cacheBytes == 0, "Bulk deletion must clear all unfinished data")
+        print("PASS: independent multi-selection, bulk watched/unwatched, mixed-status deletion")
+    }
+
+    @MainActor
+    static func testLiveQueueAndLimits(server: URL) async throws {
+        let env = try sandbox()
+        defer { env.defaults.removePersistentDomain(forName: env.suite); try? FileManager.default.removeItem(at: env.base) }
+        let vm = DownloadViewModel(defaults: env.defaults, cache: env.cache)
+        vm.enqueue([spec(server, path: "/queue-long.m3u8", title: "First"),
+                    spec(server, path: "/queue-long.m3u8", title: "Priority")], catalog: nil, directory: env.output)
+        let first = vm.downloadHistory.first { $0.movieName.hasPrefix("First") }!
+        let priority = vm.downloadHistory.first { $0.movieName.hasPrefix("Priority") }!
+        func current(_ item: DownloadItem) -> DownloadItem { vm.downloadHistory.first { $0.id == item.id }! }
+        try await wait { (current(first).resume?.segmentsDone ?? 0) >= 2 }
+        let checkpoint = current(first).resume!
+        vm.moveToFront(priority)
+        try await wait { current(priority).status == .downloading && current(first).status == .queued }
+        try require((current(first).resume?.segmentsDone ?? 0) >= checkpoint.segmentsDone, "Preemption must preserve the checkpoint")
+        vm.setParallelism(1, for: priority)
+        vm.parallelism = 8
+        try require(vm.parallelism(for: current(priority)) == 1 && vm.parallelism(for: current(first)) == 8, "Job override must be independent of defaults")
+        vm.maxConcurrent = 2
+        try await wait { vm.downloadHistory.filter { $0.status == .downloading }.count == 2 }
+        vm.maxConcurrent = 1
+        try await wait { current(priority).status == .downloading && current(first).status == .queued }
+        try await wait { current(priority).status == .completed }
+        try await wait { current(first).status == .completed }
+        for item in vm.downloadHistory {
+            let bytes = try Data(contentsOf: item.filePath!)
+            try require(bytes.count == 30 * 376, "Yield/resume must not duplicate or lose segments")
+            for index in 0..<30 { try require(bytes[index * 376 + 1] == UInt8(index), "Resumed output must stay ordered") }
+        }
+        let saved = try JSONDecoder().decode([DownloadItem].self, from: env.defaults.data(forKey: "downloadHistory")!)
+        try require(saved.first { $0.id == priority.id }?.parallelism == 1, "Per-job limits must persist")
+        print("PASS: priority preempts live, changing simultaneous videos drains safely, overrides persist, exact ordered output")
+    }
+
+    @MainActor
+    static func testPriorityPauseAndUpdateBarrier(server: URL) async throws {
+        let env = try sandbox()
+        defer { env.defaults.removePersistentDomain(forName: env.suite); try? FileManager.default.removeItem(at: env.base) }
+        let vm = DownloadViewModel(defaults: env.defaults, cache: env.cache)
+        vm.enqueue([spec(server, path: "/queue-long.m3u8", title: "A"),
+                    spec(server, path: "/queue-long.m3u8", title: "B")], catalog: nil, directory: env.output)
+        let a = vm.downloadHistory.first { $0.movieName.hasPrefix("A") }!
+        let b = vm.downloadHistory.first { $0.movieName.hasPrefix("B") }!
+        try await wait { (vm.downloadHistory.first { $0.id == a.id }?.resume?.segmentsDone ?? 0) > 0 }
+        vm.moveToFront(b)
+        vm.pause(a) // Manual pause wins over an in-flight priority yield.
+        try await wait { vm.downloadHistory.first { $0.id == a.id }?.status == .paused && vm.downloadHistory.first { $0.id == b.id }?.status == .downloading }
+        await vm.prepareForAppUpdate()
+        vm.moveToFront(a)
+        vm.maxConcurrent = 4
+        try await Task.sleep(nanoseconds: 200_000_000)
+        try require(!vm.downloadHistory.contains { $0.status == .downloading }, "Priority/concurrency changes cannot cross the update termination barrier")
+        try require(vm.downloadHistory.first { $0.id == a.id }?.status == .paused, "Previously paused job must stay paused after preparing update")
+        vm.removeItems(vm.downloadHistory, deleteData: true)
+        try await wait { vm.downloadHistory.isEmpty && vm.removingIDs.isEmpty }
+        print("PASS: manual pause wins over priority yield, update preparation blocks restarts, bulk deletion drains jobs")
+    }
+
+    @MainActor
+    static func testLivePerJobRequests(server: URL) async throws {
+        let env = try sandbox()
+        defer { env.defaults.removePersistentDomain(forName: env.suite); try? FileManager.default.removeItem(at: env.base) }
+        env.defaults.set(1, forKey: "parallelism")
+        let vm = DownloadViewModel(defaults: env.defaults, cache: env.cache)
+        let token = UUID().uuidString
+        vm.enqueue([spec(server, path: "/dynamic/\(token).m3u8", title: "Live")], catalog: nil, directory: env.output)
+        let item = vm.downloadHistory[0]
+        try await wait { (vm.downloadHistory.first?.resume?.segmentsDone ?? 0) >= 3 }
+        vm.setParallelism(4, for: item)
+        try await wait { (vm.downloadHistory.first?.resume?.segmentsDone ?? 0) >= 12 }
+        vm.setParallelism(1, for: item)
+        try await wait { vm.downloadHistory.first?.status == .completed }
+        let stats = try await HTTPClient().document(URL(string: "/stats/\(token)", relativeTo: server)!.absoluteURL)
+        let json = try JSONSerialization.jsonObject(with: stats.data) as! [String: Any]
+        let starts = json["starts"] as! [[String: Int]]
+        try require(starts.count == 40, "Live per-job changes must not restart or duplicate segments")
+        try require(starts.contains { ($0["active"] ?? 0) > 1 }, "Per-job edit must change the actual running downloader")
+        try require(starts.filter { ($0["index"] ?? 0) >= 28 }.allSatisfy { $0["active"] == 1 }, "Per-job decrease must affect actual later requests")
+        print("PASS: production ViewModel per-video stream edits affect running requests without restart")
     }
 
     @MainActor

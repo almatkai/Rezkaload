@@ -29,12 +29,13 @@ struct DownloadsList: View {
     var body: some View {
         Group {
             if sidebar {
-                List {
-                    Section { rows } header: {
-                        VStack(alignment: .leading, spacing: 10) { header; selectionControls }.padding(.bottom, 6)
-                    }
+                VStack(alignment: .leading, spacing: 0) {
+                    // macOS sidebar section headers are non-interactive: keep
+                    // queue and bulk-action buttons outside the List header.
+                    VStack(alignment: .leading, spacing: 10) { header; selectionControls }
+                        .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 8)
+                    List { rows }.listStyle(.sidebar)
                 }
-                .listStyle(.sidebar)
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     header
@@ -207,37 +208,46 @@ private struct DownloadRow: View {
 
     /// Primary actions and explicit cleanup; secondary actions remain in «…».
     @ViewBuilder private var controls: some View {
-        HStack(spacing: 6) {
+        Group {
             if downloadVM.removingIDs.contains(item.id) {
-                ProgressView().controlSize(.mini)
-                Text("Удаляем…").foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Удаляем…").foregroundStyle(.secondary)
+                }
             } else {
-                primaryActions
-                if item.spec != nil && item.status != .completed {
-                    Menu {
-                        Button("По умолчанию (\(downloadVM.parallelism))") { downloadVM.setParallelism(nil, for: item) }
-                        Divider()
-                        ForEach(1...16, id: \.self) { value in
-                            Button {
-                                downloadVM.setParallelism(value, for: item)
-                            } label: {
-                                if item.parallelism == value { Label("\(value)", systemImage: "checkmark") }
-                                else { Text("\(value)") }
-                            }
-                        }
-                    } label: { Text("Потоки: \(downloadVM.parallelism(for: item))") }
-                        .menuStyle(.button).fixedSize()
-                        .help("Потоки этого видео. Новые запросы используют изменённый лимит без перезапуска загрузки.")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) { primaryActions; secondaryControls }
+                        .fixedSize()
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) { primaryActions }.fixedSize()
+                        HStack(spacing: 6) { secondaryControls }.fixedSize()
+                    }
                 }
-                if item.status != .completed {
-                    Button(role: .destructive) { requestDeletion(true) } label: { Label("Удалить", systemImage: "trash") }
-                        .help("Остановить загрузку и удалить все её временные данные")
-                }
-                menu
             }
         }
         .buttonStyle(.bordered).controlSize(.small).labelStyle(.titleAndIcon)
-        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder private var secondaryControls: some View {
+        if item.spec != nil && item.status != .completed {
+            Menu {
+                Button("По умолчанию (\(downloadVM.parallelism))") { downloadVM.setParallelism(nil, for: item) }
+                Divider()
+                ForEach(1...16, id: \.self) { value in
+                    Button { downloadVM.setParallelism(value, for: item) } label: {
+                        if item.parallelism == value { Label("\(value)", systemImage: "checkmark") }
+                        else { Text("\(value)") }
+                    }
+                }
+            } label: { Text("Потоки: \(downloadVM.parallelism(for: item))") }
+                .menuStyle(.button).fixedSize()
+                .help("Потоки этого видео. Новые запросы используют изменённый лимит без перезапуска загрузки.")
+        }
+        if item.status != .completed {
+            Button(role: .destructive) { requestDeletion(true) } label: { Label("Удалить", systemImage: "trash") }
+                .help("Остановить загрузку и удалить все её временные данные")
+        }
+        menu
     }
 
     @ViewBuilder private var primaryActions: some View {
@@ -249,7 +259,7 @@ private struct DownloadRow: View {
             Button { downloadVM.pause(item) } label: { Label("Пауза", systemImage: "pause.fill") }
             queueButtons
         case .paused, .cancelled:
-            Button { downloadVM.resume(item) } label: { Label("Продолжить скачивание", systemImage: "arrow.down.to.line") }
+            Button { downloadVM.resume(item) } label: { Label(compact ? "Докачать" : "Продолжить скачивание", systemImage: "arrow.down.to.line") }
                 .disabled(item.spec == nil)
             if item.status == .paused { queueButtons }
         case .failed:
@@ -354,8 +364,9 @@ private struct AdaptiveDownloadRowLayout: Layout {
     private let minimumTextWidth: CGFloat = 320
 
     private func metrics(width: CGFloat, subviews: Subviews) -> (text: CGSize, actions: CGSize, inline: Bool) {
-        let actions = subviews[1].sizeThatFits(.unspecified)
-        let inline = width >= minimumTextWidth + gap + actions.width
+        let idealActions = subviews[1].sizeThatFits(.unspecified)
+        let inline = width >= minimumTextWidth + gap + idealActions.width
+        let actions = inline ? idealActions : subviews[1].sizeThatFits(ProposedViewSize(width: width, height: nil))
         let textWidth = inline ? width - actions.width - gap : width
         let text = subviews[0].sizeThatFits(ProposedViewSize(width: textWidth, height: nil))
         return (text, actions, inline)

@@ -114,6 +114,44 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(restarted[1], 1)
     }
 
+    func testLiveRequestBudgetIncreasesAndDecreasesWithoutRestart() async throws {
+        let base = try server(), destination = try folder()
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let token = UUID().uuidString
+        let budget = DownloadRequestBudget(1)
+        let partial = destination.appendingPathComponent("live.partial")
+        let reports = Reports()
+        try await HLSDownloader().download(quality: quality("/dynamic/\(token).m3u8", base: base),
+                                           referer: base, partial: partial, resume: nil, parallelism: 1,
+                                           requestBudget: budget) { progress in
+            reports.add(progress)
+            if progress.segmentsDone == 3 { budget.value = 4 }
+            if progress.segmentsDone >= 12 { budget.value = 1 }
+        }
+        let bytes = try Data(contentsOf: partial)
+        XCTAssertEqual(bytes.count, 40 * 376)
+        for index in 0..<40 { XCTAssertEqual(bytes[index * 376 + 1], UInt8(index)) }
+        let stats = try await HTTPClient().document(HTTPClient.webURL("/stats/\(token)", relativeTo: base))
+        let values = try XCTUnwrap(JSONSerialization.jsonObject(with: stats.data) as? [String: Any])
+        let starts = try XCTUnwrap(values["starts"] as? [[String: Int]])
+        XCTAssertEqual(starts.count, 40, "Changing the limit must not re-fetch finished segments")
+        XCTAssertTrue(starts.filter { ($0["index"] ?? 0) < 3 }.allSatisfy { $0["active"] == 1 })
+        XCTAssertTrue(starts.contains { ($0["active"] ?? 0) > 1 }, "Increasing the budget must parallelize this running job")
+        XCTAssertLessThanOrEqual(starts.compactMap { $0["active"] }.max() ?? 0, 4)
+        XCTAssertTrue(starts.filter { ($0["index"] ?? 0) >= 20 }.allSatisfy { $0["active"] == 1 },
+                      "Decreasing must drain existing requests then use the new budget")
+        XCTAssertEqual(reports.values.last?.segmentsDone, 40)
+    }
+
+    func testRequestBudgetClampsUnsafeValues() {
+        let budget = DownloadRequestBudget(0)
+        XCTAssertEqual(budget.value, 1)
+        budget.value = 999
+        XCTAssertEqual(budget.value, 16)
+        budget.value = -1
+        XCTAssertEqual(budget.value, 1)
+    }
+
     func testFailedResumableDownloadKeepsCheckpointedPartial() async throws {
         let base = try server(), destination = try folder()
         defer { try? FileManager.default.removeItem(at: destination) }

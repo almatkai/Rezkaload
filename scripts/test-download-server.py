@@ -3,6 +3,11 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import time
+import json
+import threading
+
+_stats_lock = threading.Lock()
+_stats = {}
 
 
 def packet(marker):
@@ -12,12 +17,36 @@ def packet(marker):
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path
-        if path == '/master.m3u8':
+        if path.startswith('/dynamic/') and path.endswith('.m3u8'):
+            token = path.split('/')[-1][:-5]
+            segments = ''.join(f'#EXTINF:0.1,\n/dynamic/{token}/{i}.ts\n' for i in range(40))
+            body = f'#EXTM3U\n#EXT-X-TARGETDURATION:1\n{segments}#EXT-X-ENDLIST\n'.encode()
+        elif path.startswith('/dynamic/') and path.endswith('.ts'):
+            _, _, token, filename = path.split('/')
+            index = int(filename[:-3])
+            with _stats_lock:
+                state = _stats.setdefault(token, {'active': 0, 'starts': []})
+                state['active'] += 1
+                state['starts'].append({'index': index, 'active': state['active']})
+            time.sleep(0.2 if index == 7 else 0.06)
+            body = packet(index) * 2
+            with _stats_lock:
+                state['active'] -= 1
+        elif path.startswith('/stats/'):
+            with _stats_lock:
+                body = json.dumps(_stats.get(path.split('/')[-1], {})).encode()
+        elif path == '/queue-long.m3u8':
+            segments = ''.join(f'#EXTINF:0.1,\n/queue/{i}.ts\n' for i in range(30))
+            body = f'#EXTM3U\n#EXT-X-TARGETDURATION:1\n{segments}#EXT-X-ENDLIST\n'.encode()
+        elif path.startswith('/queue/') and path.endswith('.ts'):
+            time.sleep(0.1)
+            body = packet(int(path.split('/')[-1][:-3])) * 2
+        elif path == '/master.m3u8':
             self.send_response(302)
             self.send_header('Location', '/cdn/master.m3u8')
             self.end_headers()
             return
-        if path == '/sample.m3u8':
+        elif path == '/sample.m3u8':
             body = b'#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n/sample.ts\n#EXT-X-ENDLIST\n'
         elif path == '/sample.ts':
             body = (Path(__file__).resolve().parent.parent / 'Tests/RezkaloadCoreTests/Fixtures/sample.ts').read_bytes()
