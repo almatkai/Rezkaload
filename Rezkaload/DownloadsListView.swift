@@ -266,6 +266,21 @@ private struct DownloadRow: View {
         menu
     }
 
+    /// With a bookmark: the whole video, or only the part that is left to watch.
+    @ViewBuilder private var downloadChoice: some View {
+        if let resume = resumePosition {
+            Menu {
+                Button("Скачать целиком") { downloadVM.enqueueStreamForDownload(item) }
+                Button("Скачать с \(PlaybackResume.clock(resume)) до конца") { downloadVM.enqueueStreamForDownload(item, from: resume) }
+            } label: { Label("Скачать", systemImage: "arrow.down.to.line") }
+                .menuStyle(.button).fixedSize()
+                .help("Скачать всё видео или только оставшуюся часть — с места, где вы остановились")
+        } else {
+            Button { downloadVM.enqueueStreamForDownload(item) } label: { Label("Скачать", systemImage: "arrow.down.to.line") }
+                .help("Скачать видео для просмотра в офлайне")
+        }
+    }
+
     @ViewBuilder private var primaryActions: some View {
         if item.displayState == .unavailable {
             Text("Невозможно продолжить").font(.caption).foregroundStyle(.red)
@@ -292,19 +307,13 @@ private struct DownloadRow: View {
             Button { watch() } label: {
                 Label(resumePosition == nil ? "Смотреть" : "Продолжить", systemImage: "play.fill")
             }
-            if item.spec != nil {
-                Button { downloadVM.enqueueStreamForDownload(item) } label: {
-                    Label("Скачать", systemImage: "arrow.down.to.line")
-                }
-                .help("Скачать видео, чтобы продолжить просмотр в офлайне с места остановки")
-            }
+            if item.spec != nil { downloadChoice }
         case .completed:
             Button { watch() } label: { Label(resumePosition == nil ? "Смотреть" : "Продолжить", systemImage: "play.fill") }
             if hasFileOnDisk {
                 Button { downloadVM.openInFinder(item) } label: { Label("В Finder", systemImage: "folder") }
             } else if item.spec != nil {
-                Button { downloadVM.enqueueStreamForDownload(item) } label: { Label("Скачать", systemImage: "arrow.down.to.line") }
-                    .help("Файл не на диске. Нажмите, чтобы скачать для просмотра в офлайне.")
+                downloadChoice
             }
         }
         }
@@ -337,8 +346,11 @@ private struct DownloadRow: View {
             Divider()
         } else {
             Button(resumePosition == nil ? "Смотреть онлайн" : "Продолжить онлайн") { watch() }
-            if item.spec != nil {
-                Button("Скачать для офлайна") { downloadVM.enqueueStreamForDownload(item) }
+            if item.spec != nil && (item.status == .streamed || item.status == .completed) {
+                Button("Скачать целиком") { downloadVM.enqueueStreamForDownload(item) }
+                if let resume = resumePosition {
+                    Button("Скачать с \(PlaybackResume.clock(resume)) до конца") { downloadVM.enqueueStreamForDownload(item, from: resume) }
+                }
             }
             Button(watched ? "Снять отметку «Просмотрено»" : "Отметить как просмотренное") { downloadVM.setWatched(item, !watched) }
             Divider()
@@ -368,6 +380,7 @@ private struct DownloadRow: View {
         if item.displayState == .unavailable { return "Невозможно продолжить — откройте карточку заново" }
         if item.displayState == .restartRequired { return "Нужно скачать заново — кеш или файл удалён / повреждён" }
         var parts = [item.displayState.label]
+        if item.status != .streamed, let start = item.spec?.startTime { parts.append("с " + PlaybackResume.clock(start) + " до конца") }
         switch item.status {
         case .completed:
             if !hasFileOnDisk { parts = ["Файл не на диске (доступен онлайн)"] }

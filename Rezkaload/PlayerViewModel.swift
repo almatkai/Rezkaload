@@ -27,6 +27,9 @@ final class PlayerViewModel: ObservableObject {
     // video must keep working after its window was closed.
     private var scopes: Set<URL> = []
     private var finishedCurrent = false
+    /// Where a local file begins in the whole video: bookmarks stay on the
+    /// video's timeline, so a part downloaded from 1:24:50 shares them with streaming.
+    private var fileStart: Double = 0
     private lazy var floating = FloatingPlayerController(
         player: player,
         onReturn: { [weak self] in self?.returnFromFloating() },
@@ -68,7 +71,8 @@ final class PlayerViewModel: ObservableObject {
             self.stream = nil
             self.playbackError = nil
             self.item = item
-            duration = item.playbackDuration
+            fileStart = item.spec?.startTime ?? 0
+            duration = item.playbackDuration.map { $0 - fileStart }.flatMap { $0 > 0 ? $0 : nil }
             finishedCurrent = false
             player.automaticallyWaitsToMinimizeStalling = false
             startScope(for: item)
@@ -77,7 +81,8 @@ final class PlayerViewModel: ObservableObject {
             observe(media: media)
             player.replaceCurrentItem(with: media)
 
-            if let saved = PlaybackResume.position(saved: item.playbackPosition, duration: item.playbackDuration) {
+            if let saved = PlaybackResume.position(saved: item.playbackPosition, duration: item.playbackDuration)
+                .map({ $0 - fileStart }), saved > 0 {
                 Task { @MainActor in
                     await player.seek(to: CMTime(seconds: saved, preferredTimescale: 600),
                                       toleranceBefore: .zero, toleranceAfter: .zero)
@@ -112,6 +117,7 @@ final class PlayerViewModel: ObservableObject {
         }
         persist()
         self.item = nil
+        fileStart = 0
         self.playbackError = nil
         self.stream = stream
         duration = stream.duration
@@ -260,7 +266,7 @@ final class PlayerViewModel: ObservableObject {
         let position = position ?? player.currentTime().seconds
         guard position.isFinite, position > 0 else { return }
         if let item {
-            downloadVM.savePlayback(item.id, position: position, duration: duration)
+            downloadVM.savePlayback(item.id, position: position + fileStart, duration: duration.map { $0 + fileStart })
         } else if let stream {
             StreamResumeStore.save(for: stream.id, position: position, duration: duration)
             if let activeItemID {

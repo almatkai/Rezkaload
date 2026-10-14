@@ -114,6 +114,32 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(restarted[1], 1)
     }
 
+    func testStartTimeSkipsEarlierSegmentsAndCountsOnlyTheRest() async throws {
+        let base = try server(), destination = try folder()
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let selected = try quality("/cdn/media-v1-a4.m3u8", base: base)
+        let partial = destination.appendingPathComponent("job.partial")
+        let reports = Reports()
+        // 6.5 s falls inside the second segment (6 s + 1.25 s): only it is fetched.
+        let playlist = try await HLSDownloader().download(quality: selected, referer: base, partial: partial, resume: nil,
+                                                          parallelism: 2, startTime: 6.5) { reports.add($0) }
+        XCTAssertEqual(playlist.segment(at: 6.5).start, 6)
+        let bytes = try Data(contentsOf: partial)
+        XCTAssertEqual(bytes.count, 376)
+        XCTAssertEqual(bytes[1], 2)
+        XCTAssertEqual(reports.values.first?.fraction, 0)
+        XCTAssertEqual(reports.values.last?.fraction, 1)
+        XCTAssertEqual(reports.values.last?.totalDuration, 1.25)
+        XCTAssertEqual(reports.values.last?.resume.segmentsDone, 2)
+
+        // A checkpoint from before the start would splice skipped segments in: start over.
+        let fingerprint = playlist.fingerprint
+        try await HLSDownloader().download(quality: selected, referer: base, partial: partial,
+                                           resume: ResumeState(fingerprint: fingerprint, segmentsDone: 0, bytesDone: 0),
+                                           parallelism: 2, startTime: 6.5) { _ in }
+        XCTAssertEqual(try Data(contentsOf: partial).count, 376)
+    }
+
     func testLiveRequestBudgetIncreasesAndDecreasesWithoutRestart() async throws {
         let base = try server(), destination = try folder()
         defer { try? FileManager.default.removeItem(at: destination) }

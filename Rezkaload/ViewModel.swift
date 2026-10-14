@@ -159,8 +159,8 @@ final class DownloadViewModel: ObservableObject {
     }
 
     /// Queues a previously streamed item for download so that the user can continue
-    /// watching offline from where they stopped.
-    func enqueueStreamForDownload(_ item: DownloadItem, fallbackDirectory: URL? = nil) {
+    /// watching offline: the whole video, or from `startTime` to its end.
+    func enqueueStreamForDownload(_ item: DownloadItem, from startTime: Double? = nil, fallbackDirectory: URL? = nil) {
         guard let index = downloadHistory.firstIndex(where: { $0.id == item.id }),
               var spec = downloadHistory[index].spec else { return }
 
@@ -178,6 +178,11 @@ final class DownloadViewModel: ObservableObject {
 
         spec.format = format; spec.subtitles = subtitles; spec.seriesFolders = seriesFolders
         var updated = downloadHistory[index]
+        if spec.startTime != startTime {
+            // A checkpoint for another range would splice the wrong segments.
+            updated.resume = nil; updated.progress = 0; updated.bytesDone = nil; updated.estimatedBytes = nil
+        }
+        spec.startTime = startTime
         updated.spec = spec
         updated.directory = directory.path
         updated.directoryBookmark = try? directory.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
@@ -361,6 +366,7 @@ final class DownloadViewModel: ObservableObject {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let partial = folder.appendingPathComponent(item.partialName)
             var source: PlaybackSource?
+            var fileStart: Double?
             for attempt in 0..<2 {
                 do {
                     setStage(id, "Получаем источник…")
@@ -377,11 +383,13 @@ final class DownloadViewModel: ObservableObject {
                     }
                     setStage(id, nil)
                     let resume = downloadHistory.first { $0.id == id }?.resume
-                    try await downloader.download(quality: quality, referer: resolved.referer, partial: partial,
+                    let playlist = try await downloader.download(quality: quality, referer: resolved.referer, partial: partial,
                                                   resume: resume, parallelism: parallelism,
-                                                  scratchDirectory: cache.chunksDirectory(for: id), requestBudget: budgets[id]) { [weak self] progress in
+                                                  scratchDirectory: cache.chunksDirectory(for: id), requestBudget: budgets[id],
+                                                  startTime: spec.startTime) { [weak self] progress in
                         Task { @MainActor in self?.record(id, progress) }
                     }
+                    fileStart = spec.startTime.map { playlist.segment(at: $0).start }
                     source = resolved
                     break
                 } catch let status as HTTPStatusFailure where attempt == 0 && [403, 410].contains(status.code) {
@@ -394,10 +402,11 @@ final class DownloadViewModel: ObservableObject {
             let output = try await finish(id, spec: spec, partial: partial, folder: folder, name: location.name)
             // Remember a published file immediately, even if a deletion request
             // arrives while subtitles are finishing.
-            update(id) { $0.filePath = output }
+            // The file begins at a segment boundary: the player maps positions through it.
+            update(id) { $0.filePath = output; if let fileStart { $0.spec?.startTime = fileStart } }
             if spec.subtitles, !source.subtitles.isEmpty {
                 setStage(id, "Загружаем субтитры…")
-                if let failure = await saveSubtitles(source, beside: output) { update(id) { $0.note = failure } }
+                if let failure = await saveSubtitles(source, beside: output, shift: fileStart ?? 0) { update(id) { $0.note = failure } }
             }
             do { try cache.remove(for: id, outputDirectory: folder) }
             catch { update(id) { $0.note = [$0.note, "Не удалось полностью очистить кеш: \(error.localizedDescription)"].compactMap { $0 }.joined(separator: " ") } }
@@ -460,13 +469,13 @@ final class DownloadViewModel: ObservableObject {
     }
 
     /// Saves SRT files beside the video; returns a warning instead of failing the video.
-    private func saveSubtitles(_ source: PlaybackSource, beside video: URL) async -> String? {
+    private func saveSubtitles(_ source: PlaybackSource, beside video: URL, shift: Double) async -> String? {
         let base = video.deletingPathExtension()
         var failed: [String] = []
         for track in source.subtitles {
             do {
                 let document = try await provider.http.document(track.url, referer: source.referer)
-                let text = Subtitles.srt(fromVTT: document.text)
+                let text = Subtitles.srt(fromVTT: document.text, shift: shift)
                 guard !text.isEmpty else { throw MediaFailure("пустой файл") }
                 // Hidden like dotfiles so the folder shows only videos.
                 let target = base.deletingLastPathComponent()
