@@ -1,15 +1,22 @@
 import AVKit
 import SwiftUI
 
-/// The in-app player window: a video surface with the system controls,
-/// including the Picture in Picture button.
+/// The in-app player window: a video surface with the system controls and
+/// the button that moves the video into the floating mini player.
 struct PlayerView: View {
     @ObservedObject var player: PlayerViewModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Group {
-            if player.hasVideo {
-                PlayerSurface(player: player.player)
+            if player.isFloating {
+                VStack(spacing: 12) {
+                    Image(systemName: "pip").font(.system(size: 42)).foregroundStyle(.secondary)
+                    Text("Видео в мини-плеере").foregroundStyle(.secondary)
+                    Button("Вернуть в окно") { player.returnFromFloating() }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if player.hasVideo {
+                PlayerStage(player: player)
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "play.rectangle").font(.system(size: 42)).foregroundStyle(.secondary)
@@ -19,24 +26,137 @@ struct PlayerView: View {
         }
         .frame(minWidth: 640, minHeight: 360)
         .navigationTitle(player.title)
+        .onAppear {
+            player.showWindow = {
+                openWindow(id: "player")
+                NSApp.activate()
+            }
+        }
         .onDisappear { player.windowClosed() }
     }
 }
 
-/// AVKit's own view: timeline, volume, speed, fullscreen and the PIP button.
-/// The system PIP window floats above all apps and is moved anywhere with the
-/// trackpad or the mouse.
+/// The video with the mini player button in the top-left corner, where the
+/// system PIP button used to be; it shows while the pointer moves over the video.
+private struct PlayerStage: View {
+    @ObservedObject var player: PlayerViewModel
+    @State private var showsButton = false
+    @State private var hideButton: Task<Void, Never>?
+
+    var body: some View {
+        PlayerSurface(player: player.player)
+            .overlay(alignment: .topLeading) {
+                Button { player.enterFloating() } label: {
+                    Image(systemName: "pip.enter")
+                        .font(.system(size: 17, weight: .medium))
+                        .frame(width: 52, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white)
+                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .help("Мини-плеер (⌥⌘P)")
+                .keyboardShortcut("p", modifiers: [.command, .option])
+                .padding(12)
+                .opacity(showsButton ? 1 : 0)
+                .animation(.easeOut(duration: 0.2), value: showsButton)
+            }
+            .onContinuousHover { phase in
+                hideButton?.cancel()
+                switch phase {
+                case .active:
+                    showsButton = true
+                    hideButton = Task {
+                        try? await Task.sleep(for: .seconds(3))
+                        if !Task.isCancelled { showsButton = false }
+                    }
+                case .ended:
+                    showsButton = false
+                }
+            }
+    }
+}
+
+/// AVKit's own view: timeline, volume, speed and fullscreen. Its PIP is off:
+/// the system PIP window cannot be moved with trackpad gestures, the app's
+/// mini player can.
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
 
+    func makeCoordinator() -> PinchToFullScreen { PinchToFullScreen() }
+
     func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
+        let view = PlayerSurfaceView()
         view.player = player
         view.controlsStyle = .default
         view.videoGravity = .resizeAspect
-        view.allowsPictureInPicturePlayback = true
+        view.allowsPictureInPicturePlayback = false
+        context.coordinator.attach(to: view)
         return view
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: PinchToFullScreen) {
+        coordinator.detach()
+    }
+}
+
+/// SwiftUI leaves the player window without full screen (the green button
+/// only zooms); a video window needs it.
+private final class PlayerSurfaceView: AVPlayerView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window.map(PinchToFullScreen.allowFullScreen)
+    }
+}
+
+/// Fingers apart on the trackpad enter full screen, fingers together leave it,
+/// once per gesture. AVPlayerView ignores the pinch, so a local monitor catches it.
+@MainActor
+final class PinchToFullScreen {
+    private static let threshold: CGFloat = 0.15
+
+    private var monitor: Any?
+    private var scale: CGFloat = 0
+    private var handled = false
+
+    func attach(to view: NSView) {
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self, weak view] event in
+            let point = event.locationInWindow
+            let (phase, magnification, eventWindow) = (event.phase, event.magnification, event.window)
+            let consumed = MainActor.assumeIsolated {
+                guard let self, let view, let window = view.window, eventWindow === window,
+                      view.bounds.contains(view.convert(point, from: nil)) else { return false }
+                self.handle(phase: phase, magnification: magnification, in: window)
+                return true
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    func detach() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+
+    static func allowFullScreen(_ window: NSWindow) {
+        window.collectionBehavior.remove(.fullScreenNone)
+        window.collectionBehavior.insert(.fullScreenPrimary)
+    }
+
+    private func handle(phase: NSEvent.Phase, magnification: CGFloat, in window: NSWindow) {
+        if phase == .began {
+            scale = 0
+            handled = false
+        }
+        scale += magnification
+        guard !handled else { return }
+        let fullScreen = window.styleMask.contains(.fullScreen)
+        if (scale > Self.threshold && !fullScreen) || (scale < -Self.threshold && fullScreen) {
+            handled = true
+            Self.allowFullScreen(window)
+            window.toggleFullScreen(nil)
+        }
+    }
 }

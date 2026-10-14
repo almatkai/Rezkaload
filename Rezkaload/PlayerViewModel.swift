@@ -3,12 +3,16 @@ import Combine
 import Foundation
 
 /// One player window over the downloads history: continues from the saved
-/// bookmark, saves the position while watching, and lets the system
-/// Picture in Picture float above everything.
+/// bookmark, saves the position while watching, and moves the video into the
+/// floating mini player above everything.
 @MainActor
 final class PlayerViewModel: ObservableObject {
     @Published private(set) var item: DownloadItem?
     @Published private(set) var duration: Double?
+    @Published private(set) var isFloating = false
+
+    /// Brings the player window to the front; the window sets it when it appears.
+    var showWindow: (() -> Void)?
 
     let player = AVPlayer()
 
@@ -19,6 +23,11 @@ final class PlayerViewModel: ObservableObject {
     // video must keep working after its window was closed.
     private var scopes: Set<URL> = []
     private var finishedCurrent = false
+    private lazy var floating = FloatingPlayerController(
+        player: player,
+        onReturn: { [weak self] in self?.returnFromFloating() },
+        onClose: { [weak self] in self?.closeFloating() }
+    )
 
     init(downloadVM: DownloadViewModel) {
         self.downloadVM = downloadVM
@@ -39,6 +48,8 @@ final class PlayerViewModel: ObservableObject {
     /// Opening the video that is already loaded just continues playing it.
     func open(_ item: DownloadItem) {
         guard let file = downloadVM.playableFile(item) else { return }
+        // «Смотреть» plays in the window it opens.
+        leaveFloating()
         if self.item?.id == item.id {
             if finishedCurrent {
                 player.seek(to: .zero) { _ in }
@@ -79,8 +90,35 @@ final class PlayerViewModel: ObservableObject {
     /// The player window closed: the bookmark is saved, the video stays loaded
     /// so that reopening continues from the same place instantly.
     func windowClosed() {
+        leaveFloating()
         persist()
         player.pause()
+    }
+
+    /// Moves the video into the mini player floating above every app.
+    func enterFloating() {
+        guard hasVideo, !isFloating else { return }
+        floating.show()
+        isFloating = true
+    }
+
+    /// Back into the player window, playing on.
+    func returnFromFloating() {
+        leaveFloating()
+        showWindow?()
+    }
+
+    /// The mini player's close button pauses, like the system PIP.
+    private func closeFloating() {
+        player.pause()
+        persist()
+        leaveFloating()
+    }
+
+    private func leaveFloating() {
+        guard isFloating else { return }
+        floating.close()
+        isFloating = false
     }
 
     private func playbackEnded() {
