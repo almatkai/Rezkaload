@@ -86,7 +86,7 @@ struct PlayerSurface: NSViewRepresentable {
     func makeCoordinator() -> PinchToFullScreen { PinchToFullScreen() }
 
     func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
+        let view = PlayerSurfaceView()
         view.player = player
         view.controlsStyle = .default
         view.videoGravity = .resizeAspect
@@ -99,6 +99,15 @@ struct PlayerSurface: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: AVPlayerView, coordinator: PinchToFullScreen) {
         coordinator.detach()
+    }
+}
+
+/// SwiftUI leaves the player window without full screen (the green button
+/// only zooms); a video window needs it.
+private final class PlayerSurfaceView: AVPlayerView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window.map(PinchToFullScreen.allowFullScreen)
     }
 }
 
@@ -131,6 +140,11 @@ final class PinchToFullScreen {
         monitor = nil
     }
 
+    static func allowFullScreen(_ window: NSWindow) {
+        window.collectionBehavior.remove(.fullScreenNone)
+        window.collectionBehavior.insert(.fullScreenPrimary)
+    }
+
     private func handle(phase: NSEvent.Phase, magnification: CGFloat, in window: NSWindow) {
         if phase == .began {
             scale = 0
@@ -141,6 +155,7 @@ final class PinchToFullScreen {
         let fullScreen = window.styleMask.contains(.fullScreen)
         if (scale > Self.threshold && !fullScreen) || (scale < -Self.threshold && fullScreen) {
             handled = true
+            Self.allowFullScreen(window)
             window.toggleFullScreen(nil)
         }
     }
