@@ -39,6 +39,8 @@ final class DownloadViewModel: ObservableObject {
     private var preparingForAppUpdate = false
     private let provider: CinemarProvider
     private let downloader: HLSDownloader
+    private let posters = PosterStore()
+    private var posterLoads: [URL: Task<NSImage?, Never>] = [:]
 
     init(defaults: UserDefaults = .standard, cache: DownloadCache = DownloadCache(),
          http: HTTPClient = HTTPClient(), automaticallyStart: Bool = true) {
@@ -545,6 +547,37 @@ final class DownloadViewModel: ObservableObject {
     }
 
     func setWatched(_ item: DownloadItem, _ watched: Bool) { update(item.id) { $0.watched = watched ? true : nil } }
+
+    // MARK: Posters
+
+    /// The row cover from disk, downloaded once per page. Records saved before
+    /// covers were kept find the link on the page and remember it.
+    func poster(for item: DownloadItem) async -> NSImage? {
+        guard let spec = item.spec, spec.pageURL.pathExtension.lowercased() != "m3u8" else { return nil }
+        let page = spec.pageURL
+        if let load = posterLoads[page] { return await load.value }
+        let known = spec.posterURL
+        let load = Task { [weak self, posters, provider] () -> NSImage? in
+            var link = known
+            if link == nil, let document = try? await provider.http.document(page) {
+                link = try? CinemarProvider.metadata(html: document.text, url: document.url).posterURL
+                if let link { self?.rememberPoster(link, page: page) }
+            }
+            guard let link, let file = try? await posters.fetch(link, referer: page, http: provider.http) else { return nil }
+            return NSImage(contentsOf: file)
+        }
+        posterLoads[page] = load
+        let image = await load.value
+        // Offline now is not missing forever: the next appearance tries again.
+        if image == nil { posterLoads[page] = nil }
+        return image
+    }
+
+    private func rememberPoster(_ link: URL, page: URL) {
+        for item in downloadHistory where item.spec?.pageURL == page && item.spec?.posterURL == nil {
+            update(item.id) { $0.spec?.posterURL = link }
+        }
+    }
 
     // MARK: Playback
 

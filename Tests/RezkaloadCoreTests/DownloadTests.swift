@@ -140,6 +140,16 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: partial).count, 376)
     }
 
+    func testPosterThatIsNotAnImageIsNotSaved() async throws {
+        let base = try server(), destination = try folder()
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let store = PosterStore(directory: destination)
+        let link = try HTTPClient.webURL("/first-v1-a4.ts", relativeTo: base)
+        do { _ = try await store.fetch(link, referer: base, http: HTTPClient()); XCTFail("Video bytes must not become a cover") }
+        catch {}
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), [])
+    }
+
     func testLiveRequestBudgetIncreasesAndDecreasesWithoutRestart() async throws {
         let base = try server(), destination = try folder()
         defer { try? FileManager.default.removeItem(at: destination) }

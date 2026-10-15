@@ -214,4 +214,29 @@ final class FeatureTests: XCTestCase {
 
         """)
     }
+
+    func testPosterStoreKeepsOnlyImagesUnderStableNames() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = PosterStore(directory: folder)
+        let link = URL(string: "https://static.example/i/2026/poster.jpg")!
+        XCTAssertEqual(store.file(for: link), store.file(for: link))
+        XCTAssertNotEqual(store.file(for: link), store.file(for: URL(string: "https://static.example/i/2026/other.jpg")!))
+        let samples: [(Data, Bool)] = [
+            (Data([0xFF, 0xD8, 0xFF, 0xE0, 0, 0]), true),
+            (Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]), true),
+            (Data("RIFF\u{0}\u{0}\u{0}\u{0}WEBPVP8 ".utf8), true),
+            (Data("<!DOCTYPE html><html>".utf8), false),
+            (Data([0x47, 0x40]), false),
+        ]
+        for (index, (bytes, expected)) in samples.enumerated() {
+            let file = folder.appendingPathComponent("\(index)")
+            try bytes.write(to: file)
+            XCTAssertEqual(PosterStore.isImage(file), expected, "sample \(index)")
+        }
+        // Records saved before covers were kept still decode.
+        let old = #"{"pageURL":"https://lv.hdrezka.inc/filmy/1.html","title":"T","year":"","folderTitles":[],"qualityHeight":720,"format":"mp4","subtitles":true,"seriesFolders":true}"#
+        XCTAssertNil(try JSONDecoder().decode(DownloadSpec.self, from: Data(old.utf8)).posterURL)
+    }
 }

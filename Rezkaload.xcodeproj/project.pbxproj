@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		A10000000000000000000010 /* DownloadCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000010; };
+		A10000000000000000000030 /* PosterStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000030; };
 		B10000000000000000000003 /* UpdateRestartPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000002; };
 		C10000000000000000000001 /* FloatingWindowGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000001; };
 		C10000000000000000000002 /* FloatingPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000002; };
@@ -35,6 +36,7 @@
 
 /* Begin PBXFileReference section */
 		A20000000000000000000010 /* DownloadCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadCache.swift; sourceTree = "<group>"; };
+		A20000000000000000000030 /* PosterStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PosterStore.swift; sourceTree = "<group>"; };
 		B20000000000000000000002 /* UpdateRestartPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateRestartPlan.swift; sourceTree = "<group>"; };
 		C20000000000000000000001 /* FloatingWindowGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatingWindowGeometry.swift; sourceTree = "<group>"; };
 		C20000000000000000000002 /* FloatingPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatingPlayer.swift; sourceTree = "<group>"; };
@@ -83,6 +85,7 @@
 				A20000000000000000000004 /* HLSDownloader.swift */,
 				A20000000000000000000006 /* DownloadPlanning.swift */,
 				A20000000000000000000010 /* DownloadCache.swift */,
+				A20000000000000000000030 /* PosterStore.swift */,
 				A20000000000000000000007 /* Subtitles.swift */,
 				A20000000000000000000008 /* MP4Remuxer.swift */,
 				B20000000000000000000002 /* UpdateRestartPlan.swift */,
@@ -244,6 +247,7 @@
 				A10000000000000000000009 /* DownloadsListView.swift in Sources */,
 				A10000000000000000000006 /* DownloadPlanning.swift in Sources */,
 				A10000000000000000000010 /* DownloadCache.swift in Sources */,
+				A10000000000000000000030 /* PosterStore.swift in Sources */,
 				A10000000000000000000007 /* Subtitles.swift in Sources */,
 				A10000000000000000000008 /* MP4Remuxer.swift in Sources */,
 				3F7E0D042C55214D00A603D0 /* DirectoryViewModel.swift in Sources */,
