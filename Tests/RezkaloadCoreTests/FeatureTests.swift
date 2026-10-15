@@ -186,4 +186,32 @@ final class FeatureTests: XCTestCase {
         do { try await MP4Remuxer.remux(input, to: output); XCTFail("No video must not produce an MP4") }
         catch { XCTAssertFalse(FileManager.default.fileExists(atPath: output.path)) }
     }
+    func testPartFromAPositionGetsItsOwnNameSegmentAndShiftedSubtitles() {
+        var episode = spec(["Сезон 1", "Серия 3"])
+        episode.startTime = 5098
+        XCTAssertEqual(episode.outputLocation.name, "S01E03 — с 1.24.58")
+        episode.seriesFolders = false
+        XCTAssertEqual(episode.outputLocation.name, episode.displayName + " — с 1.24.58")
+
+        let url = URL(string: "https://cdn.example/s.ts")!
+        let playlist = MediaPlaylist(segments: [6, 6, 4].map { MediaSegment(url: url, duration: $0) })
+        XCTAssertEqual(playlist.segment(at: 0).index, 0)
+        XCTAssertEqual(playlist.segment(at: 7).index, 1)
+        XCTAssertEqual(playlist.segment(at: 7).start, 6)
+        XCTAssertEqual(playlist.segment(at: 12).index, 2)
+        XCTAssertEqual(playlist.segment(at: 99).index, 2)
+        XCTAssertEqual(playlist.segment(at: 99).start, 12)
+
+        let vtt = "WEBVTT\n\n00:05.000 --> 00:08.000\nbefore\n\n00:09.500 --> 00:11.000\nacross\n\n01:00:10.250 --> 01:00:12.000\nlater\n"
+        XCTAssertEqual(Subtitles.srt(fromVTT: vtt, shift: 10), """
+        1
+        00:00:00,000 --> 00:00:01,000
+        across
+
+        2
+        01:00:00,250 --> 01:00:02,000
+        later
+
+        """)
+    }
 }

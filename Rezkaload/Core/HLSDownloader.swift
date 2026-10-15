@@ -112,17 +112,19 @@ struct HLSDownloader: Sendable {
     /// playlist has the same segments and the file still holds the checkpoint's bytes.
     @discardableResult
     func download(quality: VideoQuality, referer: URL, partial: URL, resume: ResumeState?, parallelism: Int,
-                  scratchDirectory: URL? = nil, requestBudget: DownloadRequestBudget? = nil,
+                  scratchDirectory: URL? = nil, requestBudget: DownloadRequestBudget? = nil, startTime: Double? = nil,
                   progress: @escaping @Sendable (DownloadProgress) -> Void) async throws -> MediaPlaylist {
         let document = try await http.document(quality.url, referer: referer)
         let playlist = try HLSParser.media(document.text, url: document.url)
         let fingerprint = playlist.fingerprint
         let manager = FileManager.default
-        var start = 0
+        // Everything before the first segment is skipped; progress counts only the rest.
+        let first = startTime.map { playlist.segment(at: $0) } ?? (index: 0, start: 0)
+        var start = first.index
         var bytes: Int64 = 0
         let existing = (try? manager.attributesOfItem(atPath: partial.path)[.size] as? NSNumber)?.int64Value
         if let resume, resume.fingerprint == fingerprint, resume.segmentsDone <= playlist.segments.count,
-           let existing, existing >= resume.bytesDone {
+           resume.segmentsDone >= first.index, let existing, existing >= resume.bytesDone {
             start = resume.segmentsDone
             bytes = resume.bytesDone
         } else if !manager.createFile(atPath: partial.path, contents: nil) {
@@ -137,8 +139,8 @@ struct HLSDownloader: Sendable {
             .appendingPathComponent("Rezkaload-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? manager.removeItem(at: scratch) }
-        let total = playlist.duration
-        var completedDuration = playlist.segments.prefix(start).reduce(0) { $0 + $1.duration }
+        let total = playlist.duration - first.start
+        var completedDuration = playlist.segments[first.index..<start].reduce(0) { $0 + $1.duration }
         func report(_ done: Int) {
             progress(DownloadProgress(segmentsDone: done, segmentCount: playlist.segments.count, bytesDone: bytes,
                                       durationDone: completedDuration, totalDuration: total,

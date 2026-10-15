@@ -17,6 +17,9 @@ struct DownloadSpec: Codable, Hashable, Sendable {
     var format: OutputFormat = .mp4
     var subtitles = true
     var seriesFolders = true
+    /// Download from this point of the video to its end; nil is the whole video.
+    /// Once the file is published it holds the exact start of the first segment.
+    var startTime: Double?
 
     var displayName: String {
         ([title + (year.isEmpty ? "" : " (\(year))")] + folderTitles
@@ -36,12 +39,14 @@ struct DownloadSpec: Codable, Hashable, Sendable {
     /// Subfolders below the chosen directory and the file name without extension,
     /// e.g. `Игра престолов/Сезон 01/S01E01`.
     var outputLocation: (folders: [String], name: String) {
-        guard seriesFolders, let code = episodeCode else { return ([], displayName.safeFilename) }
+        // A part never takes the whole video's name.
+        let suffix = startTime.map { " — с " + PlaybackResume.clock($0).replacingOccurrences(of: ":", with: ".") } ?? ""
+        guard seriesFolders, let code = episodeCode else { return ([], (displayName + suffix).safeFilename) }
         var folders = [title.safeFilename]
         if folderTitles.count >= 2, let season = HTML.first("(\\d+)", in: folderTitles[folderTitles.count - 2]).flatMap({ Int($0) }) {
             folders.append(String(format: "Сезон %02d", season))
         }
-        return (folders, code)
+        return (folders, (code + suffix).safeFilename)
     }
 
     /// Finds the voice for this spec in a freshly loaded catalog.
@@ -117,6 +122,17 @@ extension MediaPlaylist {
             }
         }
         return "\(segments.count)-\(String(hash, radix: 16))"
+    }
+
+    /// The segment playing at `time` and where it starts. Segments cannot be cut,
+    /// so a download from `time` begins a few seconds earlier, at `start`.
+    func segment(at time: Double) -> (index: Int, start: Double) {
+        var start = 0.0
+        for (index, segment) in segments.enumerated() {
+            if time < start + segment.duration { return (index, start) }
+            start += segment.duration
+        }
+        return (max(0, segments.count - 1), max(0, start - (segments.last?.duration ?? 0)))
     }
 }
 

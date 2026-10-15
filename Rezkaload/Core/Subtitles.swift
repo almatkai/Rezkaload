@@ -23,7 +23,9 @@ enum Subtitles {
     }
 
     /// WebVTT → SubRip: SRT is what TVs, phones and most players pick up beside a video.
-    static func srt(fromVTT text: String) -> String {
+    /// `shift` moves cues earlier, for a video that starts later than the source;
+    /// cues that end before the new start are dropped.
+    static func srt(fromVTT text: String, shift: Double = 0) -> String {
         let normalized = text.replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         var cues: [String] = []
@@ -34,16 +36,18 @@ enum Subtitles {
             guard let timing = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
             let parts = lines[timing].components(separatedBy: "-->")
             guard parts.count == 2,
-                  let start = timestamp(parts[0]),
-                  let end = timestamp(parts[1].trimmingCharacters(in: .whitespaces).components(separatedBy: " ")[0]) else { continue }
+                  let start = seconds(parts[0]),
+                  let end = seconds(parts[1].trimmingCharacters(in: .whitespaces).components(separatedBy: " ")[0]),
+                  end - shift > 0 else { continue }
             let body = lines[(timing + 1)...].map(cleanTags).filter { !$0.isEmpty }
             guard !body.isEmpty else { continue }
-            cues.append("\(cues.count + 1)\n\(start) --> \(end)\n" + body.joined(separator: "\n"))
+            cues.append("\(cues.count + 1)\n\(timestamp(start - shift)) --> \(timestamp(end - shift))\n" + body.joined(separator: "\n"))
         }
         return cues.joined(separator: "\n\n") + (cues.isEmpty ? "" : "\n")
     }
 
-    private static func timestamp(_ raw: String) -> String? {
+    /// Milliseconds as seconds, so a shift cannot drift.
+    private static func seconds(_ raw: String) -> Double? {
         let value = raw.trimmingCharacters(in: .whitespaces)
         let pieces = value.split(separator: ":").map(String.init)
         guard (2...3).contains(pieces.count) else { return nil }
@@ -51,7 +55,12 @@ enum Subtitles {
         guard let hours = pieces.count == 3 ? Int(pieces[0]) : 0, let minutes = Int(pieces[pieces.count - 2]),
               let whole = Int(seconds[0]) else { return nil }
         let millis = seconds.count > 1 ? Int(seconds[1].padding(toLength: 3, withPad: "0", startingAt: 0).prefix(3)) ?? 0 : 0
-        return String(format: "%02d:%02d:%02d,%03d", hours, minutes, whole, millis)
+        return Double((hours * 3600 + minutes * 60 + whole) * 1000 + millis) / 1000
+    }
+
+    private static func timestamp(_ seconds: Double) -> String {
+        let millis = max(0, Int((seconds * 1000).rounded()))
+        return String(format: "%02d:%02d:%02d,%03d", millis / 3_600_000, millis / 60_000 % 60, millis / 1000 % 60, millis % 1000)
     }
 
     // SRT understands only basic styling; voice/class/timestamp tags are dropped.
