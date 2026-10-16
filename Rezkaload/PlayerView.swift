@@ -16,10 +16,16 @@ struct PlayerView: View {
                     Text("Видео в мини-плеере").foregroundStyle(.secondary)
                     Button("Вернуть в окно") { player.returnFromFloating() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if player.hasVideo {
+            } else if player.hasVideo || player.isRefreshingSource || player.playbackError != nil {
                 ZStack {
-                    PlayerStage(player: player)
-                    if let error = player.playbackError {
+                    if player.hasVideo { PlayerStage(player: player) }
+                    else { Color.black }
+                    if player.isRefreshingSource {
+                        VStack(spacing: 12) {
+                            ProgressView().controlSize(.large)
+                            Text("Обновляем ссылку на видео…").foregroundStyle(.secondary)
+                        }
+                    } else if let error = player.playbackError {
                         VStack(spacing: 12) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 36))
@@ -112,7 +118,9 @@ struct PlayerSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> AVPlayerView {
         let view = PlayerSurfaceView()
         view.player = player
-        view.controlsStyle = .default
+        // The default/inline controls add a full-frame dimming scrim on macOS 26.
+        // Floating controls keep their own background without darkening the movie.
+        view.controlsStyle = .floating
         view.videoGravity = .resizeAspect
         view.allowsPictureInPicturePlayback = false
         context.coordinator.attach(to: view)

@@ -6,6 +6,17 @@ struct DownloadsList: View {
     let player: PlayerViewModel
     let sidebar: Bool
     @State private var deletion: Deletion?
+    @State private var selecting = false
+    @State private var filter: DownloadLibrary.Filter = .all
+    @State private var expandedSections: Set<DownloadLibrary.Section> = Set(DownloadLibrary.Section.allCases.filter(\.initiallyExpanded))
+    @State private var collapsedSeries: Set<String> = []
+
+    init(downloadVM: DownloadViewModel, player: PlayerViewModel, sidebar: Bool = false, selecting: Bool = false) {
+        self.downloadVM = downloadVM
+        self.player = player
+        self.sidebar = sidebar
+        _selecting = State(initialValue: selecting)
+    }
 
     private struct Deletion {
         let items: [DownloadItem]
@@ -13,17 +24,38 @@ struct DownloadsList: View {
         var title: String { items.count > 1 ? "Удалить выбранные загрузки (\(items.count))?" : "Удалить загрузку?" }
     }
 
-    private var orderedItems: [DownloadItem] {
-        downloadVM.downloadHistory.sorted {
-            if $0.status.isActive != $1.status.isActive { return $0.status.isActive }
-            if $0.status.isActive { return ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
-            return $0.downloadedDate > $1.downloadedDate
+    private var sections: [DownloadLibrary.Section] {
+        DownloadLibrary.Section.allCases.filter { section in
+            filter.includes(section) && downloadVM.downloadHistory.contains { DownloadLibrary.section(for: $0) == section }
         }
     }
 
+    private func groups(in section: DownloadLibrary.Section) -> [DownloadLibrary.Group] {
+        DownloadLibrary.groups(in: section, items: downloadVM.downloadHistory)
+    }
+
+    private func isExpanded(_ section: DownloadLibrary.Section) -> Bool {
+        filter != .all || expandedSections.contains(section)
+    }
+
+    private func seriesKey(_ group: DownloadLibrary.Group, in section: DownloadLibrary.Section) -> String {
+        section.rawValue + ":" + group.id
+    }
+
+    /// Bulk selection is limited to rows the user can actually see.
+    private var visibleItems: [DownloadItem] {
+        sections.filter { isExpanded($0) }.flatMap { section in
+            groups(in: section).filter { !collapsedSeries.contains(seriesKey($0, in: section)) }.flatMap(\.items)
+        }.filter { !downloadVM.removingIDs.contains($0.id) }
+    }
+
     private var allSelected: Bool {
-        let available = downloadVM.downloadHistory.filter { !downloadVM.removingIDs.contains($0.id) }
-        return !available.isEmpty && available.allSatisfy(\.isSelected)
+        !visibleItems.isEmpty && visibleItems.allSatisfy(\.isSelected)
+    }
+
+    private func reconcileSelection() {
+        let visible = Set(visibleItems.map(\.id))
+        for item in downloadVM.selectedItems where !visible.contains(item.id) { downloadVM.select(item, false) }
     }
 
     var body: some View {
@@ -32,18 +64,21 @@ struct DownloadsList: View {
                 VStack(alignment: .leading, spacing: 0) {
                     // macOS sidebar section headers are non-interactive: keep
                     // queue and bulk-action buttons outside the List header.
-                    VStack(alignment: .leading, spacing: 10) { header; selectionControls }
+                    VStack(alignment: .leading, spacing: 10) { header; filters; selectionControls }
                         .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 8)
                     List { rows }.listStyle(.sidebar)
                 }
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     header
+                    filters
                     selectionControls
                     LazyVStack(spacing: 8) { rows }
                 }
             }
         }
+        .onChange(of: visibleItems.map(\.id)) { _, _ in reconcileSelection() }
+        .onDisappear { downloadVM.selectAll(false) }
         .confirmationDialog(deletion?.title ?? "Удалить загрузку?",
                             isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
                             titleVisibility: .visible, presenting: deletion) { pending in
@@ -69,37 +104,56 @@ struct DownloadsList: View {
         }
     }
 
-    private var selectionControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button(allSelected ? "Снять выбор" : "Выбрать все") { downloadVM.selectAll(!allSelected) }
-                    .disabled(downloadVM.downloadHistory.isEmpty)
-                Spacer()
-                if !downloadVM.selectedItems.isEmpty {
-                    Text("Выбрано: \(downloadVM.selectedItems.count)").monospacedDigit().foregroundStyle(.secondary)
-                }
-            }
-            if !downloadVM.selectedItems.isEmpty {
-                HStack(spacing: 12) {
-                    Menu {
-                        Button("Отметить как просмотренные") { downloadVM.markSelectionWatched(true) }
-                        Button("Снять отметку «Просмотрено»") { downloadVM.markSelectionWatched(false) }
-                    } label: { Label("Просмотрено", systemImage: "checkmark.circle") }
-                        .disabled(downloadVM.watchableSelection.isEmpty)
-                    Spacer()
-                    Button(role: .destructive) {
-                        deletion = Deletion(items: downloadVM.selectedItems, removeRecord: true)
-                    } label: { Label("Удалить выбранные…", systemImage: "trash") }
-                }
-            }
+    private var filters: some View {
+        Picker("Фильтр", selection: $filter) {
+            ForEach(DownloadLibrary.Filter.allCases) { value in Text(value.title).tag(value) }
         }
-        .font(.caption).buttonStyle(.borderless)
+        .pickerStyle(.menu).labelsHidden().fixedSize()
+        .accessibilityLabel("Фильтр загрузок")
+    }
+
+    @ViewBuilder private var selectionControls: some View {
+        if selecting {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Button(allSelected ? "Снять выбор" : "Выбрать все видимые") {
+                        let selected = !allSelected
+                        for item in visibleItems { downloadVM.select(item, selected) }
+                    }
+                    .disabled(visibleItems.isEmpty)
+                    Spacer()
+                    if !downloadVM.selectedItems.isEmpty {
+                        Text("Выбрано: \(downloadVM.selectedItems.count)").monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                if !downloadVM.selectedItems.isEmpty {
+                    HStack(spacing: 12) {
+                        Menu {
+                            Button("Отметить как просмотренные") { downloadVM.markSelectionWatched(true) }
+                            Button("Снять отметку «Просмотрено»") { downloadVM.markSelectionWatched(false) }
+                        } label: { Label("Просмотрено", systemImage: "checkmark.circle") }
+                            .disabled(downloadVM.watchableSelection.isEmpty)
+                        Spacer()
+                        Button(role: .destructive) {
+                            deletion = Deletion(items: downloadVM.selectedItems, removeRecord: true)
+                        } label: { Label("Удалить выбранные…", systemImage: "trash") }
+                    }
+                }
+            }
+            .font(.caption).buttonStyle(.borderless)
+        }
     }
 
     private var header: some View {
         HStack(spacing: 8) {
             Text("Загрузки").font(.headline).foregroundStyle(.primary)
             Spacer()
+            Button(selecting ? "Готово" : "Выбрать") {
+                downloadVM.selectAll(false)
+                selecting.toggle()
+            }
+            .disabled(downloadVM.downloadHistory.isEmpty && !selecting)
+            .accessibilityLabel(selecting ? "Готово" : "Выбрать")
             if downloadVM.hasActive {
                 Button { downloadVM.pauseAll() } label: { Image(systemName: "pause.fill") }.help("Приостановить все")
             }
@@ -121,11 +175,88 @@ struct DownloadsList: View {
             Text("Здесь появятся загруженные видео.").foregroundStyle(.secondary).font(.callout)
                 .frame(maxWidth: .infinity, minHeight: 60)
         }
-        ForEach(orderedItems) { item in
-            DownloadRow(item: item, downloadVM: downloadVM, player: player, compact: sidebar) { removeRecord in
-                deletion = Deletion(items: [item], removeRecord: removeRecord)
+        if !downloadVM.downloadHistory.isEmpty && sections.isEmpty {
+            Text("Нет видео для этого фильтра.").foregroundStyle(.secondary).font(.callout)
+                .frame(maxWidth: .infinity, minHeight: 60)
+        }
+        ForEach(sections) { section in
+            sectionHeader(section)
+            if isExpanded(section) {
+                ForEach(groups(in: section)) { group in
+                    Group {
+                        if let title = group.title {
+                            seriesGroup(group, title: title, in: section)
+                        } else {
+                            ForEach(group.items) { item in downloadRow(item, grouped: false) }
+                        }
+                    }
+                    .padding(.leading, 20)
+                }
             }
         }
+    }
+
+    private func sectionHeader(_ section: DownloadLibrary.Section) -> some View {
+        Button {
+            if !expandedSections.insert(section).inserted { expandedSections.remove(section) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isExpanded(section) ? "chevron.down" : "chevron.right").frame(width: 12)
+                Text(section.title).fontWeight(.semibold)
+                Spacer(minLength: 4)
+                Text("\(downloadVM.downloadHistory.filter { DownloadLibrary.section(for: $0) == section }.count)")
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+            .font(.caption).padding(.vertical, 8).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(filter != .all)
+        .accessibilityLabel(section.title)
+        .accessibilityValue(isExpanded(section) ? "Развёрнуто" : "Свёрнуто")
+    }
+
+    private func downloadRow(_ item: DownloadItem, grouped: Bool) -> some View {
+        DownloadRow(item: item, downloadVM: downloadVM, player: player,
+                    compact: sidebar, selecting: selecting, grouped: grouped) { removeRecord in
+            deletion = Deletion(items: [item], removeRecord: removeRecord)
+        }
+    }
+
+    /// A series is one container, not a peer heading followed by standalone cards.
+    private func seriesGroup(_ group: DownloadLibrary.Group, title: String, in section: DownloadLibrary.Section) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            seriesHeader(group, title: title, in: section)
+            if !collapsedSeries.contains(seriesKey(group, in: section)) {
+                ForEach(group.items) { item in
+                    Divider().padding(.leading, 32)
+                    downloadRow(item, grouped: true).padding(.leading, 20)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.vertical, 4)
+    }
+
+    private func seriesHeader(_ group: DownloadLibrary.Group, title: String, in section: DownloadLibrary.Section) -> some View {
+        let key = seriesKey(group, in: section)
+        return Button {
+            if !collapsedSeries.insert(key).inserted { collapsedSeries.remove(key) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: collapsedSeries.contains(key) ? "chevron.right" : "chevron.down").frame(width: 12)
+                if let cover = group.items.first {
+                    PosterThumbnail(item: cover, downloadVM: downloadVM, compact: sidebar)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.callout.weight(.semibold)).lineLimit(2)
+                    Text("Серий: \(group.items.count)").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(sidebar ? 8 : 12).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel(title)
+        .accessibilityValue(collapsedSeries.contains(key) ? "Свёрнуто" : "Развёрнуто")
     }
 }
 
@@ -134,9 +265,10 @@ private struct DownloadRow: View {
     @ObservedObject var downloadVM: DownloadViewModel
     let player: PlayerViewModel
     let compact: Bool
+    let selecting: Bool
+    let grouped: Bool
     let requestDeletion: (_ removeRecord: Bool) -> Void
     @Environment(\.openWindow) private var openWindow
-    @State private var hoveringStatus = false
 
     private var hasFileOnDisk: Bool {
         guard let file = item.filePath else { return false }
@@ -164,38 +296,48 @@ private struct DownloadRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Button { downloadVM.select(item, !item.isSelected) } label: {
-                if item.isSelected {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
-                } else if hoveringStatus || !downloadVM.selectedItems.isEmpty {
-                    Image(systemName: "circle").foregroundStyle(.secondary)
-                } else {
-                    Image(systemName: item.displayState.symbol).foregroundStyle(stateColor)
+            if selecting {
+                Button { downloadVM.select(item, !item.isSelected) } label: {
+                    Image(systemName: item.isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(item.isSelected ? Color.accentColor : .secondary)
                 }
+                .font(.system(size: 17)).buttonStyle(.plain).frame(width: 18).padding(.top, 2)
+                .disabled(downloadVM.removingIDs.contains(item.id))
+                .accessibilityLabel(item.isSelected ? "Снять выбор: \(item.movieName)" : "Выбрать: \(item.movieName)")
+                .accessibilityValue(item.isSelected ? "Выбрано" : "Не выбрано")
             }
-            .font(.system(size: 17)).buttonStyle(.borderless).frame(width: 18).padding(.top, 2)
-            .onHover { hoveringStatus = $0 }
-            .disabled(downloadVM.removingIDs.contains(item.id))
-            .accessibilityLabel(item.isSelected ? "Снять выбор: \(item.movieName)" : "Выбрать: \(item.movieName)")
-            .accessibilityValue("\(item.displayState.label). \(item.isSelected ? "Выбрано" : "Не выбрано")")
-            .help("\(item.displayState.label). Нажмите, чтобы \(item.isSelected ? "снять выбор" : "выбрать для массовых действий").")
-            PosterThumbnail(item: item, downloadVM: downloadVM, compact: compact)
-            AdaptiveDownloadRowLayout {
-                details
-                controls
+            if !grouped {
+                PosterThumbnail(item: item, downloadVM: downloadVM, compact: compact)
+            }
+            Group {
+                if selecting {
+                    details
+                } else {
+                    AdaptiveDownloadRowLayout {
+                        details
+                        controls
+                    }
+                }
             }
             .frame(maxWidth: .infinity)
         }
         .padding(compact ? 6 : 12)
-        .background(compact ? Color.clear : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .background(compact || grouped ? Color.clear : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { watch() }
+        .onTapGesture(count: 2) { if !selecting { watch() } }
+        .onTapGesture { if selecting { downloadVM.select(item, !item.isSelected) } }
         .contextMenu { actions }
+    }
+
+    private var rowTitle: String {
+        guard grouped, let spec = item.spec else { return item.movieName }
+        return (spec.folderTitles + [spec.voiceTitle, spec.qualityHeight > 0 ? "\(spec.qualityHeight)p" : nil].compactMap { $0 })
+            .joined(separator: " — ")
     }
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(item.movieName).font(.callout.weight(.medium)).lineLimit(compact ? 2 : nil)
+            Text(rowTitle).font(.callout.weight(.medium)).lineLimit(compact ? 2 : nil)
                 .foregroundStyle(watched ? .secondary : .primary).help(item.movieName)
             Text(statusLine).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(2)
             if item.displayState != .restartRequired && item.displayState != .unavailable &&
@@ -208,16 +350,6 @@ private struct DownloadRow: View {
             }
             if let note = item.note { Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
         }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var stateColor: Color {
-        switch item.displayState {
-        case .downloaded: return .green
-        case .downloading, .streamed: return .accentColor
-        case .paused, .restartRequired, .retryableError: return .orange
-        case .unavailable: return .red
-        case .queued, .stopped: return .secondary
-        }
     }
 
     /// Primary actions and explicit cleanup; secondary actions remain in «…».
