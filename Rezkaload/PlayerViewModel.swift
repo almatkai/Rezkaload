@@ -1,3 +1,5 @@
+import AppKit
+import UniformTypeIdentifiers
 import AVFoundation
 import Combine
 import Foundation
@@ -33,6 +35,9 @@ final class PlayerViewModel: ObservableObject {
     // Security scopes stay open for the session: reopening an already loaded
     // video must keep working after its window was closed.
     private var scopes: Set<URL> = []
+    private var localScope: URL?
+    private var localVideoPanel: NSOpenPanel?
+    private var lastLocalDirectory: URL?
     private var finishedCurrent = false
     /// Where a local file begins in the whole video: bookmarks stay on the
     /// video's timeline, so a part downloaded from 1:24:50 shares them with streaming.
@@ -56,9 +61,44 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
+    deinit { localScope?.stopAccessingSecurityScopedResource() }
+
     var title: String { stream?.title ?? item?.movieName ?? "Плеер" }
     var hasVideo: Bool { player.currentItem != nil }
-    var isStreaming: Bool { stream != nil }
+    var isStreaming: Bool { stream.map { !$0.url.isFileURL } ?? false }
+
+    func chooseLocalVideo(onOpen: @escaping () -> Void) {
+        if let panel = localVideoPanel { panel.makeKeyAndOrderFront(nil); return }
+        let panel = NSOpenPanel()
+        panel.title = "Открыть видео"
+        panel.prompt = "Открыть видео"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.movie, .video]
+        panel.directoryURL = lastLocalDirectory
+        localVideoPanel = panel
+        panel.begin { [weak self] response in
+            guard let self else { return }
+            self.localVideoPanel = nil
+            guard response == .OK, let url = panel.url else { return }
+            self.lastLocalDirectory = url.deletingLastPathComponent()
+            self.openLocal(url)
+            onOpen()
+        }
+    }
+
+    /// Standalone files use their own resume identity and never enter download history.
+    func openLocal(_ url: URL) {
+        guard url.isFileURL else { return }
+        stream(StreamItem(id: "file:" + url.standardizedFileURL.path,
+                          title: url.deletingPathExtension().lastPathComponent, url: url))
+    }
+
+    private func releaseLocalScope() {
+        if let localScope { localScope.stopAccessingSecurityScopedResource() }
+        localScope = nil
+    }
 
     /// Local files stay instant. A failed item must be rebuilt, not merely played again.
     func open(_ item: DownloadItem, forceReload: Bool = false) {
@@ -76,6 +116,8 @@ final class PlayerViewModel: ObservableObject {
             } else { player.play() }
             return
         }
+        player.replaceCurrentItem(with: nil)
+        releaseLocalScope()
         self.stream = nil
         self.item = item
         fileStart = item.spec?.startTime ?? 0
@@ -110,14 +152,25 @@ final class PlayerViewModel: ObservableObject {
             } else { player.play() }
             return
         }
+        player.replaceCurrentItem(with: nil)
+        releaseLocalScope()
         self.item = nil
         fileStart = 0
         playbackError = nil
         self.stream = stream
         duration = stream.duration
         finishedCurrent = false
-        player.automaticallyWaitsToMinimizeStalling = true
-        let asset = AVURLAsset(url: stream.url, options: ["AVURLAssetHTTPHeaderFieldsKey": stream.httpHeaders])
+        player.automaticallyWaitsToMinimizeStalling = !stream.url.isFileURL
+        if stream.url.isFileURL {
+            if stream.url.startAccessingSecurityScopedResource() { localScope = stream.url }
+            guard (try? stream.url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  FileManager.default.isReadableFile(atPath: stream.url.path) else {
+                playbackError = "Файл недоступен: \(stream.url.lastPathComponent)"
+                releaseLocalScope()
+                return
+            }
+        }
+        let asset = AVURLAsset(url: stream.url, options: stream.url.isFileURL ? nil : ["AVURLAssetHTTPHeaderFieldsKey": stream.httpHeaders])
         let media = AVPlayerItem(asset: asset)
         observe(media: media)
         player.replaceCurrentItem(with: media)
@@ -144,6 +197,7 @@ final class PlayerViewModel: ObservableObject {
             playStream(source, downloadItemID: current.id, resumeAt: saved, forceReload: true)
         } else {
             player.replaceCurrentItem(with: nil)
+            releaseLocalScope()
             activeItemID = current.id
             self.item = current
             stream = nil
@@ -192,6 +246,7 @@ final class PlayerViewModel: ObservableObject {
         player.pause()
         endObservation = nil; statusObservation = nil; failureObservation = nil
         player.replaceCurrentItem(with: nil)
+        releaseLocalScope()
         activeItemID = record.id
         item = record
         stream = nil
@@ -327,7 +382,7 @@ final class PlayerViewModel: ObservableObject {
             resolveStream(for: record, identity: identity, resumeAt: saved)
             return
         }
-        let message = error?.localizedDescription ?? "Ошибка воспроизведения потока"
+        let message = error?.localizedDescription ?? (stream?.url.isFileURL == true ? "Ошибка воспроизведения файла" : "Ошибка воспроизведения потока")
         playbackError = didRefreshAfterFailure ? "Видео недоступно и после обновления ссылки. \(message)" : message
     }
 
@@ -347,6 +402,11 @@ final class PlayerViewModel: ObservableObject {
         guard !isRefreshingSource, pendingResume == nil, player.currentItem?.status != .failed else { return }
         let position = position ?? player.currentTime().seconds
         guard position.isFinite, position > 0 else { return }
+        if finishedCurrent {
+            // Keep completion cleared until the viewer seeks back into the video.
+            guard let duration, position < duration * 0.95 else { return }
+            finishedCurrent = false
+        }
         if let item {
             downloadVM.savePlayback(item.id, position: position + fileStart, duration: duration.map { $0 + fileStart })
         } else if let stream {

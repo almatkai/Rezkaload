@@ -49,7 +49,7 @@ struct PlayerView: View {
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "play.rectangle").font(.system(size: 42)).foregroundStyle(.secondary)
-                    Text("Выберите «Смотреть онлайн» в карточке видео или «Смотреть» у загруженного файла.")
+                    Text("Выберите «Смотреть онлайн» в карточке видео, «Смотреть» у загруженного файла или откройте своё видео (⌘O).")
                         .foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }

@@ -68,6 +68,14 @@ struct ContentView: View {
                 Button(isLink ? "Открыть" : "Найти") { media.submit() }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(media.link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button {
+                    player.chooseLocalVideo {
+                        openWindow(id: "player")
+                        NSApp.activate()
+                    }
+                } label: { Image(systemName: "folder") }
+                    .help("Открыть видео с компьютера… (⌘O)")
+                    .accessibilityLabel("Открыть видео с компьютера")
                 Button { openSettings() } label: { Image(systemName: "gearshape") }
                     .help("Настройки загрузок").accessibilityLabel("Настройки загрузок")
             }

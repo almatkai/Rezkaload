@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import Foundation
 
@@ -18,7 +19,8 @@ struct PlayerStateHarness {
             try await testSwitchAndCloseCancelRefresh(server)
             try await testStandaloneRetry(server)
             try await testLocalRetry(server)
-            print("PLAYER STATE: 8 recovery/lifecycle checks passed")
+            try await testStandaloneLocalFiles(server, fixture: URL(fileURLWithPath: CommandLine.arguments[2]))
+            print("PLAYER STATE: 8 recovery/lifecycle and 5 standalone local-file checks passed")
             fflush(stdout)
             exit(0)
         } catch {
@@ -26,6 +28,85 @@ struct PlayerStateHarness {
             fflush(stdout)
             exit(1)
         }
+    }
+
+    @MainActor static func testStandaloneLocalFiles(_ server: URL, fixture: URL) async throws {
+        let env = try Environment(server)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Rezkaload-Local-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("My Video.mp4")
+        let missing = folder.appendingPathComponent("Missing.mp4")
+        let corrupt = folder.appendingPathComponent("Corrupt.mp4")
+        try FileManager.default.copyItem(at: fixture, to: file)
+        try Data("not a video".utf8).write(to: corrupt)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let history = try encoder.encode(env.downloads.downloadHistory)
+        defer {
+            env.cleanup()
+            for url in [file, missing, corrupt] { StreamResumeStore.clear(for: "file:" + url.standardizedFileURL.path) }
+            try? FileManager.default.removeItem(at: folder)
+        }
+        env.player.openLocal(file)
+        try await wait("standalone local video loads") { env.player.player.currentItem?.status == .readyToPlay }
+        try require(env.player.title == "My Video", "Filename becomes player title")
+        try require(!env.player.isStreaming && env.player.activeItemID == nil, "Local video is not streaming or a download")
+        try require(!env.player.player.automaticallyWaitsToMinimizeStalling, "Local playback does not wait for buffering")
+        let seeked = await env.player.player.seek(to: CMTime(seconds: 25, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try require(seeked, "Local seek succeeds")
+        env.player.windowClosed()
+        try require(env.player.hasVideo, "Closing standalone file keeps its paused asset for reopening")
+        try require((StreamResumeStore.position(for: "file:" + file.standardizedFileURL.path, duration: 90) ?? 0) >= 24, "Window close saves file position")
+        let reopened = PlayerViewModel(downloadVM: env.downloads)
+        reopened.openLocal(file)
+        try await wait("new player resumes standalone file") { reopened.player.currentItem?.status == .readyToPlay && reopened.player.currentTime().seconds >= 24 }
+        reopened.windowClosed()
+        env.player.openLocal(file)
+        try await wait("same player reopens closed local file") { env.player.player.currentItem?.status == .readyToPlay && env.player.player.currentTime().seconds >= 24 }
+        _ = NSApplication.shared
+        env.player.enterFloating()
+        try require(env.player.isFloating, "Local file enters the real floating player")
+        env.player.returnFromFloating()
+        try require(!env.player.isFloating && env.player.hasVideo, "Returning from floating keeps the local asset")
+        env.player.windowClosed()
+        try require(env.player.hasVideo, "Closing after PiP preserves paused local playback")
+        print("PASS: standalone file ready, filename, instant playback, close/new-player/same-player resume and PiP return")
+
+        env.player.openLocal(missing)
+        try require(env.player.playbackError?.contains("Файл недоступен") == true, "Missing file has clear inline error")
+        try require(env.player.player.currentItem == nil && !env.player.isRefreshingSource, "Missing file never refreshes online")
+        try FileManager.default.copyItem(at: fixture, to: missing)
+        env.player.retry()
+        try await wait("missing file becomes available and retries") { env.player.player.currentItem?.status == .readyToPlay }
+        print("PASS: missing local file error and retry after file restoration")
+
+        env.player.openLocal(corrupt)
+        try await wait("corrupt local file reports failure") { env.player.playbackError != nil }
+        try require(!env.player.isRefreshingSource && env.player.activeItemID == nil, "Corrupt file never enters online recovery")
+        env.player.retry()
+        try await wait("corrupt retry remains bounded") { env.player.playbackError != nil }
+        print("PASS: corrupt file and retry show errors without network recovery")
+
+        FixtureProtocol.mode = .slow
+        env.player.streamItem(env.record)
+        env.player.openLocal(file)
+        try await wait("local file replaces pending online resolution") { env.player.player.currentItem?.status == .readyToPlay }
+        try await Task.sleep(for: .milliseconds(700))
+        try require(env.player.stream?.url == file && !env.player.isRefreshingSource, "Late network response cannot replace local video")
+        env.player.player.pause()
+        _ = await env.player.player.seek(to: CMTime(seconds: 88, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let media = env.player.player.currentItem!
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: media)
+        try await Task.sleep(for: .milliseconds(50))
+        env.player.windowClosed()
+        try require(StreamResumeStore.position(for: "file:" + file.standardizedFileURL.path, duration: 90) == nil, "Completion bookmark stays cleared after close")
+        _ = await env.player.player.seek(to: CMTime(seconds: 25, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        env.player.windowClosed()
+        try require((StreamResumeStore.position(for: "file:" + file.standardizedFileURL.path, duration: 90) ?? 0) >= 24, "Seeking back after completion saves a new bookmark")
+        print("PASS: local switch cancels pending online source, completion clears bookmark, rewatch saves again")
+        let finalHistory = try encoder.encode(env.downloads.downloadHistory)
+        try require(finalHistory == history, "Standalone playback never changes download history")
+        print("PASS: standalone playback leaves download history untouched")
     }
 
     static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
