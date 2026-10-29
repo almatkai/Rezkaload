@@ -26,6 +26,7 @@ struct RezkaloadApp: App {
             ContentView(directoryVM: directoryVM, downloadVM: downloadVM, player: player)
         }
         .commands {
+            LocalVideoCommands(player: player)
             CommandGroup(after: .appInfo) {
                 Button("Проверить обновления…") { updates.checkForUpdates() }
                     .disabled(!updates.canCheckForUpdates)
@@ -82,5 +83,22 @@ private struct DownloadSettingsView: View {
             }
         }
         .formStyle(.grouped).padding(12).frame(width: 570, height: 490)
+    }
+}
+
+private struct LocalVideoCommands: Commands {
+    let player: PlayerViewModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(after: .newItem) {
+            Button("Открыть видео…") {
+                player.chooseLocalVideo {
+                    openWindow(id: "player")
+                    NSApp.activate()
+                }
+            }
+            .keyboardShortcut("o", modifiers: .command)
+        }
     }
 }

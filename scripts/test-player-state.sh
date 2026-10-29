@@ -10,6 +10,7 @@ SERVER_PID=""
 trap 'if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi; rm -rf "$BUILD_DIR"' EXIT
 ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=blue:s=64x64:r=2 \
   -t 90 -c:v libx264 -g 4 -pix_fmt yuv420p -hls_time 2 -hls_list_size 0 "$BUILD_DIR/video.m3u8"
+ffmpeg -hide_banner -loglevel error -i "$BUILD_DIR/video.m3u8" -c copy "$BUILD_DIR/local.mp4"
 python3 - "$BUILD_DIR" <<'PY' > "$BUILD_DIR/server.log" 2>&1 &
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,4 +27,4 @@ SERVER_URL="$(<"$BUILD_DIR/server-url")"
 xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos14.4" \
   Rezkaload/Core/*.swift Rezkaload/ViewModel.swift Rezkaload/PlayerViewModel.swift \
   Rezkaload/FloatingPlayer.swift Tests/PlayerStateHarness.swift -o "$BUILD_DIR/player-state-tests"
-"$BUILD_DIR/player-state-tests" "$SERVER_URL"
+"$BUILD_DIR/player-state-tests" "$SERVER_URL" "$BUILD_DIR/local.mp4"
