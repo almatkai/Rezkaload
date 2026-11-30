@@ -3,7 +3,11 @@ import Foundation
 /// Parses the public page/configuration; it never executes remote JavaScript.
 struct CinemarProvider: Sendable {
     let http: HTTPClient
-    init(http: HTTPClient = HTTPClient()) { self.http = http }
+    let mirrors: MirrorCache
+    init(http: HTTPClient = HTTPClient(), mirrors: MirrorCache = .shared) {
+        self.http = http
+        self.mirrors = mirrors
+    }
 
     func catalog(at url: URL) async throws -> MediaCatalog {
         if url.pathExtension.lowercased() == "m3u8" {
@@ -12,7 +16,7 @@ struct CinemarProvider: Sendable {
                                 originalTitle: "", year: "", posterURL: nil, description: "",
                                 nodes: [], directURL: url)
         }
-        let page = try await http.document(url)
+        let page = try await pageDocument(url)
         let metadata = try Self.metadata(html: page.text, url: page.url)
         guard let embedURL = metadata.embedURL else { throw MediaFailure("Плеер не найден.") }
         let embed = try await http.document(embedURL, referer: page.url)
@@ -22,6 +26,46 @@ struct CinemarProvider: Sendable {
                             originalTitle: metadata.originalTitle, year: metadata.year,
                             posterURL: metadata.posterURL, description: metadata.description,
                             nodes: nodes, directURL: nil)
+    }
+
+    func pageDocument(_ url: URL) async throws -> HTTPDocument {
+        guard let host = url.host else { return try await http.document(url, timeout: 15) }
+        func replacingHost(_ host: String) -> URL {
+            var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+            parts.host = host
+            return parts.url!
+        }
+        if let remembered = await mirrors.host(for: host) {
+            do { return try await http.document(replacingHost(remembered), timeout: 15) }
+            catch {
+                try Task.checkCancellation()
+                guard Self.isMirrorNetworkError(error) else { throw error }
+                await mirrors.set(nil, for: host)
+            }
+        }
+        do { return try await http.document(url, timeout: 15) }
+        catch {
+            try Task.checkCancellation()
+            guard Self.isMirrorNetworkError(error), host.split(separator: ".").count >= 3 else { throw error }
+        }
+        let parent = host.split(separator: ".").dropFirst().joined(separator: ".")
+        do {
+            let page = try await http.document(replacingHost(parent), timeout: 15)
+            await mirrors.set(page.url.host, for: host)
+            return page
+        } catch {
+            try Task.checkCancellation()
+            guard Self.isMirrorNetworkError(error) else { throw error }
+            throw MediaFailure("Сайт \(host) не отвечает — похоже, он заблокирован в вашей сети. Включите VPN или откройте фильм через рабочее зеркало.")
+        }
+    }
+
+    static func isMirrorNetworkError(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        return [.secureConnectionFailed, .timedOut, .cannotConnectToHost, .cannotFindHost,
+                .dnsLookupFailed, .networkConnectionLost, .serverCertificateHasBadDate,
+                .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+                .serverCertificateNotYetValid].contains(error.code)
     }
 
     func source(catalog: MediaCatalog, voice: CatalogNode?) async throws -> PlaybackSource {
@@ -222,5 +266,28 @@ enum HTML {
             }
         }
         throw MediaFailure("Конфигурация плеера получена не полностью.")
+    }
+}
+
+/// Blocked page host → host where the page actually opened. The shared cache
+/// survives relaunches so history items skip the blocked host's timeout.
+actor MirrorCache {
+    static let shared = MirrorCache(defaults: .standard)
+    private let defaults: UserDefaults?
+    private let key: String
+    private var hosts: [String: String]
+
+    init(defaults: UserDefaults? = nil, key: String = "mirrorHosts") {
+        self.defaults = defaults
+        self.key = key
+        hosts = defaults?.dictionary(forKey: key) as? [String: String] ?? [:]
+    }
+
+    func host(for host: String) -> String? { hosts[host] }
+
+    func set(_ target: String?, for host: String) {
+        // A redirect back to the same host is not a mirror.
+        hosts[host] = target == host ? nil : target
+        defaults?.set(hosts, forKey: key)
     }
 }
