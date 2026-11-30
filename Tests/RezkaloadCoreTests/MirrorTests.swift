@@ -26,6 +26,22 @@ final class MirrorTests: XCTestCase {
         XCTAssertNil(removed)
     }
 
+    func testPersistentCacheSurvivesRelaunch() async {
+        let suite = "Rezkaload-MirrorTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        await MirrorCache(defaults: defaults).set("act.hdrezka.inc", for: "lv.hdrezka.inc")
+        let relaunched = MirrorCache(defaults: defaults)
+        let restored = await relaunched.host(for: "lv.hdrezka.inc")
+        XCTAssertEqual(restored, "act.hdrezka.inc")
+        await relaunched.set(nil, for: "lv.hdrezka.inc")
+        let forgotten = await MirrorCache(defaults: defaults).host(for: "lv.hdrezka.inc")
+        XCTAssertNil(forgotten)
+        await relaunched.set("lv.hdrezka.inc", for: "lv.hdrezka.inc")
+        let selfMapped = await relaunched.host(for: "lv.hdrezka.inc")
+        XCTAssertNil(selfMapped)
+    }
+
     func testPageTimeoutDoesNotChangeDefaultRequest() {
         let http = HTTPClient()
         let url = URL(string: "https://hdrezka.inc/movie?q=1")!

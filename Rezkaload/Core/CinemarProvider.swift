@@ -269,9 +269,25 @@ enum HTML {
     }
 }
 
+/// Blocked page host → host where the page actually opened. The shared cache
+/// survives relaunches so history items skip the blocked host's timeout.
 actor MirrorCache {
-    static let shared = MirrorCache()
-    private var hosts: [String: String] = [:]
+    static let shared = MirrorCache(defaults: .standard)
+    private let defaults: UserDefaults?
+    private let key: String
+    private var hosts: [String: String]
+
+    init(defaults: UserDefaults? = nil, key: String = "mirrorHosts") {
+        self.defaults = defaults
+        self.key = key
+        hosts = defaults?.dictionary(forKey: key) as? [String: String] ?? [:]
+    }
+
     func host(for host: String) -> String? { hosts[host] }
-    func set(_ target: String?, for host: String) { hosts[host] = target }
+
+    func set(_ target: String?, for host: String) {
+        // A redirect back to the same host is not a mirror.
+        hosts[host] = target == host ? nil : target
+        defaults?.set(hosts, forKey: key)
+    }
 }
