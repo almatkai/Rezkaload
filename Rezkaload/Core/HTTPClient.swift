@@ -29,8 +29,9 @@ struct HTTPClient: Sendable {
         return url
     }
 
-    func request(_ url: URL, referer: URL? = nil, body: Data? = nil) -> URLRequest {
+    func request(_ url: URL, referer: URL? = nil, body: Data? = nil, timeout: TimeInterval? = nil) -> URLRequest {
         var request = URLRequest(url: url)
+        if let timeout { request.timeoutInterval = timeout }
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
         if let referer { request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer") }
         if let body {
@@ -60,9 +61,9 @@ struct HTTPClient: Sendable {
         return url
     }
 
-    func document(_ url: URL, referer: URL? = nil, body: Data? = nil) async throws -> HTTPDocument {
+    func document(_ url: URL, referer: URL? = nil, body: Data? = nil, timeout: TimeInterval? = nil) async throws -> HTTPDocument {
         try Task.checkCancellation()
-        let (data, response) = try await session.data(for: request(url, referer: referer, body: body))
+        let (data, response) = try await session.data(for: request(url, referer: referer, body: body, timeout: timeout))
         let finalURL = try validate(response, bytes: Int64(data.count))
         try Task.checkCancellation()
         return HTTPDocument(data: data, url: finalURL)
