@@ -70,6 +70,81 @@ enum Subtitles {
     }
 }
 
+/// A plain-text cue on the media file's own timeline.
+struct SubtitleCue: Equatable, Sendable {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
+/// Prefix maximum end times allow overlapping cues to be queried without
+/// scanning the entire subtitle file on every player tick.
+struct SubtitleTimeline: Sendable {
+    let cues: [SubtitleCue]
+    private let maximumEnds: [Double]
+
+    init(_ cues: [SubtitleCue]) {
+        self.cues = cues.enumerated().sorted {
+            $0.element.start == $1.element.start ? $0.offset < $1.offset : $0.element.start < $1.element.start
+        }.map(\.element)
+        var maximum = -Double.infinity
+        self.maximumEnds = self.cues.map { maximum = max(maximum, $0.end); return maximum }
+    }
+
+    func active(at time: Double) -> [SubtitleCue] {
+        guard time.isFinite else { return [] }
+        var low = 0, high = cues.count
+        while low < high {
+            let middle = (low + high) / 2
+            if cues[middle].start <= time { low = middle + 1 } else { high = middle }
+        }
+        var index = low
+        var result: [SubtitleCue] = []
+        while index > 0 {
+            index -= 1
+            if maximumEnds[index] <= time { break }
+            if cues[index].end > time { result.append(cues[index]) }
+        }
+        return result.reversed()
+    }
+}
+
+extension Subtitles {
+    static func parse(_ text: String) -> [SubtitleCue] {
+        let normalized = text.replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var cues: [SubtitleCue] = []
+        for block in normalized.components(separatedBy: "\n\n") {
+            let lines = block.components(separatedBy: "\n")
+            guard let timing = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+            let parts = lines[timing].components(separatedBy: "-->")
+            guard parts.count == 2,
+                  let start = seconds(parts[0].replacingOccurrences(of: ",", with: ".")),
+                  let endToken = parts[1].split(whereSeparator: { $0.isWhitespace }).first,
+                  let end = seconds(String(endToken).replacingOccurrences(of: ",", with: ".")), end > start else { continue }
+            let body = lines.dropFirst(timing + 1).joined(separator: "\n")
+                .replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"\{\\an[1-9]\}"#, with: "", options: .regularExpression)
+            let plain = HTML.entities(body).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !plain.isEmpty { cues.append(SubtitleCue(start: start, end: end, text: plain)) }
+        }
+        return SubtitleTimeline(cues).cues
+    }
+
+    static func sidecars(for video: URL, candidates: [URL]) -> [SubtitleTrack] {
+        let stem = video.deletingPathExtension().lastPathComponent
+        return candidates.compactMap { url in
+            guard ["srt", "vtt"].contains(url.pathExtension.lowercased()) else { return nil }
+            var name = url.deletingPathExtension().lastPathComponent
+            if name.hasPrefix(".") { name.removeFirst() }
+            guard name == stem || name.hasPrefix(stem + ".") else { return nil }
+            let code = name == stem ? "" : String(name.dropFirst(stem.count + 1))
+            let label = code.isEmpty ? "Субтитры" : (Locale(identifier: "ru").localizedString(forLanguageCode: code)?.capitalized ?? code)
+            return SubtitleTrack(label: label, url: url)
+        }.sorted { $0.url.lastPathComponent < $1.url.lastPathComponent }
+    }
+}
+
 struct SearchResult: Identifiable, Hashable, Sendable {
     let url: URL
     let title: String
