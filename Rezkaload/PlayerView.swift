@@ -74,7 +74,7 @@ private struct PlayerStage: View {
     @State private var hideButton: Task<Void, Never>?
 
     var body: some View {
-        PlayerSurface(player: player.player)
+        PlayerSurface(player: player.player, subtitles: player.subtitles)
             .overlay(alignment: .topLeading) {
                 Button { player.enterFloating() } label: {
                     Image(systemName: "pip.enter")
@@ -112,8 +112,15 @@ private struct PlayerStage: View {
 /// mini player can.
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
+    var subtitles: SubtitleController?
 
-    func makeCoordinator() -> PinchToFullScreen { PinchToFullScreen() }
+    @MainActor final class Coordinator {
+        let pinch = PinchToFullScreen()
+        var menu: SubtitleMenu?
+        var overlay: SubtitleOverlayView?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = PlayerSurfaceView()
@@ -123,14 +130,28 @@ struct PlayerSurface: NSViewRepresentable {
         view.controlsStyle = .floating
         view.videoGravity = .resizeAspect
         view.allowsPictureInPicturePlayback = false
-        context.coordinator.attach(to: view)
+        context.coordinator.pinch.attach(to: view)
+        if let subtitles { addSubtitles(subtitles, to: view, context.coordinator) }
         return view
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {}
 
-    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: PinchToFullScreen) {
-        coordinator.detach()
+    /// Between the picture and AVKit's panel, so the panel stays clickable.
+    private func addSubtitles(_ subtitles: SubtitleController, to view: AVPlayerView, _ coordinator: Coordinator) {
+        coordinator.menu = SubtitleMenu(controller: subtitles) { [weak view] in view?.actionPopUpButtonMenu = $0 }
+        guard let container = view.contentOverlayView else { return }
+        let overlay = SubtitleOverlayView(controller: subtitles, draggable: true, minimumFont: 15)
+        overlay.frame = container.bounds
+        overlay.autoresizingMask = [.width, .height]
+        container.addSubview(overlay)
+        coordinator.overlay = overlay
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: Coordinator) {
+        coordinator.pinch.detach()
+        coordinator.overlay?.detach()
+        coordinator.menu = nil
     }
 }
 

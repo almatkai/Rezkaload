@@ -10,12 +10,14 @@ final class FloatingPlayerController {
     private static let frameKey = "floatingPlayerFrame"
 
     private let player: AVPlayer
+    private let subtitles: SubtitleController
     private let onReturn: () -> Void
     private let onClose: () -> Void
     private var panel: NSPanel?
 
-    init(player: AVPlayer, onReturn: @escaping () -> Void, onClose: @escaping () -> Void) {
+    init(player: AVPlayer, subtitles: SubtitleController, onReturn: @escaping () -> Void, onClose: @escaping () -> Void) {
         self.player = player
+        self.subtitles = subtitles
         self.onReturn = onReturn
         self.onClose = onClose
     }
@@ -32,7 +34,7 @@ final class FloatingPlayerController {
             FloatingWindowGeometry.initial(aspect: aspect, screen: main.visibleFrame)
         }
 
-        let content = FloatingPlayerView(player: player, aspect: aspect)
+        let content = FloatingPlayerView(player: player, subtitles: subtitles, aspect: aspect)
         content.onReturn = onReturn
         content.onClose = onClose
         let panel = FloatingPlayerPanel(frame: frame)
@@ -83,6 +85,7 @@ private final class FloatingPlayerView: NSView {
 
     private let player: AVPlayer
     private let playerLayer: AVPlayerLayer
+    private let subtitles: SubtitleOverlayView
     private let controls = NSView()
     private let elapsed = FloatingPlayerView.timeLabel()
     private let remaining = FloatingPlayerView.timeLabel()
@@ -92,8 +95,9 @@ private final class FloatingPlayerView: NSView {
     private var statusObservation: NSKeyValueObservation?
     private var hideControls: DispatchWorkItem?
 
-    init(player: AVPlayer, aspect: CGFloat) {
+    init(player: AVPlayer, subtitles controller: SubtitleController, aspect: CGFloat) {
         self.player = player
+        subtitles = SubtitleOverlayView(controller: controller, draggable: false, minimumFont: 11)
         playerLayer = AVPlayerLayer(player: player)
         super.init(frame: .zero)
         wantsLayer = true
@@ -103,6 +107,9 @@ private final class FloatingPlayerView: NSView {
         layer?.masksToBounds = true
         playerLayer.videoGravity = .resizeAspect
         layer?.addSublayer(playerLayer)
+        subtitles.autoresizingMask = [.width, .height]
+        subtitles.frame = bounds
+        addSubview(subtitles)
         buildControls()
 
         timeObserver = player.addPeriodicTimeObserver(
@@ -123,6 +130,7 @@ private final class FloatingPlayerView: NSView {
         statusObservation = nil
         hideControls?.cancel()
         playerLayer.player = nil
+        subtitles.detach()
     }
 
     override func layout() {
@@ -206,6 +214,7 @@ private final class FloatingPlayerView: NSView {
 
     private func setControlsVisible(_ visible: Bool) {
         guard visible != (controls.alphaValue > 0) else { return }
+        subtitles.bottomInset = visible ? 34 : 0 // above the timeline
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.2
             controls.animator().alphaValue = visible ? 1 : 0
