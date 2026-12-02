@@ -20,7 +20,8 @@ struct PlayerStateHarness {
             try await testStandaloneRetry(server)
             try await testLocalRetry(server)
             try await testStandaloneLocalFiles(server, fixture: URL(fileURLWithPath: CommandLine.arguments[2]))
-            print("PLAYER STATE: 8 recovery/lifecycle and 5 standalone local-file checks passed")
+            try await testSubtitles(server, fixture: URL(fileURLWithPath: CommandLine.arguments[2]))
+            print("PLAYER STATE: 8 recovery/lifecycle, 5 standalone local-file and 6 subtitle checks passed")
             fflush(stdout)
             exit(0)
         } catch {
@@ -109,6 +110,101 @@ struct PlayerStateHarness {
         print("PASS: standalone playback leaves download history untouched")
     }
 
+    @MainActor static func testSubtitles(_ server: URL, fixture: URL) async throws {
+        let env = try Environment(server)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Rezkaload-Subs-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let first = folder.appendingPathComponent("First.mp4"), second = folder.appendingPathComponent("Second.mp4")
+        for file in [first, second] { try FileManager.default.copyItem(at: fixture, to: file) }
+        func write(_ name: String, _ line: String) throws {
+            try Data("1\n00:00:10,000 --> 00:00:20,000\n\(line)\n".utf8).write(to: folder.appendingPathComponent(name))
+        }
+        try write(".First.rus.srt", "Первый")
+        try write(".First.eng.srt", "First")
+        defer {
+            env.cleanup()
+            for url in [first, second] { StreamResumeStore.clear(for: "file:" + url.standardizedFileURL.path) }
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let subs = env.player.subtitles
+        func seek(_ seconds: Double) async {
+            env.player.player.pause()
+            _ = await env.player.player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        func option(_ code: String) -> String? { subs.options.first { $0.code == code }?.id }
+
+        env.player.openLocal(first)
+        try await wait("sidecars found") { subs.options.count == 2 && env.player.player.currentItem?.status == .readyToPlay }
+        subs.select(option("rus"))
+        await seek(12)
+        try await wait("paused seek shows the line") { subs.text == "Первый" }
+        await seek(30)
+        try await wait("paused seek hides the line") { subs.text == nil }
+        await seek(12)
+        subs.select(option("eng"))
+        try await wait("language switches") { subs.text == "First" }
+        subs.select(option("rus"))
+        print("PASS: sidecars found, line follows paused seeks, language switches in place")
+
+        env.player.openLocal(first)
+        try require(subs.options.count == 2 && subs.selectedID == option("rus"), "Reopening the same video keeps its subtitles")
+        env.player.openLocal(second)
+        try require(subs.text == nil && subs.options.isEmpty, "Another video starts without the previous subtitles")
+        try await Task.sleep(for: .milliseconds(300))
+        try require(subs.options.isEmpty && subs.selectedID == nil, "Nothing leaks from the previous video")
+        try write(".Second.rus.srt", "Второй")
+        subs.refreshSidecars()
+        try await wait("files saved after opening are picked up") { subs.options.count == 1 && subs.selectedID != nil }
+        try await wait("second ready") { env.player.player.currentItem?.status == .readyToPlay }
+        await seek(12)
+        try await wait("late sidecar shows") { subs.text == "Второй" }
+        print("PASS: reopening keeps, switching clears, late files appear")
+
+        let own = folder.appendingPathComponent("own.srt")
+        try "1\n00:00:10,000 --> 00:00:20,000\nСвой\n".data(using: .windowsCP1251)!.write(to: own)
+        subs.add(file: own)
+        try await wait("own file in the old encoding") { subs.text == "Свой" }
+        subs.refreshSidecars()
+        try await Task.sleep(for: .milliseconds(200))
+        try require(subs.text == "Свой", "A refresh keeps the user's own file")
+        print("PASS: own subtitle file, windows-1251")
+
+        func track(_ code: String) -> SubtitleTrack { SubtitleTrack(label: code, url: URL(string: "https://cinemar.cc/subs/\(code).vtt")!) }
+        let stream = StreamItem(id: "subs-\(UUID())", title: "Stream", url: server.appendingPathComponent("video.m3u8"),
+                                referer: URL(string: "https://cinemar.cc/embed/x"), duration: 90, subtitles: ["eng", "rus"].map(track))
+        env.player.stream(stream)
+        try await wait("stream ready") { env.player.player.currentItem?.status == .readyToPlay && !subs.isLoading }
+        // Awaiting a seek on HLS can stay pending; the line is what matters.
+        env.player.player.seek(to: CMTime(seconds: 12, preferredTimescale: 600), completionHandler: { _ in })
+        try await wait("remembered language on a stream") { subs.text == "Поток" }
+        print("PASS: stream tracks use the remembered language")
+
+        subs.select(nil)
+        try require(subs.text == nil, "Off hides the line at once")
+        env.player.openLocal(first)
+        try await wait("first again") { subs.options.count == 2 }
+        try require(subs.selectedID == nil, "Off is remembered for the next video")
+        let restarted = SubtitleController(player: AVPlayer(), http: HTTPClient(), defaults: env.defaults, systemLanguages: ["ru"])
+        restarted.showSidecars(of: first, key: "x")
+        try await wait("restarted") { restarted.options.count == 2 }
+        try require(restarted.selectedID == nil, "Off survives a restart")
+        subs.select(option("rus"))
+        print("PASS: off is remembered")
+
+        let broken = StreamItem(id: "broken-\(UUID())", title: "Broken", url: server.appendingPathComponent("video.m3u8"),
+                                duration: 90, subtitles: [track("missing")])
+        env.player.stream(broken)
+        try await wait("failed track is reported") { subs.failed }
+        try await wait("video still plays") { env.player.player.currentItem?.status == .readyToPlay }
+        try require(env.player.playbackError == nil && subs.selectedID == nil, "A failed track never breaks the video")
+        env.player.openLocal(first)
+        try await wait("language kept after a failure") { subs.selectedID == option("rus") && !subs.failed && subs.options.count == 2 }
+        StreamResumeStore.clear(for: stream.id)
+        StreamResumeStore.clear(for: broken.id)
+        print("PASS: failed track leaves the video and the remembered language alone")
+        fflush(stdout)
+    }
+
     static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
         if !condition() { throw Failure(message: message) }
     }
@@ -144,7 +240,7 @@ struct PlayerStateHarness {
             downloads = DownloadViewModel(defaults: defaults, automaticallyStart: false)
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [FixtureProtocol.self]
-            player = PlayerViewModel(downloadVM: downloads, http: HTTPClient(session: URLSession(configuration: configuration)))
+            player = PlayerViewModel(downloadVM: downloads, http: HTTPClient(session: URLSession(configuration: configuration)), defaults: defaults)
         }
 
         func cleanup() {
@@ -365,6 +461,8 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             case "/master.m3u8":
                 let selected = snapshot.mode == .unplayable ? "missing.m3u8" : "video.m3u8"
                 text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=20000,RESOLUTION=1280x720\n\(snapshot.server)/wrong-quality.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=40000,RESOLUTION=1920x1080\n\(snapshot.server)/\(selected)\n"
+            case "/subs/rus.vtt": text = "WEBVTT\n\n00:00:10.000 --> 00:00:20.000\nПоток\n"
+            case "/subs/eng.vtt": text = "WEBVTT\n\n00:00:10.000 --> 00:00:20.000\nStream\n"
             default:
                 code = 404
                 text = "Not found"

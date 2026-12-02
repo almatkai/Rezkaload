@@ -21,6 +21,7 @@ final class PlayerViewModel: ObservableObject {
     var showWindow: (() -> Void)?
 
     let player = AVPlayer()
+    let subtitles: SubtitleController
 
     private let downloadVM: DownloadViewModel
     private let provider: CinemarProvider
@@ -28,6 +29,7 @@ final class PlayerViewModel: ObservableObject {
     private var endObservation: AnyCancellable?
     private var statusObservation: AnyCancellable?
     private var failureObservation: AnyCancellable?
+    private var downloadObservation: AnyCancellable?
     private var sourceTask: Task<Void, Never>?
     private var playbackID = UUID()
     private var didRefreshAfterFailure = false
@@ -44,13 +46,15 @@ final class PlayerViewModel: ObservableObject {
     private var fileStart: Double = 0
     private lazy var floating = FloatingPlayerController(
         player: player,
+        subtitles: subtitles,
         onReturn: { [weak self] in self?.returnFromFloating() },
         onClose: { [weak self] in self?.closeFloating() }
     )
 
-    init(downloadVM: DownloadViewModel, http: HTTPClient = HTTPClient()) {
+    init(downloadVM: DownloadViewModel, http: HTTPClient = HTTPClient(), defaults: UserDefaults = .standard) {
         self.downloadVM = downloadVM
         provider = CinemarProvider(http: http)
+        subtitles = SubtitleController(player: player, http: http, defaults: defaults)
         // Local files start instantly, so a resume does not wait for buffering.
         player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .pause
@@ -59,6 +63,13 @@ final class PlayerViewModel: ObservableObject {
         ) { [weak self] time in
             MainActor.assumeIsolated { self?.persist(position: time.seconds) }
         }
+        // A video can be opened before its subtitle files are saved.
+        downloadObservation = downloadVM.$downloadHistory
+            .map { [weak self] history in
+                history.first { $0.id == self?.item?.id && $0.status == .completed }?.id
+            }
+            .removeDuplicates()
+            .sink { [weak self] id in if id != nil { self?.subtitles.refreshSidecars() } }
     }
 
     deinit { localScope?.stopAccessingSecurityScopedResource() }
@@ -125,6 +136,7 @@ final class PlayerViewModel: ObservableObject {
         finishedCurrent = false
         player.automaticallyWaitsToMinimizeStalling = false
         startScope(for: item)
+        subtitles.showSidecars(of: file, key: item.id.uuidString)
         let media = AVPlayerItem(url: file)
         observe(media: media)
         player.replaceCurrentItem(with: media)
@@ -154,6 +166,7 @@ final class PlayerViewModel: ObservableObject {
         }
         player.replaceCurrentItem(with: nil)
         releaseLocalScope()
+        subtitles.clear()
         self.item = nil
         fileStart = 0
         playbackError = nil
@@ -170,6 +183,9 @@ final class PlayerViewModel: ObservableObject {
                 return
             }
         }
+        let subtitleKey = downloadItemID?.uuidString ?? stream.id
+        if stream.url.isFileURL { subtitles.showSidecars(of: stream.url, key: subtitleKey) }
+        else { subtitles.show(tracks: stream.subtitles, referer: stream.referer, key: subtitleKey) }
         let asset = AVURLAsset(url: stream.url, options: stream.url.isFileURL ? nil : ["AVURLAssetHTTPHeaderFieldsKey": stream.httpHeaders])
         let media = AVPlayerItem(asset: asset)
         observe(media: media)
@@ -198,6 +214,7 @@ final class PlayerViewModel: ObservableObject {
         } else {
             player.replaceCurrentItem(with: nil)
             releaseLocalScope()
+            subtitles.clear()
             activeItemID = current.id
             self.item = current
             stream = nil
@@ -247,6 +264,7 @@ final class PlayerViewModel: ObservableObject {
         endObservation = nil; statusObservation = nil; failureObservation = nil
         player.replaceCurrentItem(with: nil)
         releaseLocalScope()
+        subtitles.clear()
         activeItemID = record.id
         item = record
         stream = nil

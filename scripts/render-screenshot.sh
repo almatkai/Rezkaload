@@ -11,6 +11,7 @@ xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos
   Rezkaload/ViewModel.swift \
   Rezkaload/PlayerViewModel.swift \
   Rezkaload/FloatingPlayer.swift \
+  Rezkaload/SubtitlePlayback.swift \
   Rezkaload/DownloadsListView.swift \
   scripts/RenderScreenshot.swift \
   -o "$BUILD_DIR/render-screenshot"

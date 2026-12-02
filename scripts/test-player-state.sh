@@ -26,5 +26,5 @@ for _ in {1..50}; do [[ -f "$BUILD_DIR/server-url" ]] && break; sleep 0.1; done
 SERVER_URL="$(<"$BUILD_DIR/server-url")"
 xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos14.4" \
   Rezkaload/Core/*.swift Rezkaload/ViewModel.swift Rezkaload/PlayerViewModel.swift \
-  Rezkaload/FloatingPlayer.swift Tests/PlayerStateHarness.swift -o "$BUILD_DIR/player-state-tests"
+  Rezkaload/FloatingPlayer.swift Rezkaload/SubtitlePlayback.swift Tests/PlayerStateHarness.swift -o "$BUILD_DIR/player-state-tests"
 "$BUILD_DIR/player-state-tests" "$SERVER_URL" "$BUILD_DIR/local.mp4"
