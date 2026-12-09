@@ -313,7 +313,7 @@ export function createWatchServer(options = {}) {
   }
   function control(connection, message) {
     const { room, socket } = connection;
-    if (message.epoch !== room.epoch || (message.action !== 'pause' && message.revision !== room.state.revision)) {
+    if (message.epoch !== room.epoch) {
       send(socket, snapshot(room)); error(socket, 'stale'); return;
     }
     if (!room.media) { error(socket, 'not_ready'); return; }
@@ -323,9 +323,15 @@ export function createWatchServer(options = {}) {
         update(room, { paused: true, reason: 'pause' });
         break;
       case 'play':
-        if (!allReady(room)) { error(socket, 'not_ready'); send(socket, snapshot(room)); return; }
-        room.desiredPlaying = true;
-        update(room, { paused: false, at: now() + config.startDelayMs, reason: 'play' });
+        if (!allReady(room)) {
+          const changed = !room.desiredPlaying || !room.state.paused || room.state.reason !== 'waiting';
+          room.desiredPlaying = true;
+          if (!changed) return;
+          update(room, { paused: true, reason: 'waiting' });
+        } else {
+          room.desiredPlaying = true;
+          update(room, { paused: false, at: now() + config.startDelayMs, reason: 'play' });
+        }
         break;
       case 'seek':
         if (message.position > commonDuration(room)) { error(socket, 'bad_message'); return; }

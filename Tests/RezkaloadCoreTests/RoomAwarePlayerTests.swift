@@ -18,17 +18,34 @@ final class RoomAwarePlayerTests: XCTestCase {
         XCTAssertEqual(actions.last, "rate")
         XCTAssertEqual(player.rate, 0)
     }
-    func testScrubsCoalesceAndRevisionInvalidatesPendingIntent() async {
-        let player = RoomAwarePlayer()
-        var seeks: [Double] = []
+    func testScrubSurvivesSameGenerationRevisionChange() async {
+        let player = RoomAwarePlayer(), generation = UUID()
+        var seeks: [Double] = [], completions: [Bool] = []
         player.roomControl = { action, value in if action == "seek", let value { seeks.append(value) } }
-        player.seek(to: CMTime(seconds: 10, preferredTimescale: 600), completionHandler: { _ in })
-        player.seek(to: CMTime(seconds: 20, preferredTimescale: 600), completionHandler: { _ in })
+        player.tagRemote(generation: generation, revision: 1)
+        player.seek(to: CMTime(seconds: 30, preferredTimescale: 600)) { completions.append($0) }
+        player.tagRemote(generation: generation, revision: 2)
         try? await Task.sleep(for: .milliseconds(350))
-        XCTAssertEqual(seeks, [20])
-        player.seek(to: CMTime(seconds: 30, preferredTimescale: 600), completionHandler: { _ in })
+        XCTAssertEqual(seeks, [30]); XCTAssertEqual(completions, [false])
+    }
+    func testSupersededScrubCompletesOnceAndFinalPositionIsSent() async {
+        let player = RoomAwarePlayer()
+        var seeks: [Double] = [], first: [Bool] = [], last: [Bool] = []
+        player.roomControl = { action, value in if action == "seek", let value { seeks.append(value) } }
+        player.seek(to: CMTime(seconds: 10, preferredTimescale: 600)) { first.append($0) }
+        player.seek(to: CMTime(seconds: 20, preferredTimescale: 600)) { last.append($0) }
+        XCTAssertEqual(first, [false]); XCTAssertTrue(last.isEmpty)
+        try? await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(seeks, [20]); XCTAssertEqual(first, [false]); XCTAssertEqual(last, [false])
+    }
+    func testGenerationChangeCancelsScrubAndCompletesOnce() async {
+        let player = RoomAwarePlayer()
+        var seeks: [Double] = [], completions: [Bool] = []
+        player.roomControl = { action, value in if action == "seek", let value { seeks.append(value) } }
+        player.seek(to: CMTime(seconds: 30, preferredTimescale: 600)) { completions.append($0) }
         player.tagRemote(generation: UUID(), revision: 1)
+        XCTAssertEqual(completions, [false])
         try? await Task.sleep(for: .milliseconds(350))
-        XCTAssertEqual(seeks, [20])
+        XCTAssertTrue(seeks.isEmpty); XCTAssertEqual(completions, [false])
     }
 }

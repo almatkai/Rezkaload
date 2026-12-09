@@ -201,13 +201,19 @@ final class WatchRoom {
     }
     private func control(_ connection: Connection, _ message: JSON) {
         let id = connection.id, action = message["action"] as! String
-        guard message["epoch"] as? Int == epoch, action == "pause" || message["revision"] as? Int == state.revision else { emit(id, snapshot()); error(id, "stale"); return }
+        guard message["epoch"] as? Int == epoch else { emit(id, snapshot()); error(id, "stale"); return }
         guard media != nil else { error(id, "not_ready"); return }
         switch action {
         case "pause": desiredPlaying = false; update(paused: true, reason: "pause")
         case "play":
-            guard allReady else { error(id, "not_ready"); emit(id, snapshot()); return }
-            desiredPlaying = true; update(paused: false, at: now() + config.startDelayMS, reason: "play")
+            if !allReady {
+                let changed = !desiredPlaying || !state.paused || state.reason != "waiting"
+                desiredPlaying = true
+                guard changed else { return }
+                update(paused: true, reason: "waiting")
+            } else {
+                desiredPlaying = true; update(paused: false, at: now() + config.startDelayMS, reason: "play")
+            }
         case "seek":
             let target = message["position"] as! Double
             guard target <= commonDuration else { error(id, "bad_message"); return }

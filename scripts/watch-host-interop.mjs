@@ -64,6 +64,39 @@ if (tailscale) {
     console.log('TAILSCALE SMOKE: production address discovery, requiredLocalEndpoint, create/welcome/leave verified');
   });
 } else {
+  test('Swift host accepts old revision controls and preserves play/pause intent while waiting', { timeout: 15000 }, async t => {
+    const { url } = await start(t);
+    const a = new WatchSession(), b = new WatchSession();
+    t.after(() => [a,b].forEach(c => c.dispose()));
+    a.connect({endpoint:url,name:'Host'});
+    const created = await until(a,s => s.status === 'connected','create');
+    b.connect({endpoint:url,name:'Guest',code:created.code});
+    await both(a,b,s => s.peers.length === 2,'join');
+    a.share(fixture.localDescriptor);
+    await both(a,b,s => s.media != null,'media');
+    const command = (client, action, fields = {}) => client.send({v:1,type:'control',epoch:client.snapshot().epoch,revision:0,action,...fields});
+    command(a,'play');
+    await both(a,b,s => s.state.paused && s.state.reason === 'waiting','waiting');
+    command(b,'pause');
+    await both(a,b,s => s.state.reason === 'pause','cancel waiting');
+    ready(a); ready(b); await both(a,b,allReady,'ready after pause');
+    assert.equal(a.snapshot().state.paused,true);
+    for (const client of [a,b]) {
+      command(client,'play'); await both(a,b,s => !s.state.paused,'old revision play');
+      command(client,'pause'); await both(a,b,s => s.state.reason === 'pause','old revision pause');
+      const barrier = a.snapshot().barrier;
+      command(client,'seek',{position:42});
+      await both(a,b,s => s.barrier > barrier && s.state.position === 42,'old revision seek');
+      ready(a); ready(b); await both(a,b,allReady,'seek readiness');
+    }
+    const stall = b.snapshot();
+    b.ready({epoch:stall.epoch,barrier:stall.barrier,ready:false,buffering:true,duration:120});
+    await both(a,b,s => s.state.reason === 'buffering','buffering');
+    command(a,'play'); await both(a,b,s => s.state.reason === 'waiting','play while buffering');
+    ready(a); ready(b); await both(a,b,s => !s.state.paused,'auto-start');
+    assert.equal(a.snapshot().error,''); assert.equal(b.snapshot().error,'');
+  });
+
   test('Swift host ↔ two actual Windows WatchSession clients: full protocol', { timeout: 15000 }, async t => {
     const { url, child } = await start(t);
     const a = new WatchSession({ random: () => .5 }), b = new WatchSession({ random: () => .5 });

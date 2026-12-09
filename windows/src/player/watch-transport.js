@@ -67,7 +67,11 @@ export class WatchTransport {
     if (command.action === 'seek') this.video.currentTime = command.position;
     if (command.action === 'rate') this.video.playbackRate = this.soloRate = command.rate;
   }
-  toggle() { return this.dispatch({ action: (this.roomMode ? this.snapshot.state?.paused : this.video.paused) ? 'play' : 'pause' }); }
+  get intendsToPlay() {
+    const state = this.snapshot.state;
+    return this.roomMode ? !!state && (!state.paused || ['waiting', 'buffering'].includes(state.reason)) : !this.video.paused;
+  }
+  toggle() { return this.dispatch({ action: this.intendsToPlay ? 'pause' : 'play' }); }
   failed() { this.mediaError = true; this.report(); }
   report() {
     const v = this.video, s = this.snapshot;

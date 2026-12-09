@@ -133,14 +133,51 @@ final class WatchRoomTests: XCTestCase {
         h.ready(h.guest); XCTAssertTrue(h.room.state.paused); h.ready(h.host)
         XCTAssertFalse(h.room.state.paused); XCTAssertEqual(h.room.state.position, 70); XCTAssertEqual(h.room.state.at, h.time + 400)
     }
-    func testStaleRevisionSafePauseAndOldEpoch() {
+    func testOldRevisionControlsAreLastWriterWinsAndOldEpochIsRejected() {
         let h = Harness(); h.prepare(); let revision = h.room.state.revision
         h.control(h.host, "play"); h.control(h.guest, "seek", 4, revision: revision)
-        XCTAssertEqual(h.error(h.guest), "stale"); XCTAssertEqual(h.room.state.position, 0)
+        XCTAssertNil(h.error(h.guest)); XCTAssertEqual(h.room.state.position, 4)
+        h.control(h.guest, "rate", 1.25, revision: revision)
+        XCTAssertEqual(h.room.state.rate, 1.25); XCTAssertNil(h.error(h.guest))
         h.control(h.guest, "pause", revision: 0); XCTAssertTrue(h.room.state.paused)
+        h.ready(h.host); h.ready(h.guest); h.control(h.guest, "play", revision: revision)
+        XCTAssertFalse(h.room.state.paused); XCTAssertNil(h.error(h.guest))
         let epoch = h.room.epoch; h.send(h.host, "media", ["descriptor": Self.local])
-        let current = h.room.state.revision; h.control(h.guest, "pause", revision: 0, epoch: epoch)
-        XCTAssertEqual(h.error(h.guest), "stale"); XCTAssertEqual(h.room.state.revision, current)
+        let current = h.room.state.revision
+        for action in ["pause", "play", "seek", "rate"] {
+            h.control(h.guest, action, ["seek", "rate"].contains(action) ? 1 : nil, revision: 0, epoch: epoch)
+            XCTAssertEqual(h.error(h.guest), "stale"); XCTAssertEqual(h.room.state.revision, current)
+        }
+    }
+    func testBothParticipantsCanPlayPauseAndSeekWithOldRevisions() {
+        let h = Harness(); h.prepare()
+        for id in [h.host, h.guest] {
+            h.control(id, "play", revision: 0); XCTAssertFalse(h.room.state.paused)
+            h.control(id, "pause", revision: 0); XCTAssertEqual(h.room.state.reason, "pause")
+            h.control(id, "seek", 42, revision: 0); XCTAssertEqual(h.room.state.position, 42)
+            h.ready(h.host); h.ready(h.guest); XCTAssertTrue(h.room.state.paused)
+            XCTAssertNil(h.error(id))
+        }
+    }
+    func testPlayWhileBufferingWaitsWithoutErrorAndStartsWhenBothReady() {
+        let h = Harness(); h.prepare(); h.ready(h.guest, ready: false, buffering: true)
+        h.control(h.host, "play")
+        XCTAssertNil(h.error(h.host)); XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "waiting")
+        let revision = h.room.state.revision, count = h.messages[h.host]!.count
+        h.control(h.guest, "play", revision: 0)
+        XCTAssertEqual(h.room.state.revision, revision); XCTAssertEqual(h.messages[h.host]!.count, count)
+        h.ready(h.host); XCTAssertTrue(h.room.state.paused)
+        h.ready(h.guest); XCTAssertFalse(h.room.state.paused); XCTAssertEqual(h.room.state.at, h.time + 400)
+    }
+    func testPauseWhileWaitingPreventsAutoStartAndAlwaysBroadcasts() {
+        let h = Harness(); h.prepare(); h.ready(h.guest, ready: false, buffering: true)
+        h.control(h.host, "play"); h.control(h.guest, "pause", revision: 0)
+        XCTAssertEqual(h.room.state.reason, "pause"); XCTAssertTrue(h.room.state.paused)
+        let revision = h.room.state.revision, count = h.messages[h.host]!.count
+        h.control(h.host, "pause", revision: 0)
+        XCTAssertEqual(h.room.state.revision, revision + 1); XCTAssertEqual(h.messages[h.host]!.count, count + 1)
+        h.ready(h.host); h.ready(h.guest)
+        XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "pause")
     }
     func testBufferingBarrierAndRecovery() {
         let h = Harness(); h.prepare(); h.control(h.host, "play"); h.time += 1000
@@ -159,17 +196,20 @@ final class WatchRoomTests: XCTestCase {
             h.control(h.host, "pause"); h.ready(h.host); h.ready(h.guest); XCTAssertTrue(h.room.state.paused)
         }
     }
-    func testReadinessNeedsMediaAndBothConnected() {
+    func testPlayNeedsMediaAndWaitsForBothConnected() {
         let h = Harness(); h.pair(); h.control(h.host, "play"); XCTAssertEqual(h.error(h.host), "not_ready")
-        h.send(h.host, "media", ["descriptor": Self.catalog]); h.ready(h.host); h.control(h.host, "play"); XCTAssertEqual(h.error(h.host), "not_ready")
+        h.messages[h.host] = []
+        h.send(h.host, "media", ["descriptor": Self.catalog]); h.ready(h.host); h.control(h.host, "play")
+        XCTAssertNil(h.error(h.host)); XCTAssertEqual(h.room.state.reason, "waiting")
         h.ready(h.guest); h.room.disconnected(h.guest); h.ready(h.host); h.control(h.host, "play")
-        XCTAssertEqual(h.error(h.host), "not_ready"); XCTAssertTrue(h.room.state.paused)
+        XCTAssertNil(h.error(h.host)); XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "waiting")
     }
     func testCatalogMismatchPersistsOnOmissionAndBoundsSeek() {
         let h = Harness(); h.pair(); h.send(h.host, "media", ["descriptor": Self.catalog]); h.ready(h.host)
         h.ready(h.guest, duration: 123); XCTAssertEqual(h.error(h.guest), "mismatch")
         h.ready(h.guest, duration: nil); XCTAssertEqual(h.error(h.guest), "mismatch")
-        XCTAssertFalse(h.peers[1]["ready"] as! Bool); h.control(h.host, "play"); XCTAssertEqual(h.error(h.host), "not_ready")
+        XCTAssertFalse(h.peers[1]["ready"] as! Bool); h.control(h.host, "play")
+        XCTAssertNil(h.error(h.host)); XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "waiting")
         h.ready(h.guest, duration: 121.5); h.control(h.guest, "seek", 120.01); XCTAssertEqual(h.error(h.guest), "bad_message")
         h.control(h.guest, "seek", 120); XCTAssertEqual(h.room.state.position, 120)
     }
