@@ -1,0 +1,173 @@
+:root {
+  font-family: "Segoe UI", sans-serif;
+  color-scheme: dark;
+  color: #eee;
+  background: #000;
+  font-size: 13px;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+#stage {
+  position: relative;
+  min-height: 100px;
+  flex: 1;
+  overflow: hidden;
+}
+video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+#subtitle {
+  position: absolute;
+  left: 50%;
+  top: 85%;
+  transform: translate(-50%, -50%);
+  white-space: pre-line;
+  text-align: center;
+  font-size: clamp(17px, 2.8vw, 32px);
+  font-weight: 600;
+  line-height: 1.4;
+  text-shadow:
+    0 2px 3px #000,
+    2px 0 3px #000,
+    -2px 0 3px #000;
+  background: #0008;
+  padding: 3px 9px;
+  border-radius: 3px;
+  max-width: 90%;
+  width: max-content;
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
+#subtitle:empty {
+  display: none;
+}
+#controls {
+  padding: 8px 12px;
+  background: #202020;
+  flex: none;
+}
+.timeline,
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.timeline {
+  flex-wrap: nowrap;
+  margin-bottom: 8px;
+}
+#seek {
+  flex: 1;
+  min-width: 60px;
+}
+label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+button,
+input,
+select {
+  font: inherit;
+}
+button,
+select,
+input[type="number"],
+input[type="text"],
+#language {
+  padding: 5px 8px;
+  background: #333;
+  border: 1px solid #606060;
+  color: #fff;
+  border-radius: 3px;
+}
+button {
+  cursor: pointer;
+}
+button:hover {
+  background: #444;
+}
+button:disabled {
+  opacity: 0.5;
+}
+input[type="range"] {
+  accent-color: #60b9ff;
+}
+#volume {
+  width: 70px;
+}
+#offset {
+  width: 75px;
+}
+#language {
+  width: 80px;
+}
+:focus-visible {
+  outline: 2px solid #60b9ff;
+  outline-offset: 2px;
+}
+#extras {
+  padding-top: 12px;
+}
+#title,
+.hint {
+  color: #bbb;
+  font-size: 12px;
+  margin: 8px 0 0;
+}
+#resume {
+  position: absolute;
+  top: 20px;
+  left: 20px;
+  right: 20px;
+  padding: 12px;
+  background: #222e;
+  border: 1px solid #777;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+#error {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  margin: 0;
+  padding: 12px;
+  color: #ffb4ab;
+  background: #222e;
+  overflow-wrap: anywhere;
+}
+body.mini #title,
+body.mini #extras,
+body.mini .row label,
+body.mini #mute,
+body.mini #fullscreen,
+body.mini #more {
+  display: none;
+}
+body.mini #controls {
+  padding: 5px;
+}
+body.mini .row {
+  justify-content: space-between;
+}
+body.mini .timeline label {
+  display: none;
+}
+[hidden] {
+  display: none !important;
+}

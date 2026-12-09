@@ -1,0 +1,98 @@
+{
+  "name": "rezkaload-windows",
+  "productName": "Rezkaload",
+  "version": "2.7.0",
+  "private": true,
+  "description": "Rezkaload для Windows — загрузки и просмотр видео с субтитрами",
+  "author": "Almat Kairatov",
+  "type": "module",
+  "main": "src/main.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "npm run build && electron .",
+    "test": "node --test test/*.test.js",
+    "check": "node scripts/check.mjs",
+    "dist:win": "npm run build && node scripts/prepare-win.mjs && electron-builder --win nsis --x64 --publish never && node scripts/artifacts.mjs",
+    "pack:win": "npm run build && node scripts/prepare-win.mjs && electron-builder --win --x64 --dir --publish never",
+    "smoke": "npm run build && node scripts/smoke.mjs",
+    "test:playback": "npm run build && node scripts/playback.mjs",
+    "test:online": "npm run build && node scripts/online.mjs"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11",
+    "ffmpeg-static": "5.3.0",
+    "hls.js": "1.7.5",
+    "tough-cookie": "6.1.0"
+  },
+  "devDependencies": {
+    "electron": "45.6.2",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.65.2"
+  },
+  "build": {
+    "appId": "almatkai.Rezkaload",
+    "productName": "Rezkaload",
+    "artifactName": "Rezkaload-${version}-Windows-${arch}-Setup.${ext}",
+    "directories": {
+      "output": "release",
+      "buildResources": "resources"
+    },
+    "files": [
+      "dist/**",
+      "src/main.js",
+      "src/preload.cjs",
+      "src/core/**",
+      "resources/**",
+      "package.json",
+      "THIRD_PARTY.md",
+      "!node_modules/ffmpeg-static/ffmpeg",
+      "!node_modules/ffmpeg-static/ffmpeg.README",
+      "!node_modules/ffmpeg-static/ffmpeg.LICENSE"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**"
+    ],
+    "npmRebuild": false,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "resources/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "createDesktopShortcut": true,
+      "shortcutName": "Rezkaload",
+      "installerLanguages": [
+        "ru_RU",
+        "en_US"
+      ]
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "almatkai",
+        "repo": "Rezkaload-updates",
+        "releaseType": "release"
+      }
+    ]
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "ffmpeg-static@5.3.0": true,
+    "electron-winstaller@5.4.0": true
+  }
+}

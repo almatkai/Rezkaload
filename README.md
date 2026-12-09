@@ -76,6 +76,8 @@ SPARKLE_TOOLS_DIR=/path/to/SourcePackages/artifacts/sparkle/Sparkle/bin \
 
 ## Сборка
 
+Windows-версия находится в отдельном каталоге [`windows`](windows/README.md). Она имеет собственный интерфейс, плеер и сборку установщика `.exe`; текущий Xcode-проект предназначен для macOS. Инструкции сборки и проверки Windows приведены в её README.
+
 Откройте `Rezkaload.xcodeproj` в Xcode и запустите схему `Rezkaload` (macOS 14.4+). Xcode автоматически разрешает закреплённую зависимость Sparkle 2.10.0. Скрипт подписи подписывает вложенные XPC-компоненты собственной подписью приложения; runtime App Sandbox остаётся включённым.
 
 ```sh

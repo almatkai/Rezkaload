@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; media-src blob: rezka-media:; connect-src 'none'; worker-src blob:; base-uri 'none'; form-action 'none'"
+    />
+    <title>Rezkaload — плеер</title>
+    <link rel="stylesheet" href="player.css" />
+  </head>
+  <body>
+    <main id="stage">
+      <video id="video" playsinline></video>
+      <div id="subtitle" aria-live="off"></div>
+      <div id="resume" hidden>
+        <span id="resume-label"></span
+        ><button id="resume-yes">Продолжить</button
+        ><button id="resume-no">С начала</button>
+      </div>
+      <p id="error" role="alert" hidden></p>
+    </main>
+    <section id="controls" aria-label="Управление плеером">
+      <div class="timeline">
+        <label for="seek">Позиция</label
+        ><input
+          id="seek"
+          type="range"
+          min="0"
+          max="0"
+          value="0"
+          step="0.1"
+        /><output id="clock">00:00 / 00:00</output>
+      </div>
+      <div class="row">
+        <button id="toggle">Воспроизвести</button
+        ><button id="mute">Без звука</button
+        ><label
+          >Громкость
+          <input
+            id="volume"
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            value="1" /></label
+        ><label
+          >Скорость
+          <select id="speed">
+            <option value="0.5">0,5×</option>
+            <option value="0.75">0,75×</option>
+            <option value="1" selected>1×</option>
+            <option value="1.25">1,25×</option>
+            <option value="1.5">1,5×</option>
+            <option value="1.75">1,75×</option>
+            <option value="2">2×</option>
+          </select></label
+        ><button id="fullscreen">Полный экран</button
+        ><button id="mini">Мини-плеер</button><button id="more">Ещё</button>
+      </div>
+      <div id="extras" hidden>
+        <div class="row">
+          <label
+            >Субтитры
+            <select id="tracks">
+              <option value="">Выключены</option>
+            </select></label
+          ><button id="subtitle-file">Открыть SRT/VTT…</button
+          ><label
+            >Язык
+            <input id="language" placeholder="ru, en…" maxlength="50" /></label
+          ><label
+            >Сдвиг, с
+            <input
+              id="offset"
+              type="number"
+              min="-3600"
+              max="3600"
+              step="0.1"
+              value="0" /></label
+          ><button id="reset-position">Сбросить положение</button>
+        </div>
+        <p class="hint">
+          Положительный сдвиг задерживает субтитры. Текст можно перетащить
+          мышью.
+        </p>
+        <div class="row">
+          <button id="external">Открыть во внешнем плеере</button
+          ><button id="download">Скачать с текущей позиции</button
+          ><button id="open-local">Открыть видео…</button>
+        </div>
+      </div>
+      <p id="title"></p>
+    </section>
+    <script type="module" src="player.js"></script>
+  </body>
+</html>
