@@ -5,7 +5,7 @@ final class WatchTogetherTests: XCTestCase {
     private struct Fixture: Decodable {
         struct Timeline: Decodable { let name: String; let state: WatchTimeline; let now: Double; let expectedPosition: Double; let shouldPlay: Bool }
         struct Endpoint: Decodable { let input: String; let valid: Bool; let normalized: String? }
-        struct Drift: Decodable { let name: String; let target: Double; let actual: Double; let paused: Bool; let rate: Double; let expectedAction: String; let expectedRate: Double?; let expectedPosition: Double? }
+        struct Drift: Decodable { let name: String; let target: Double; let actual: Double; let paused: Bool; let rate: Double; let correcting: Bool?; let expectedAction: String; let expectedRate: Double?; let expectedPosition: Double? }
         struct Fingerprint: Decodable { let name: String; let base64: String?; let pattern: String?; let size: Int; let expected: String }
         let version: Int
         let timeline: [Timeline]
@@ -43,7 +43,7 @@ final class WatchTogetherTests: XCTestCase {
     func testSharedDriftCorrection() throws {
         for sample in try fixtures().drift {
             let state = WatchTimeline(revision: 1, paused: sample.paused, position: sample.target, rate: sample.rate, at: 1000, reason: "play")
-            let correction = state.correction(localPosition: sample.actual, serverTime: 1000)
+            let correction = state.correction(localPosition: sample.actual, serverTime: 1000, correcting: sample.correcting ?? false)
             switch correction {
             case .none: XCTAssertEqual(sample.expectedAction, "none", sample.name)
             case .rate(let rate):
@@ -54,6 +54,33 @@ final class WatchTogetherTests: XCTestCase {
                 XCTAssertEqual(position, try XCTUnwrap(sample.expectedPosition), accuracy: 0.000001, sample.name)
             }
         }
+    }
+
+    func testTightSyncThresholds() {
+        let playing = WatchTimeline(revision: 1, paused: false, position: 10, rate: 1, at: 0, reason: "play")
+        XCTAssertEqual(playing.correction(localPosition: 10 - 0.0199, serverTime: 0), .none, "20 ms dead-band")
+        XCTAssertEqual(playing.correction(localPosition: 9.97, serverTime: 0), .rate(1.03))
+        XCTAssertEqual(playing.correction(localPosition: 10.012, serverTime: 0), .none, "12 ms ahead is inside the dead-band")
+        XCTAssertEqual(playing.correction(localPosition: 10.012, serverTime: 0, correcting: true), .rate(1 - 0.012), "but keeps correcting until 10 ms")
+        XCTAssertEqual(playing.correction(localPosition: 9, serverTime: 0), .rate(1.06), "1 s is still a smooth correction")
+        XCTAssertEqual(playing.correction(localPosition: 8.999, serverTime: 0), .seek(10))
+    }
+
+    func testWatchLogWritesScalarJSONLinesWithoutPaths() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = WatchLog(directory: directory, maxBytes: 300)
+        log.write("ready", ["ready": true, "errorMs": 12.3456, "url": "https://cdn/x.m3u8", "nested": ["a": 1]])
+        log.flush()
+        let line = try XCTUnwrap(String(contentsOf: log.file, encoding: .utf8).split(separator: "\n").first)
+        let value = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+        XCTAssertEqual(value["event"] as? String, "ready")
+        XCTAssertEqual(value["ready"] as? Bool, true)
+        XCTAssertEqual(value["errorMs"] as? Double, 12.346)
+        XCTAssertNil(value["url"]); XCTAssertNil(value["nested"])
+        for _ in 0..<5 { log.write("sync", ["padding": String(repeating: "x", count: 60)]) }
+        log.flush()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("watch.1.log").path), "rotates past maxBytes")
     }
 
     func testSharedSampledFingerprints() throws {

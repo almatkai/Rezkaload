@@ -66,6 +66,17 @@ final class WatchTogetherController: ObservableObject {
     private var connectedAt = 0.0
     private var scheduledStart = false
     private var lastEndRevision: Int?
+    // Tight sync state: smoothed error, correction hysteresis, in-buffer local seeks,
+    // playhead progress (stall detection with AVFoundation waiting disabled), started revision.
+    private var syncError: Double?
+    private var correcting = false
+    private var localSeekUntil: Double?
+    private var progressPosition = 0.0
+    private var progressAt = 0.0
+    private var handledStall: TimeInterval?
+    private var stalledLocally = false
+    private var startedRevision: Int?
+    private var lastSample = 0.0
     private var playAfterRate: Double?
     private var localPanel: NSOpenPanel?
     private var sleepObservation: AnyCancellable?
@@ -316,12 +327,22 @@ final class WatchTogetherController: ObservableObject {
             if let partner = peers.first(where: { $0.id != participantID }) {
                 partnerName = partner.name; defaults.set(partner.name, forKey: "watch.partner")
             }
+            if newBarrier || newRevision {
+                WatchLog.shared.write("state", ["revision": state.revision, "barrier": nextBarrier, "paused": state.paused, "reason": state.reason,
+                                                "position": state.position, "startsInMs": state.at - serverNow])
+                syncError = nil; correcting = false; localSeekUntil = nil
+            }
             if newBarrier {
                 barrier = nextBarrier; alignedBarrier = -1; lastReadiness = nil
                 readiness = WatchReadiness(); stallStartedAt = nil
                 cancelApply(); if player.watchManaged { player.player.remotePause() }
             } else if newRevision { cancelApply() }
-            status = peers.count < 2 ? "Ожидаем второго участника" : (state.paused ? "Общая пауза" : "Смотрим вместе")
+            let partner = peers.first { $0.id != participantID }
+            status = peers.count < 2 || partner == nil ? "Ожидаем второго участника"
+                : !state.paused ? "Смотрим вместе"
+                : partner!.buffering ? "Ждём \(partner!.name): загрузка видео"
+                : !partner!.ready && ["waiting", "buffering", "seek", "joined"].contains(state.reason) ? "Ждём \(partner!.name): синхронизация"
+                : "Общая пауза"
             if let rate = playAfterRate, abs(state.rate - rate) < 0.001 {
                 playAfterRate = nil
                 if state.paused { control("play") }
@@ -353,13 +374,16 @@ final class WatchTogetherController: ObservableObject {
         pingTask?.cancel()
         let id = generation
         pingTask = Task { [weak self] in
+            var burst = 0
             while !Task.isCancelled {
                 guard let self, self.generation == id, self.connected else { return }
                 self.send(["type": "ping", "t0": self.now])
                 self.socket?.sendPing { [weak self] error in
                     if error != nil { Task { @MainActor in if self?.generation == id { self?.disconnected() } } }
                 }
-                try? await Task.sleep(for: .seconds(2))
+                // Clock sync: a burst of five 200 ms apart after (re)connecting, then 1 Hz.
+                burst += 1
+                try? await Task.sleep(for: .milliseconds(burst < 5 ? 200 : 1_000))
             }
         }
     }
@@ -369,7 +393,7 @@ final class WatchTogetherController: ObservableObject {
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
                 self?.tick()
-                try? await Task.sleep(for: .milliseconds(250))
+                try? await Task.sleep(for: .milliseconds(100))
             }
         }
     }
@@ -430,17 +454,31 @@ final class WatchTogetherController: ObservableObject {
             align(to: timeline.position(at: serverNow), barrier: barrier)
             return
         }
-        let stalled = (item.isPlaybackBufferEmpty || av.timeControlStatus == .waitingToPlayAtSpecifiedRate)
-            && !item.isPlaybackLikelyToKeepUp
-        if stalled { readiness = WatchReadiness() }
-        let ranges = item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
-            let range = value.timeRangeValue
-            let start = range.start.seconds, end = CMTimeRangeGetEnd(range).seconds
-            return start.isFinite && end.isFinite && end >= start ? start...end : nil
+        // A local correction seek inside the buffer keeps the last report: it never pauses the room.
+        if let until = localSeekUntil {
+            if now < until { return }
+            localSeekUntil = nil; readiness = WatchReadiness()
+            WatchLog.shared.write("local-seek-timeout", ["position": position])
         }
-        let ready = readiness.update(playable: !stalled && item.isPlaybackLikelyToKeepUp,
+        let time = serverNow
+        let shouldRun = !timeline.paused && time >= timeline.at
+        // AVFoundation's own waiting is off in room mode, so a stall is a stall notification, an
+        // empty buffer while it should play, or a playhead that stopped advancing.
+        if !shouldRun || av.rate == 0 || abs(position - progressPosition) > 0.02 { progressPosition = position; progressAt = now }
+        let frozen = shouldRun && av.rate > 0 && now - progressAt > 1_000 && time - timeline.at > 1_000
+        var stallSource: String?
+        if let at = av.stalledAt, at != handledStall { handledStall = at; stallSource = "notification" }
+        else if shouldRun, item.isPlaybackBufferEmpty { stallSource = "buffer-empty" }
+        else if frozen { stallSource = "frozen" }
+        if let source = stallSource, !stalledLocally {
+            stalledLocally = true; readiness = WatchReadiness(); syncError = nil; correcting = false
+            WatchLog.shared.write("stall", ["source": source, "position": position, "ahead": bufferedAhead(item)])
+        }
+        let ranges = loadedRanges(item)
+        let ready = readiness.update(playable: !item.isPlaybackBufferEmpty,
                                      position: position, duration: duration, ranges: ranges, now: now)
-        let buffering = !ready && stalled && !timeline.paused
+        if ready { stalledLocally = false }
+        let buffering = !ready && stalledLocally && !timeline.paused
         if ready {
             stallStartedAt = nil
             if playbackWarning { error = nil; playbackWarning = false }
@@ -451,23 +489,72 @@ final class WatchTogetherController: ObservableObject {
                 player.recoverWatchStall()
             }
         }
-        reportReady(ready, buffering: buffering, duration: duration)
+        reportReady(ready, buffering: buffering, duration: duration, reason: ready ? "ok" : (stalledLocally ? "stall" : "buffer-ahead"), ahead: bufferedAhead(item))
         guard ready, peers.count == 2, peers.allSatisfy({ $0.connected && $0.ready && !$0.buffering }) else { av.remotePause(); return }
         guard !applyingRemote else { return }
         guard timeline.paused || clock.hasSample else {
             av.remotePause(); status = "Синхронизация часов…"; return
         }
-        let time = serverNow
         if !timeline.paused, time < timeline.at { scheduleStart(at: timeline.at); return }
         if timeline.paused { av.remotePause() }
-        if case .seek(let target) = timeline.correction(localPosition: position, serverTime: time) {
-            align(to: target, barrier: barrier)
+        // Smooth currentTime jitter; a fresh start/seek restarts the estimate.
+        let target = timeline.position(at: time)
+        let raw = target - position
+        let playing = shouldRun && av.rate > 0
+        if playing, let previous = syncError, abs(raw - previous) < 0.5 { syncError = previous * 0.6 + raw * 0.4 } else { syncError = raw }
+        let correction = timeline.correction(localPosition: target - syncError!, serverTime: time, correcting: correcting)
+        if case .seek(let goal) = correction {
+            if shouldRun, inBuffer(item, goal) { localSeek(to: goal, error: raw) }
+            else {
+                WatchLog.shared.write("correct-seek", ["errorMs": raw * 1000, "local": false, "position": goal])
+                align(to: goal, barrier: barrier)
+            }
             return
         }
-        guard !timeline.paused, time >= timeline.at else { return }
-        var rate = timeline.rate
-        if case .rate(let correction) = timeline.correction(localPosition: position, serverTime: time) { rate = correction }
-        if abs(Double(av.rate) - rate) > 0.001 { av.remoteRate(Float(rate)) }
+        guard shouldRun else { return }
+        var rate = timeline.rate, isCorrecting = false
+        if case .rate(let value) = correction { rate = value; isCorrecting = true }
+        if playing, isCorrecting != correcting {
+            correcting = isCorrecting
+            WatchLog.shared.write(isCorrecting ? "correct-start" : "correct-end", ["errorMs": syncError! * 1000, "rate": rate])
+        }
+        if abs(Double(av.rate) - rate) > 0.0001 { av.remoteRate(Float(rate)) }
+        if playing, now - lastSample >= 5_000 {
+            lastSample = now
+            WatchLog.shared.write("sync", ["errorMs": syncError! * 1000, "rawMs": raw * 1000, "rate": rate,
+                                           "ahead": bufferedAhead(item), "offsetMs": clock.offset])
+        }
+    }
+
+    private func loadedRanges(_ item: AVPlayerItem) -> [ClosedRange<Double>] {
+        item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
+            let range = value.timeRangeValue
+            let start = range.start.seconds, end = CMTimeRangeGetEnd(range).seconds
+            return start.isFinite && end.isFinite && end >= start ? start...end : nil
+        }
+    }
+    private func bufferedAhead(_ item: AVPlayerItem) -> Double {
+        var end = position
+        for range in loadedRanges(item).sorted(by: { $0.lowerBound < $1.lowerBound }) where range.lowerBound <= end + 0.05 && range.upperBound >= position {
+            end = max(end, range.upperBound)
+        }
+        return end - position
+    }
+    /// A correction target is "in buffer" when it and the next half second are already loaded.
+    private func inBuffer(_ item: AVPlayerItem, _ target: Double) -> Bool {
+        loadedRanges(item).contains { $0.lowerBound <= target + 0.05 && $0.upperBound >= target + 0.5 }
+    }
+    /// Drift correction inside the buffer: seek while playing, without pausing or touching the room.
+    private func localSeek(to target: Double, error raw: Double) {
+        WatchLog.shared.write("correct-seek", ["errorMs": raw * 1000, "local": true, "position": target])
+        localSeekUntil = now + 3_000; syncError = nil; correcting = false
+        let id = applyID
+        player.player.remoteSeek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.applyID == id else { return }
+                self.localSeekUntil = nil; self.syncError = nil
+            }
+        }
     }
 
     /// The guard survives asynchronous seeks; stale completion cannot ready or start a later barrier.
@@ -494,31 +581,47 @@ final class WatchTogetherController: ObservableObject {
         }
     }
 
+    /// Shared start on the host clock: AVPlayer begins at the room's `at` instant (frame-accurate)
+    /// instead of when a timer happens to fire. Falls back to a timer if AVFoundation can't.
     private func scheduleStart(at serverTime: Double) {
-        guard !applyingRemote else { return }
+        guard !applyingRemote, let timeline, startedRevision != timeline.revision else { return }
+        let delay = (serverTime - serverNow) / 1000
+        let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(seconds: max(0, delay), preferredTimescale: 1_000_000_000))
+        if player.player.remoteStart(rate: Float(timeline.rate), atHostTime: host) {
+            startedRevision = timeline.revision; syncError = nil; correcting = false
+            progressPosition = position; progressAt = now + delay * 1000
+            WatchLog.shared.write("start", ["inMs": delay * 1000, "position": position, "mode": "hostTime"])
+            return
+        }
         player.player.remotePause()
         applyingRemote = true; scheduledStart = true
-        let id = applyID, currentEpoch = epoch, currentBarrier = barrier, revision = timeline?.revision
-        let delay = max(0, serverTime - serverNow)
+        let id = applyID, currentEpoch = epoch, currentBarrier = barrier, revision = timeline.revision
+        WatchLog.shared.write("start", ["inMs": delay * 1000, "position": position, "mode": "timer"])
         applyTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(delay))
+            try? await Task.sleep(for: .milliseconds(max(0, delay * 1000)))
             guard !Task.isCancelled, let self, self.applyID == id, self.epoch == currentEpoch,
                   self.barrier == currentBarrier, self.timeline?.revision == revision else { return }
             self.applyingRemote = false; self.scheduledStart = false; self.applyTask = nil
+            self.startedRevision = revision
+            self.player.player.remoteRate(Float(self.timeline?.rate ?? 1))
             self.tick()
         }
     }
 
     private func cancelApply() {
         applyID = UUID(); applyTask?.cancel(); applyTask = nil; applyingRemote = false; scheduledStart = false
+        localSeekUntil = nil
         player.player.currentItem?.cancelPendingSeeks()
     }
 
-    private func reportReady(_ ready: Bool, buffering: Bool, duration: Double? = nil) {
+    private func reportReady(_ ready: Bool, buffering: Bool, duration: Double? = nil, reason: String = "not-ready", ahead: Double? = nil) {
         guard connected, media != nil else { return }
         let key = "\(epoch):\(barrier):\(ready):\(buffering):\(duration ?? 0)"
         guard key != lastReadiness else { return }
         lastReadiness = key
+        var log: [String: Any] = ["ready": ready, "buffering": buffering, "barrier": barrier, "reason": reason, "position": position]
+        if let ahead { log["ahead"] = ahead }
+        WatchLog.shared.write("ready", log)
         var fields: [String: Any] = ["type": "ready", "epoch": epoch, "barrier": barrier, "ready": ready, "buffering": buffering]
         if let duration { fields["duration"] = duration }
         send(fields)
@@ -769,6 +872,7 @@ final class WatchTogetherController: ObservableObject {
         acceptedItem = nil; pendingLocalURL = nil; matchedLocalURL = nil
         pendingCatalogItem = nil; pendingCatalogMedia = nil; playAfterRate = nil
         epoch = -1; barrier = -1; alignedBarrier = -1; lastReadiness = nil; lastEndRevision = nil; clock = WatchClock()
+        syncError = nil; correcting = false; localSeekUntil = nil; handledStall = nil; stalledLocally = false; startedRevision = nil
         status = message ?? "Вы вышли из комнаты"
         error = message
     }

@@ -25,6 +25,7 @@ import { WatchSession, localFingerprint } from "./core/watch-session.js";
 import * as watchWire from "./core/watch-protocol.js";
 import { PartnerLink } from "./core/watch-partner.js";
 import { readInvite, InviteError } from "./core/watch-invite.js";
+import { WatchLog } from "./core/watch-log.js";
 
 if (process.env.REZKALOAD_DATA_DIR)
   app.setPath("userData", path.resolve(process.env.REZKALOAD_DATA_DIR));
@@ -153,7 +154,16 @@ function loadPartner() {
 }
 partnerLink.on('partner', partner => persistPartner(partner));
 partnerLink.on('change', () => broadcastWatch());
+let watchLog = null, lastLoggedWatch = '';
+const logWatch = (source, event) => {
+  try { watchLog ??= new WatchLog(app.getPath('logs')); watchLog.write(source, event); } catch { /* diagnostics only */ }
+};
 watch.on('change', (s) => {
+  const summary = `${s.status}|${s.errorCode}|${s.peers.map(p => `${p.isHost ? 'h' : 'g'}${+p.connected}${+p.ready}${+p.buffering}`).join(',')}`;
+  if (summary !== lastLoggedWatch) {
+    lastLoggedWatch = summary;
+    logWatch('session', { event: 'session', status: s.status, error: s.errorCode || null, peers: s.peers.map(p => `${p.isHost ? 'host' : 'guest'}:${p.connected ? 'on' : 'off'}${p.ready ? '+ready' : ''}${p.buffering ? '+buffering' : ''}`).join(' '), offsetMs: Math.round(s.clockOffset) });
+  }
   if (pendingJoin && s.status === 'connected') {
     const join = pendingJoin; pendingJoin = null;
     const host = s.peers.find(peer => peer.isHost && peer.id !== s.participantId);
@@ -734,6 +744,9 @@ function installIPC() {
     if (value?.epoch !== s.epoch)
       throw Error('Состояние обновилось. Повторите действие.');
     watch.control(value);
+  });
+  handle('watchLog', ['player'], (e, value) => {
+    if (watchPlayer === e.sender.id) logWatch('player', value);
   });
   handle('watchReady', ['player'], async (e, value) => {
     const p = player(e);

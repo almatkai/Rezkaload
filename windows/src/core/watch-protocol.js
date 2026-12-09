@@ -73,11 +73,17 @@ export function descriptor(value) {
 export function timeline(state, now) {
   return {position:state.position + (state.paused ? 0 : Math.max(0,now-state.at)/1000*state.rate), shouldPlay:!state.paused && now >= state.at};
 }
-export function drift(target, actual, paused, rate) {
+// Shared sync controller (identical in WatchTimeline.correction on the Mac). `difference` is in
+// seconds, positive = behind the room. Within the dead-band nothing changes (20 ms to start a
+// correction, 10 ms to finish one); otherwise the playback rate is proportional to the error
+// (1 % per 10 ms, at most ±6 %, pitch-preserving), and only gross errors seek.
+export const SYNC = { deadband: .02, settle: .01, gain: 1, maxAdjust: .06, seekPlaying: 1, seekPaused: .12 };
+export function drift(target, actual, paused, rate, correcting = false) {
   const difference = target-actual;
-  if (Math.abs(difference) > (paused ? .12 : .8)) return {action:'seek',position:target};
-  if (!paused && Math.abs(difference) >= .12) return {action:'rate',rate:rate*(difference>0?1.03:.97)};
-  return {action:'none',rate};
+  if (Math.abs(difference) > (paused ? SYNC.seekPaused : SYNC.seekPlaying)) return {action:'seek',position:target};
+  if (paused || Math.abs(difference) < (correcting ? SYNC.settle : SYNC.deadband)) return {action:'none',rate};
+  const adjust = Math.round(Math.max(-SYNC.maxAdjust, Math.min(SYNC.maxAdjust, difference*SYNC.gain))*1000)/1000;
+  return {action:'rate',rate:rate*(1+adjust)};
 }
 export function control(value) {
   if (!value || !['play','pause','seek','rate'].includes(value.action)) fail();

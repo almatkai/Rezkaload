@@ -256,6 +256,22 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await hostPlayer.evaluate(() => document.activeElement?.blur());
     await hostPlayer.keyboard.press('Space');
     for (const player of [hostPlayer, guestPlayer]) await player.waitForFunction(() => !document.querySelector('video').paused && document.querySelector('video').currentTime > 5.4);
+    // Steady-state sync: sample both playheads, project them to one wall-clock instant and
+    // require a median gap under 50 ms once the controller has converged.
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    const playhead = player => player.evaluate(() => { const v = document.querySelector('video'); return { position: v.currentTime, rate: v.playbackRate, at: performance.timeOrigin + performance.now(), paused: v.paused }; });
+    const gaps = [];
+    for (let i = 0; i < 8; i++) {
+      const [a, b] = await Promise.all([playhead(hostPlayer), playhead(guestPlayer)]);
+      if (a.paused || b.paused) break;
+      const at = Math.max(a.at, b.at);
+      gaps.push(Math.abs((a.position + (at - a.at) / 1000 * a.rate) - (b.position + (at - b.at) / 1000 * b.rate)) * 1000);
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+    gaps.sort((x, y) => x - y);
+    console.log(`watch sync gap ms: median ${gaps[gaps.length >> 1]?.toFixed(1)} max ${gaps.at(-1)?.toFixed(1)} (${gaps.length} samples)`);
+    assert.ok(gaps.length >= 4, 'both players kept playing while sampled');
+    assert.ok(gaps[gaps.length >> 1] < 50, `median sync gap ${gaps[gaps.length >> 1]} ms`);
     // The test muted the video: M unmutes, M again mutes (local only, never sent to the room).
     // volumechange is dispatched asynchronously, so wait for the label instead of reading it at once.
     const muteLabel = label => guestPlayer.waitForFunction(value => document.querySelector('#mute').getAttribute('aria-label') === value, label, { timeout: 5000 });

@@ -55,12 +55,14 @@ test('watch midpoint clock selects minimum RTT among eight recent samples', t =>
   socket.message({ type: 'pong', t0: 999999, serverTime: 999999 });
   assert.equal(session.snapshot().clockOffset, 500);
 });
-test('watch clock pings every 2 seconds and stops after leave', t => {
+test('watch clock pings in a burst of five, then every second, and stops after leave', t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const { session, socket } = connected(t);
   assert.equal(socket.sent.filter(m => m.type === 'ping').length, 1);
-  t.mock.timers.tick(6000);
-  assert.equal(socket.sent.filter(m => m.type === 'ping').length, 4);
+  for (let i = 0; i < 4; i++) t.mock.timers.tick(200);
+  assert.equal(socket.sent.filter(m => m.type === 'ping').length, 5, 'burst: 5 pings 200 ms apart');
+  t.mock.timers.tick(5200);
+  assert.equal(socket.sent.filter(m => m.type === 'ping').length, 11, 'then 1 Hz');
   session.leave(); const count = socket.sent.length;
   t.mock.timers.tick(10000); assert.equal(socket.sent.length, count);
 });
