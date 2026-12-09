@@ -1,0 +1,62 @@
+.watch-dialog {
+  font: inherit;
+  color: inherit;
+  background: var(--panel, #242424);
+  border: 1px solid var(--line, #4a4a4a);
+  border-radius: 8px;
+  padding: 20px 22px;
+  width: 520px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+}
+.watch-dialog::backdrop { background: #0008; }
+.watch-heading, .watch-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.watch-heading { justify-content: space-between; margin-bottom: 6px; }
+.watch-heading h2 { margin: 0; font-size: 18px; font-weight: 600; }
+.watch-actions.submit { justify-content: space-between; flex-wrap: nowrap; }
+.watch-actions.submit .watch-hint { flex: 1; }
+.watch-dialog [data-connect] { display: grid; gap: 12px; }
+.watch-dialog [data-connect] > label,
+.watch-dialog details > label { display: grid; gap: 6px; }
+.watch-dialog input { width: 100%; min-width: 0; }
+.watch-dialog p { line-height: 1.5; margin: 0; }
+.watch-dialog section { display: grid; gap: 12px; margin-top: 8px; }
+.watch-dialog section .watch-actions { margin-top: 4px; }
+.watch-lead { color: var(--muted, #b4b4b4); }
+.watch-hint, .watch-note { color: var(--muted, #b4b4b4); font-size: 12px; }
+.watch-presence { font-size: 15px; }
+.watch-presence span { color: var(--muted, #b4b4b4); }
+.watch-field-error, .watch-error { color: var(--error, #ffb4ab); overflow-wrap: anywhere; white-space: pre-line; }
+.watch-error { margin-top: 12px !important; }
+.watch-dialog details { border-top: 1px solid var(--line, #4a4a4a); padding-top: 10px; }
+.watch-dialog details > * + * { margin-top: 10px; }
+.watch-dialog summary { cursor: pointer; color: var(--muted, #b4b4b4); width: max-content; }
+.watch-dialog summary:hover { color: inherit; }
+.watch-code { font-size: 18px; letter-spacing: 1px; font-variant-numeric: tabular-nums; }
+.watch-dialog ul { margin: 0; padding-left: 18px; }
+.watch-dialog li { margin: 4px 0; overflow-wrap: anywhere; }
+.watch-dialog [data-media], .watch-dialog [data-partner-media] { overflow-wrap: anywhere; }
+.watch-presence-text { font-size: 12px; color: var(--muted, #b4b4b4); align-self: end; line-height: 35px; white-space: nowrap; }
+
+/* Offer card in the main window: first block, above «Загрузки». */
+#watch-offer {
+  margin: 16px 20px 0;
+  padding: 14px 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+#watch-offer img { width: 48px; height: 70px; object-fit: cover; border-radius: 3px; flex: none; background: var(--bg); }
+.offer-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.offer-text h2 { font-size: 15px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.offer-text p { margin: 0; overflow-wrap: anywhere; }
+.offer-text [role="alert"] { margin-top: 4px; }
+.offer-actions { display: flex; gap: 8px; flex: none; }
+@media (max-width: 900px) {
+  #watch-offer { flex-wrap: wrap; }
+  .offer-actions { width: 100%; justify-content: flex-end; }
+}

@@ -1,0 +1,282 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+import { normalizeCode, validateDescriptor } from '../server.js';
+import { pair, prepared, setup, catalog, local, assertScheduled } from './helpers.js';
+
+test('shared descriptors validate; catalog metadata can be omitted, secrets and direct streams cannot', () => {
+  assert.equal(validateDescriptor(catalog), true);
+  assert.equal(validateDescriptor(local), true);
+  assert.equal(validateDescriptor({ ...catalog, year: undefined, voiceTitle: undefined }), true);
+  for (const pageURL of ['https://user:secret@example.test/movie', 'https://example.test/movie?q=secret', 'https://example.test/movie#secret', 'https://example.test/file.m3u8', 'https://example.test/%65mbed/1', 'file:///private/video']) {
+    assert.equal(validateDescriptor({ ...catalog, pageURL }), false);
+  }
+  assert.equal(validateDescriptor({ ...local, path: '/private/video' }), false);
+  assert.equal(validateDescriptor({ ...catalog, cookies: 'secret' }), false);
+  assert.equal(validateDescriptor({ ...local, fingerprint: 'A'.repeat(64) }), false);
+  assert.equal(normalizeCode('abcd-1234-efgh'), 'ABCD1234EFGH');
+  for (const code of ['IIIIIIIIIIII', 'OOOOOOOOOOOO', 'AAAAAAAAAAA', 'AAAA--AAAA-AAAA']) assert.equal(normalizeCode(code), null);
+});
+
+test('create/join welcome, peer status, private 32-byte tokens, lowercase and dashed code', async t => {
+  const { host, guest, welcome, joined, app } = await pair(t);
+  assert.match(welcome.code, /^[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){2}$/);
+  assert.match(welcome.resumeToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(Buffer.from(welcome.resumeToken, 'base64url').length, 32);
+  assert.notEqual(welcome.resumeToken, joined.resumeToken);
+  assert.equal(welcome.isHost, true);
+  assert.equal(joined.isHost, false);
+  assert.equal(joined.peers.length, 2);
+  assert.equal(joined.epoch, 0);
+  assert.ok(joined.barrier > welcome.barrier);
+  assert.equal(joined.state.paused, true);
+  assert.equal(joined.media, null);
+  assert.equal(app.getMetrics().reservations, 2);
+  await host.wait('snapshot', s => s.peers.length === 2);
+  await guest.wait('snapshot');
+  for (const client of [host, guest]) {
+    const otherToken = client === host ? joined.resumeToken : welcome.resumeToken;
+    assert.equal(JSON.stringify(client.messages).includes(otherToken), false, 'another participant token is never disclosed');
+    for (const message of client.messages) {
+      assert.ok(message.v === 1);
+      for (const peer of message.peers ?? []) assert.equal(peer.resumeToken, undefined);
+      if (message.type === 'snapshot') assert.equal(message.resumeToken, undefined);
+    }
+  }
+  const extra = await (await setup(t)).client();
+  await extra.fail('join', { code: welcome.code.toLowerCase(), name: 'Unknown' }, 'not_found');
+});
+
+test('descriptor budget keeps outbound welcomes/snapshots under 16KiB even with maximal UTF-8 names', async t => {
+  const { client } = await setup(t);
+  const host = await client();
+  const welcome = await host.request('create', { name: '界'.repeat(80) }, 'welcome');
+  const descriptor = {
+    ...catalog, title: '界'.repeat(300), year: '界'.repeat(100), voiceTitle: '界'.repeat(160),
+    folderTitles: Array.from({ length: 16 }, () => '界'.repeat(160)),
+    pageURL: `https://example.test/${'界'.repeat(1400)}`,
+  };
+  while (Buffer.byteLength(JSON.stringify(descriptor)) + 3 <= 14 * 1024) descriptor.pageURL += '界';
+  assert.equal(validateDescriptor(descriptor), true);
+  const media = await host.request('media', { descriptor });
+  const guest = await client();
+  await guest.request('join', { code: welcome.code, name: '界'.repeat(80) }, 'welcome');
+  for (const peer of [host, guest]) {
+    for (const message of peer.messages) assert.ok(Buffer.byteLength(JSON.stringify(message)) <= 16384);
+  }
+  const oversized = { ...descriptor, pageURL: descriptor.pageURL + '界'.repeat(100) };
+  assert.ok(Buffer.byteLength(JSON.stringify({ v: 1, type: 'media', descriptor: oversized })) < 16384);
+  await host.fail('media', { descriptor: oversized }, 'bad_message');
+  const snapshot = host.messages.filter(m => m.type === 'snapshot').at(-1);
+  assert.equal(snapshot.epoch, media.epoch, 'oversized descriptor must not mutate the room');
+});
+
+test('only host selects media or closes; media resets epoch/readiness/rate/timeline', async t => {
+  const { host, guest, state } = await prepared(t);
+  await guest.fail('media', { descriptor: local }, 'forbidden');
+  await guest.fail('close', {}, 'forbidden');
+  const speed = await guest.control(state, 'rate', { rate: 1.5 });
+  const replaced = await host.request('media', { descriptor: local });
+  assert.equal(replaced.epoch, state.epoch + 1);
+  assert.ok(replaced.barrier > state.barrier);
+  assert.ok(replaced.state.revision > speed.state.revision);
+  assert.deepEqual(replaced.media, local);
+  assert.equal(replaced.state.position, 0);
+  assert.equal(replaced.state.rate, 1);
+  assert.equal(replaced.state.reason, 'media');
+  assert.ok(replaced.peers.every(p => !p.ready && !p.buffering && p.duration === undefined));
+  const closed = await host.request('close', {}, 'closed');
+  assert.equal(closed.reason, 'host_closed');
+  assert.equal((await guest.wait('closed')).reason, 'host_closed');
+  assert.equal((await host.closed).code, 1000);
+});
+
+test('v2: host media null removes media, bumps epoch/barrier, resets ready and pauses at 0; guest forbidden', async t => {
+  const { host, guest, state } = await prepared(t);
+  const playing = await guest.control(state, 'play');
+  await guest.fail('media', { descriptor: null }, 'forbidden');
+  const cleared = await host.request('media', { descriptor: null });
+  assert.equal(cleared.media, null);
+  assert.equal(cleared.epoch, playing.epoch + 1);
+  assert.ok(cleared.barrier > playing.barrier);
+  assert.ok(cleared.state.revision > playing.state.revision);
+  assert.equal(cleared.state.paused, true);
+  assert.equal(cleared.state.position, 0);
+  assert.equal(cleared.state.rate, 1);
+  assert.equal(cleared.state.reason, 'media');
+  assert.ok(cleared.peers.every(p => !p.ready && !p.buffering && p.duration === undefined));
+  const seen = await guest.wait('snapshot', m => m.epoch === cleared.epoch);
+  assert.equal(seen.media, null);
+  await guest.fail('ready', { epoch: cleared.epoch, barrier: cleared.barrier, ready: true, buffering: false }, 'not_ready');
+  await guest.fail('control', { epoch: cleared.epoch, revision: cleared.state.revision, action: 'play' }, 'not_ready');
+  await host.fail('media', { descriptor: undefined }, 'bad_message');
+  const again = await host.request('media', { descriptor: catalog });
+  assert.equal(again.epoch, cleared.epoch + 1);
+  assert.deepEqual(again.media, catalog);
+});
+
+test('both control scheduled play/rate, immediate pause and paused seek; play/pause ignore local currentTime', async t => {
+  const { host, guest, state } = await prepared(t);
+  let s = await guest.control(state, 'play');
+  assertScheduled(s);
+  assert.equal(s.state.position, 0);
+  s = await host.control(s, 'rate', { rate: 1.5 });
+  assertScheduled(s);
+  assert.equal(s.state.rate, 1.5);
+  s = await guest.control(s, 'pause');
+  assert.equal(s.state.paused, true);
+  assert.ok(s.state.at <= s.serverTime);
+  const position = s.state.position;
+  s = await host.control(s, 'play');
+  assert.equal(s.state.position, position);
+  s = await guest.control(s, 'pause');
+  s = await guest.control(s, 'seek', { position: 52.5 });
+  assert.equal(s.state.position, 52.5);
+  assert.equal(s.state.paused, true);
+  s = await host.ready(s);
+  s = await guest.ready(s);
+  assert.equal(s.state.paused, true, 'seek while explicitly paused must not autoplay');
+  s = await host.control(s, 'rate', { rate: 2 });
+  assert.equal(s.state.at <= s.serverTime, true);
+  assert.equal(s.state.paused, true);
+  s = await host.control(s, 'play');
+  assert.equal(s.state.position, 52.5);
+  assertScheduled(s);
+});
+
+test('playing seek holds target until both acknowledge newest barrier; old ready never releases it', async t => {
+  const { host, guest, state } = await prepared(t);
+  let s = await host.control(state, 'play');
+  const first = await guest.control(s, 'seek', { position: 30 });
+  s = await host.ready(first);
+  const second = await host.control(s, 'seek', { position: 70 });
+  assert.ok(second.barrier > first.barrier);
+  assert.equal(second.state.paused, true);
+  assert.equal(second.state.position, 70);
+  await guest.fail('ready', { epoch: first.epoch, barrier: first.barrier, ready: true, buffering: false, duration: 120 }, 'stale');
+  s = await guest.ready(second);
+  assert.equal(s.state.paused, true);
+  assert.equal(s.peers.find(p => p.isHost).ready, false);
+  s = await host.ready(s);
+  assert.equal(s.state.position, 70);
+  assertScheduled(s);
+});
+
+test('stale revisions rejected except safe pause; stale epoch always rejected', async t => {
+  const { host, guest, state } = await prepared(t);
+  let s = await host.control(state, 'play');
+  for (const action of ['play', 'seek', 'rate']) {
+    const fields = { epoch: s.epoch, revision: state.state.revision, action, ...(action === 'seek' ? { position: 4 } : {}), ...(action === 'rate' ? { rate: 1.25 } : {}) };
+    const mark = guest.messages.length;
+    await guest.fail('control', fields, 'stale');
+    const fresh = await guest.wait('snapshot', () => true, mark);
+    assert.equal(fresh.state.revision, s.state.revision);
+  }
+  s = await guest.request('control', { epoch: s.epoch, revision: 0, action: 'pause' });
+  assert.equal(s.state.paused, true);
+  const newMedia = await host.request('media', { descriptor: local });
+  await guest.fail('control', { epoch: s.epoch, revision: 0, action: 'pause' }, 'stale');
+  await guest.fail('ready', { epoch: s.epoch, barrier: newMedia.barrier, ready: true, buffering: false }, 'stale');
+});
+
+test('buffering creates a barrier, pauses both and resumes only once both newly ready', async t => {
+  const { host, guest, state } = await prepared(t);
+  const playing = await host.control(state, 'play');
+  let s = await guest.ready(playing, { ready: false, buffering: true });
+  assert.equal(s.state.paused, true);
+  assert.equal(s.state.reason, 'buffering');
+  assert.equal(s.barrier, playing.barrier + 1);
+  assert.ok(s.peers.every(p => !p.ready));
+  const barrier = s.barrier;
+  s = await guest.ready(s, { ready: false, buffering: true });
+  assert.equal(s.barrier, barrier, 'repeated buffering does not create a barrier storm');
+  await host.fail('ready', { epoch: playing.epoch, barrier: playing.barrier, ready: true, buffering: false }, 'stale');
+  s = await host.ready(s);
+  assert.equal(s.state.paused, true);
+  const position = s.state.position;
+  s = await guest.ready(s);
+  assertScheduled(s);
+  assert.equal(s.state.position, position);
+});
+
+test('explicit pause cancels pending buffering and seek autoplay', async t => {
+  const { host, guest, state } = await prepared(t);
+  let s = await host.control(state, 'play');
+  s = await guest.ready(s, { ready: false, buffering: true });
+  s = await host.control(s, 'pause');
+  s = await host.ready(s);
+  s = await guest.ready(s);
+  assert.equal(s.state.paused, true);
+  s = await host.control(s, 'play');
+  s = await guest.control(s, 'seek', { position: 5 });
+  s = await host.control(s, 'pause');
+  s = await host.ready(s);
+  s = await guest.ready(s);
+  assert.equal(s.state.paused, true);
+});
+
+test('play needs media, two connected participants and readiness', async t => {
+  const { host, guest, joined } = await pair(t);
+  await host.fail('control', { epoch: joined.epoch, revision: joined.state.revision, action: 'play' }, 'not_ready');
+  let s = await host.request('media', { descriptor: catalog });
+  await host.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'play' }, 'not_ready');
+  s = await host.ready(s);
+  await host.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'play' }, 'not_ready');
+  const mark = host.messages.length;
+  await guest.request('leave', {}, 'closed');
+  s = await host.wait('snapshot', m => m.peers.length === 1, mark);
+  s = await host.ready(s);
+  await host.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'play' }, 'not_ready');
+});
+
+test('catalog duration mismatch cannot be erased by omitted duration; seek bounded by common duration', async t => {
+  const { host, guest } = await pair(t);
+  let s = await host.request('media', { descriptor: catalog });
+  s = await host.ready(s, { duration: 120 });
+  await guest.fail('ready', { epoch: s.epoch, barrier: s.barrier, ready: true, buffering: false, duration: 123 }, 'mismatch');
+  await guest.fail('ready', { epoch: s.epoch, barrier: s.barrier, ready: true, buffering: false }, 'mismatch');
+  await host.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'play' }, 'not_ready');
+  s = await guest.ready(s, { duration: 121.5 });
+  assert.equal(s.peers.find(p => !p.isHost).ready, true);
+  await guest.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'seek', position: 120.01 }, 'bad_message');
+  s = await host.control(s, 'seek', { position: 120 });
+  assert.equal(s.state.position, 120);
+});
+
+test('local readiness requires matching durations within 0.5 seconds', async t => {
+  const { host, guest } = await pair(t);
+  let s = await host.request('media', { descriptor: local });
+  await host.fail('ready', { epoch: s.epoch, barrier: s.barrier, ready: true, buffering: false }, 'mismatch');
+  s = await host.ready(s, { duration: 120.5 });
+  await guest.fail('ready', { epoch: s.epoch, barrier: s.barrier, ready: true, buffering: false, duration: 119.49 }, 'mismatch');
+  s = await guest.ready(s, { duration: 119.5 });
+  s = await host.control(s, 'play');
+  assertScheduled(s);
+});
+
+test('ping clock and periodic playing/paused snapshots do not create revisions', async t => {
+  const { host, state } = await prepared(t, { maintenanceMs: 5, playingSnapshotMs: 20, pausedSnapshotMs: 40 });
+  const before = Date.now();
+  const pong = await host.request('ping', { t0: 42.25 }, 'pong');
+  assert.equal(pong.t0, 42.25);
+  assert.ok(pong.serverTime >= before - 5 && pong.serverTime <= Date.now() + 5);
+  let mark = host.messages.length;
+  const paused = await host.wait('snapshot', () => true, mark);
+  assert.equal(paused.state.revision, state.state.revision);
+  const playing = await host.control(state, 'play');
+  mark = host.messages.length;
+  const repeated = await host.wait('snapshot', () => true, mark);
+  assert.equal(repeated.state.revision, playing.state.revision);
+  assert.deepEqual(repeated.state, playing.state);
+  assert.ok(repeated.serverTime > playing.serverTime);
+});
+
+test('pause freezes an advancing timeline rather than seeking to supplied client time', async t => {
+  const { host, state } = await prepared(t, { startDelayMs: 0 });
+  const playing = await host.control(state, 'play');
+  await delay(25);
+  const paused = await host.control(playing, 'pause');
+  assert.ok(paused.state.position > 0);
+  assert.ok(Math.abs(paused.state.position - (paused.state.at - playing.state.at) / 1000) < 0.01);
+  await host.fail('control', { epoch: paused.epoch, revision: paused.state.revision, action: 'play', position: 99 }, 'bad_message');
+});

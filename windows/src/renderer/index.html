@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: http: rezka-media:; connect-src 'none'; media-src rezka-media:; base-uri 'none'; form-action 'none'"
+    />
+    <title>Rezkaload</title>
+    <link rel="stylesheet" href="app.css" />
+    <link rel="stylesheet" href="watch.css" />
+  </head>
+  <body>
+    <header>
+      <form id="search">
+        <label for="query">Ссылка или название</label
+        ><input
+          id="query"
+          type="search"
+          autocomplete="off"
+          placeholder="Название фильма или ссылка на видео"
+        /><button type="submit" id="find">Найти</button>
+      </form>
+      <button id="open-local">Открыть видео…</button
+      ><button id="watch-open">Смотреть вместе</button
+      ><span id="watch-presence" class="watch-presence-text" role="status" hidden></span
+      ><button id="settings-open">Настройки</button>
+    </header>
+    <p id="error" role="alert" hidden></p>
+    <section id="watch-offer" aria-label="Предложение посмотреть вместе" hidden>
+      <img id="offer-poster" alt="" hidden />
+      <div class="offer-text">
+        <h2 id="offer-title"></h2>
+        <p id="offer-meta" class="muted"></p>
+        <p id="offer-error" role="alert" hidden></p>
+      </div>
+      <div class="offer-actions">
+        <button id="offer-accept" class="primary">Подключиться</button
+        ><button id="offer-dismiss">Не сейчас</button>
+      </div>
+    </section>
+    <main>
+      <section id="library">
+        <div class="section-title">
+          <h1>Загрузки</h1>
+          <span id="counts"></span>
+        </div>
+        <div class="toolbar">
+          <label
+            >Показать
+            <select id="mode">
+              <option value="active">Очередь</option>
+              <option value="history">История</option>
+              <option value="all">Все записи</option>
+            </select></label
+          ><input
+            type="search"
+            id="filter"
+            aria-label="Фильтр записей"
+            placeholder="Поиск в загрузках"
+          /><label
+            >Просмотрено
+            <select id="watched-filter">
+              <option value="all">Все</option>
+              <option value="yes">Да</option>
+              <option value="no">Нет</option>
+            </select></label
+          ><label
+            >Группировать
+            <select id="group">
+              <option value="none">Не группировать</option>
+              <option value="title">По названию</option>
+              <option value="date">По дате</option>
+            </select></label
+          >
+        </div>
+        <div class="toolbar">
+          <label><input type="checkbox" id="select-all" /> Выбрать все</label
+          ><button data-multi="pause">Пауза</button
+          ><button data-multi="resume">Продолжить</button
+          ><button data-multi="stop">Остановить</button
+          ><button data-multi="watched">Просмотрено</button
+          ><button id="remove">Удалить</button
+          ><button id="clear-history">Очистить историю</button>
+        </div>
+        <div id="items"></div>
+      </section>
+      <aside id="detail" hidden>
+        <div class="section-title">
+          <h2 id="detail-heading">Результаты</h2>
+          <button id="close-detail" aria-label="Закрыть карточку">
+            Закрыть
+          </button>
+        </div>
+        <div id="detail-body"></div>
+      </aside>
+    </main>
+    <footer id="cache" aria-live="polite"></footer>
+    <dialog id="settings">
+      <form method="dialog">
+        <div class="section-title">
+          <h2>Настройки</h2>
+          <button aria-label="Закрыть настройки">Закрыть</button>
+        </div>
+      </form>
+      <form id="settings-form">
+        <label>Папка загрузок <span id="directory"></span></label
+        ><button type="button" id="directory-choose">Выбрать папку…</button
+        ><label
+          >Параллельные видео
+          <input
+            name="concurrentDownloads"
+            type="number"
+            min="1"
+            max="4"
+            required /></label
+        ><label
+          >Потоки на видео
+          <input
+            name="parallelism"
+            type="number"
+            min="1"
+            max="16"
+            required /></label
+        ><label
+          >Формат
+          <select name="format">
+            <option value="mp4">MP4</option>
+            <option value="ts">TS</option>
+          </select></label
+        ><label
+          ><input name="seriesFolders" type="checkbox" /> Серии по папкам</label
+        ><label
+          ><input name="subtitles" type="checkbox" /> Сохранять субтитры рядом с
+          видео</label
+        ><label
+          ><input name="notifications" type="checkbox" /> Уведомлять о
+          завершении загрузки</label
+        ><label
+          ><input name="autoUpdates" type="checkbox" /> Автоматически проверять
+          обновления</label
+        >
+        <p id="settings-error" role="alert"></p>
+        <button type="submit">Сохранить</button>
+      </form>
+      <hr />
+      <h3>Обновления</h3>
+      <p id="update-state"></p>
+      <div class="toolbar">
+        <button id="update-releases">Страница загрузок</button
+        ><button id="update-check">Проверить обновления</button
+        ><button id="update-download" hidden>Скачать обновление</button
+        ><button id="update-install" hidden>Установить и перезапустить</button>
+      </div>
+    </dialog>
+    <dialog id="batch">
+      <form method="dialog">
+        <div class="section-title">
+          <h2>Несколько серий</h2>
+          <button>Закрыть</button>
+        </div>
+      </form>
+      <div id="batch-body"></div>
+      <p id="batch-error" role="alert"></p>
+      <button id="batch-save">Скачать выбранные</button>
+    </dialog>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

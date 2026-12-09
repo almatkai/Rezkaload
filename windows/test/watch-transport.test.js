@@ -1,0 +1,113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { WatchTransport } from '../src/player/watch-transport.js';
+
+class Video extends EventTarget {
+  constructor() { super(); this.position = 0; this.duration = 120; this.readyState = 4; this.paused = true; this.seeking = false; this.playbackRate = 1; this.error = null; this.seeks = 0; }
+  get currentTime() { return this.position; }
+  set currentTime(value) { this.position = value; this.seeking = true; this.seeks++; this.dispatchEvent(new Event('seeking')); }
+  finishSeek() { this.seeking = false; this.readyState = 4; this.dispatchEvent(new Event('seeked')); }
+  play() { this.paused = false; this.dispatchEvent(new Event('play')); return Promise.resolve(); }
+  pause() { if (!this.paused) { this.paused = true; this.dispatchEvent(new Event('pause')); } }
+}
+const snapshot = overrides => ({ status: 'connected', bound: true, code: '0123456789AB', epoch: 1, barrier: 1, participantId: 'self', clockOffset: 0,
+  media: { kind: 'catalog', title: 'Test' }, peers: [], state: { paused: true, position: 0, rate: 1, at: 1000, revision: 1, reason: 'media' }, ...overrides });
+function setup(t) {
+  const video = new Video(), controls = [], readiness = [], errors = [], statuses = [];
+  let now = 1000;
+  const transport = new WatchTransport({ video, interval: 0, now: () => now,
+    api: { watchControl: async value => controls.push(value), watchReady: async value => readiness.push(value) },
+    onError: e => errors.push(e), onStatus: s => statuses.push(s) });
+  t.after(() => transport.dispose());
+  return { transport, video, controls, readiness, errors, statuses, clock: value => { now = value; } };
+}
+test('watch transport solo buttons/slider/rate retain local behaviour without any room command', async t => {
+  const { transport, video, controls } = setup(t);
+  await transport.toggle(); assert.equal(video.paused, false);
+  await transport.toggle(); assert.equal(video.paused, true);
+  await transport.dispatch({ action: 'seek', position: 42 }); assert.equal(video.currentTime, 42);
+  await transport.dispatch({ action: 'rate', rate: 1.5 }); assert.equal(video.playbackRate, 1.5);
+  assert.deepEqual(controls, []);
+});
+test('watch remote paused seek remains tagged across async events and never echoes user intent', async t => {
+  const { transport, video, controls, readiness } = setup(t);
+  const s = snapshot({ state: { ...snapshot().state, position: 20 } });
+  transport.update(s);
+  assert.equal(video.currentTime, 20);
+  assert.deepEqual({ ...transport.applyingRemote }, { generation: 1, epoch: 1, revision: 1, barrier: 1, seeking: true, starting: false });
+  assert.equal(readiness.at(-1).ready, false);
+  video.dispatchEvent(new Event('waiting')); video.finishSeek();
+  assert.equal(readiness.at(-1).ready, true);
+  assert.deepEqual(controls, []);
+  const seeks = video.seeks;
+  transport.update({ ...s, peers: [{ id: 'guest', ready: true, duration: 120 }] });
+  assert.equal(video.seeks, seeks, 'peer-only snapshot does not create a command');
+  transport.update({ ...s, state: { ...s.state, revision: 0, position: 60 } });
+  assert.equal(video.currentTime, 20, 'a late playerInit cannot roll back the latest revision');
+  await transport.toggle();
+  await transport.dispatch({ action: 'seek', position: 30 });
+  await transport.dispatch({ action: 'rate', rate: 1.25 });
+  assert.deepEqual(controls, [{ action: 'play', epoch: 1, revision: 1 }, { action: 'seek', position: 30, epoch: 1, revision: 1 }, { action: 'rate', rate: 1.25, epoch: 1, revision: 1 }]);
+});
+test('watch scheduled start, real buffering and recovery use barrier readiness, not pause intent', async t => {
+  const { transport, video, clock, controls, readiness } = setup(t);
+  const s = snapshot({ state: { ...snapshot().state, paused: false, at: 1400 } });
+  transport.update(s); assert.equal(video.paused, true);
+  clock(1399); transport.tick(); assert.equal(video.paused, true);
+  clock(1400); transport.tick(); await Promise.resolve(); assert.equal(video.paused, false);
+  video.dispatchEvent(new Event('waiting'));
+  assert.equal(readiness.at(-1).buffering, true);
+  transport.update(snapshot({ barrier: 2, state: { ...s.state, paused: true, revision: 2, reason: 'buffering' } }));
+  assert.equal(video.paused, true);
+  assert.equal(readiness.at(-1).ready, false, 'server barrier does not clear a local stall');
+  video.dispatchEvent(new Event('canplay'));
+  assert.equal(readiness.at(-1).ready, true);
+  assert.equal(readiness.at(-1).barrier, 2);
+  assert.deepEqual(controls, []);
+});
+test('watch soft correction is relative to shared rate and restores after a short correction', async t => {
+  const { transport, video, clock } = setup(t);
+  video.position = 9.6;
+  const s = snapshot({ state: { ...snapshot().state, paused: false, position: 10, rate: 1.5, at: 1000 } });
+  transport.update(s); await Promise.resolve();
+  assert.equal(video.playbackRate, 1.545);
+  clock(3000); video.position = 12.6; transport.tick();
+  assert.equal(video.playbackRate, 1.5);
+  video.position = 13; transport.tick(); assert.equal(video.playbackRate, 1.5);
+});
+test('watch disconnect and player unbinding pause locally; a stale play promise cannot restart video', async t => {
+  const { transport, video, controls, statuses } = setup(t);
+  let complete;
+  video.play = () => { video.paused = false; return new Promise(resolve => { complete = resolve; }); };
+  transport.update(snapshot({ state: { ...snapshot().state, paused: false, at: 1000 } }));
+  transport.update(snapshot({ status: 'reconnecting' }));
+  assert.equal(video.paused, true);
+  video.paused = false; complete(); await Promise.resolve();
+  assert.equal(video.paused, true);
+  assert.match(statuses.at(-1), /Связь потеряна/);
+  await assert.rejects(transport.toggle(), /Нет готового видео/);
+  transport.update(snapshot({ bound: false }));
+  assert.equal(video.paused, true);
+  assert.deepEqual(controls, []);
+});
+test('watch buffering during an asynchronous scheduled start is reported, not hidden as remote apply', t => {
+  const { transport, video, readiness, controls } = setup(t);
+  video.play = () => { video.paused = false; return new Promise(() => {}); };
+  transport.update(snapshot({ state: { ...snapshot().state, paused: false, at: 1000 } }));
+  assert.equal(transport.applyingRemote.starting, true);
+  video.readyState = 2;
+  video.dispatchEvent(new Event('waiting'));
+  assert.equal(readiness.at(-1).buffering, true);
+  assert.equal(readiness.at(-1).ready, false);
+  assert.deepEqual(controls, []);
+});
+test('watch source errors and catalog duration mismatch remain not-ready; disposal removes callbacks', t => {
+  const { transport, video, readiness } = setup(t);
+  transport.update(snapshot({ peers: [{ id: 'guest', duration: 124 }] }));
+  assert.equal(readiness.at(-1).ready, false);
+  transport.update(snapshot());
+  transport.failed(); assert.equal(readiness.at(-1).ready, false);
+  const count = readiness.length;
+  transport.dispose(); video.dispatchEvent(new Event('canplay'));
+  assert.equal(readiness.length, count);
+});

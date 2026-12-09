@@ -1,0 +1,59 @@
+name: Windows installer
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'windows/**'
+      - 'watch-server/**'
+      - 'shared/**'
+      - 'Tests/RezkaloadCoreTests/Fixtures/**'
+      - '.github/workflows/windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      REZKALOAD_LAUNCH_TIMEOUT: '120000'
+      ELECTRON_ENABLE_LOGGING: '1'
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            windows/package-lock.json
+            watch-server/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Install and test room server (used by watch integration tests)
+        working-directory: watch-server
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+      - run: npm run check
+      - run: npm test
+      - run: npm run smoke
+        env:
+          DEBUG: pw:browser*
+      - run: npm run test:playback
+      - run: npm run test:online
+      - name: Build review installer without publishing
+        run: npm run dist:win
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rezkaload-Windows-review
+          path: |
+            windows/release/*.exe
+            windows/release/*.sha256
+          if-no-files-found: error
+          retention-days: 14

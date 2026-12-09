@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import SwiftUI
 
 /// The in-app player window: a video surface with the system controls and
@@ -6,6 +7,7 @@ import SwiftUI
 /// Supports streaming directly from the app as well as playing downloaded local files.
 struct PlayerView: View {
     @ObservedObject var player: PlayerViewModel
+    @ObservedObject var watch: WatchTogetherController
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -18,7 +20,7 @@ struct PlayerView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if player.hasVideo || player.isRefreshingSource || player.playbackError != nil {
                 ZStack {
-                    if player.hasVideo { PlayerStage(player: player) }
+                    if player.hasVideo { PlayerStage(player: player, watch: watch) }
                     else { Color.black }
                     if player.isRefreshingSource {
                         VStack(spacing: 12) {
@@ -38,7 +40,8 @@ struct PlayerView: View {
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 24)
                             Button("Повторить") {
-                                player.retry()
+                                if watch.isActive { watch.retryMedia() }
+                                else { player.retry() }
                             }
                             .buttonStyle(.borderedProminent)
                         }
@@ -55,6 +58,10 @@ struct PlayerView: View {
             }
         }
         .frame(minWidth: 640, minHeight: 360)
+        .toolbar {
+            Button { watch.showsSheet = true } label: { Label("Смотреть вместе", systemImage: "person.2") }
+        }
+        .sheet(isPresented: $watch.showsSheet) { WatchTogetherView(watch: watch) }
         .navigationTitle(player.title)
         .onAppear {
             player.showWindow = {
@@ -70,11 +77,12 @@ struct PlayerView: View {
 /// system PIP button used to be; it shows while the pointer moves over the video.
 private struct PlayerStage: View {
     @ObservedObject var player: PlayerViewModel
+    @ObservedObject var watch: WatchTogetherController
     @State private var showsButton = false
     @State private var hideButton: Task<Void, Never>?
 
     var body: some View {
-        PlayerSurface(player: player.player, subtitles: player.subtitles)
+        PlayerSurface(player: player.player, subtitles: player.subtitles, watch: watch)
             .overlay(alignment: .topLeading) {
                 Button { player.enterFloating() } label: {
                     Image(systemName: "pip.enter")
@@ -113,10 +121,12 @@ private struct PlayerStage: View {
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
     var subtitles: SubtitleController?
+    var watch: WatchTogetherController?
 
     @MainActor final class Coordinator {
         let pinch = PinchToFullScreen()
         var menu: SubtitleMenu?
+        var roomMenu: WatchGearMenu?
         var overlay: SubtitleOverlayView?
     }
 
@@ -125,21 +135,28 @@ struct PlayerSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> AVPlayerView {
         let view = PlayerSurfaceView()
         view.player = player
+
         // The default/inline controls add a full-frame dimming scrim on macOS 26.
         // Floating controls keep their own background without darkening the movie.
         view.controlsStyle = .floating
         view.videoGravity = .resizeAspect
         view.allowsPictureInPicturePlayback = false
         context.coordinator.pinch.attach(to: view)
+        if let watch { context.coordinator.roomMenu = WatchGearMenu(watch: watch, view: view) }
         if let subtitles { addSubtitles(subtitles, to: view, context.coordinator) }
         return view
     }
 
-    func updateNSView(_ nsView: AVPlayerView, context: Context) {}
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if nsView.controlsStyle != .floating { nsView.controlsStyle = .floating }
+        context.coordinator.roomMenu?.refresh()
+    }
 
     /// Between the picture and AVKit's panel, so the panel stays clickable.
     private func addSubtitles(_ subtitles: SubtitleController, to view: AVPlayerView, _ coordinator: Coordinator) {
-        coordinator.menu = SubtitleMenu(controller: subtitles) { [weak view] in view?.actionPopUpButtonMenu = $0 }
+        coordinator.menu = SubtitleMenu(controller: subtitles) { [weak view, weak room = coordinator.roomMenu] menu in
+            if let room { room.subtitles = menu; room.refresh() } else { view?.actionPopUpButtonMenu = menu }
+        }
         guard let container = view.contentOverlayView else { return }
         let overlay = SubtitleOverlayView(controller: subtitles, draggable: true, minimumFont: 15)
         overlay.frame = container.bounds
@@ -212,4 +229,45 @@ final class PinchToFullScreen {
             window.toggleFullScreen(nil)
         }
     }
+}
+
+@MainActor
+final class WatchGearMenu: NSObject {
+    let watch: WatchTogetherController
+    weak var view: AVPlayerView?
+    private var signature: String?
+    private var changes: AnyCancellable?
+    var subtitles: NSMenu? { didSet { signature = nil } }
+    init(watch: WatchTogetherController, view: AVPlayerView) {
+        self.watch = watch; self.view = view; super.init(); refresh()
+        // The representable's reference inputs stay identical across room updates.
+        // Subscribe directly rather than depending on SwiftUI to updateNSView.
+        changes = watch.objectWillChange.merge(with: watch.player.objectWillChange)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+    }
+    func refresh() {
+        let next = "\(watch.partnerStatus)|\(watch.currentIsShared)|\(watch.isHost)|\(watch.connected)|\(watch.player.hasVideo)"
+        guard signature != next else { return }
+        signature = next
+        let menu = (subtitles?.copy() as? NSMenu) ?? NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(.separator())
+        for title in ["Смотреть вместе", watch.partnerStatus] {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.isEnabled = false; menu.addItem(item)
+        }
+        if !watch.currentIsShared {
+            add("Показать этот фильм " + (watch.partnerName ?? "собеседнику"), #selector(share), to: menu, enabled: watch.isHost && watch.connected && watch.player.hasVideo)
+        }
+        if watch.currentIsShared { add("Смотреть одному", #selector(alone), to: menu, enabled: watch.isHost) }
+        add("Настройки совместного просмотра…", #selector(settings), to: menu)
+        view?.actionPopUpButtonMenu = menu
+    }
+    private func add(_ title: String, _ action: Selector, to menu: NSMenu, enabled: Bool = true) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self; item.isEnabled = enabled; menu.addItem(item)
+    }
+    @objc private func share() { watch.shareCurrent() }
+    @objc private func alone() { watch.watchAlone() }
+    @objc private func settings() { watch.showsSheet = true }
 }

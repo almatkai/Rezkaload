@@ -1,0 +1,364 @@
+:root {
+  font-family: "Segoe UI", sans-serif;
+  color-scheme: dark;
+  color: #eee;
+  background: #000;
+  font-size: 13px;
+  --panel: #242424;
+  --line: #4a4a4a;
+  --muted: #b4b4b4;
+  --error: #ffb4ab;
+  --fg: #f2f2f2;
+  --overlay: rgba(28, 28, 28, 0.86);
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  height: 100vh;
+  overflow: hidden;
+  background: #000;
+}
+#stage {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+}
+body.idle #stage {
+  cursor: none;
+}
+video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+#subtitle {
+  position: absolute;
+  left: 50%;
+  top: 85%;
+  transform: translate(-50%, -50%);
+  white-space: pre-line;
+  text-align: center;
+  font-size: clamp(17px, 2.8vw, 32px);
+  font-weight: 600;
+  line-height: 1.4;
+  text-shadow:
+    0 2px 3px #000,
+    2px 0 3px #000,
+    -2px 0 3px #000;
+  background: #0008;
+  padding: 3px 9px;
+  border-radius: 3px;
+  max-width: 90%;
+  width: max-content;
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+  transition: top 0.18s ease;
+}
+#subtitle.dragging {
+  transition: none;
+}
+#subtitle:empty {
+  display: none;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+[hidden] {
+  display: none !important;
+}
+
+/* Floating control panel, AVKit-like: icons only, two rows. */
+#controls {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  width: min(600px, calc(100% - 32px));
+  padding: 6px 14px 10px;
+  background: var(--overlay);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  color: var(--fg);
+  transition: opacity 0.2s ease;
+  z-index: 2;
+}
+body.idle #controls {
+  opacity: 0;
+  pointer-events: none;
+}
+.bar {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 8px;
+}
+.group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+.group.middle {
+  gap: 10px;
+}
+.group.end {
+  justify-content: flex-end;
+}
+button.icon {
+  width: 34px;
+  height: 34px;
+  padding: 5px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  flex: none;
+}
+button.icon:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+button.icon:active {
+  background: rgba(255, 255, 255, 0.16);
+}
+button.icon svg {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  overflow: visible;
+}
+button.icon svg .solid {
+  fill: currentColor;
+}
+button.icon svg text {
+  fill: currentColor;
+  stroke: none;
+  font: 600 7px "Segoe UI", sans-serif;
+  text-anchor: middle;
+}
+button.icon.play {
+  width: 44px;
+  height: 44px;
+}
+button.icon.play svg {
+  width: 30px;
+  height: 30px;
+}
+#gear[aria-expanded="true"] {
+  background: rgba(255, 255, 255, 0.16);
+}
+#toggle:not(.playing) .when-playing,
+#toggle.playing .when-paused,
+#mute:not(.muted) .when-muted,
+#mute.muted .when-sound,
+#fullscreen:not(.full) .when-full,
+#fullscreen.full .when-window {
+  display: none;
+}
+input[type="range"] {
+  accent-color: var(--fg);
+  margin: 0;
+  height: 16px;
+  cursor: pointer;
+}
+#volume {
+  width: 76px;
+  min-width: 40px;
+}
+.timeline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 2px 0;
+}
+#seek {
+  flex: 1;
+  min-width: 60px;
+}
+.timeline output {
+  font-size: 12px;
+  color: #d6d6d6;
+  font-variant-numeric: tabular-nums;
+  min-width: 38px;
+}
+#current {
+  text-align: right;
+}
+
+/* Gear popover. */
+#menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  width: 300px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 136px);
+  overflow: auto;
+  padding: 6px 0;
+  background: #262626;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  color: #eee;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+.menu-section {
+  padding: 4px 0;
+}
+.menu-section + .menu-section {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.menu-section h3 {
+  margin: 4px 14px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 14px;
+  min-height: 30px;
+}
+.menu-row select,
+.menu-row input {
+  width: 128px;
+  padding: 4px 8px;
+  background: #333;
+  border: 1px solid #555;
+  border-radius: 6px;
+  color: #fff;
+}
+.menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 6px 14px;
+  border: 0;
+  background: transparent;
+  color: #eee;
+}
+.menu-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+.menu-hint {
+  margin: 4px 14px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+/* Overlays on the picture. */
+#resume {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 32px);
+  padding: 10px 12px;
+  background: var(--overlay);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  z-index: 3;
+}
+#resume button,
+.watch-dialog button,
+.watch-dialog input {
+  padding: 6px 12px;
+  background: #333;
+  border: 1px solid #555;
+  border-radius: 6px;
+  color: #fff;
+}
+#resume button:hover,
+.watch-dialog button:hover {
+  background: #404040;
+}
+.watch-dialog button.primary {
+  background: var(--fg);
+  border-color: var(--fg);
+  color: #111;
+}
+#watch-status {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--overlay);
+  font-size: 12px;
+  color: #e6e6e6;
+  transition: opacity 0.2s ease;
+  z-index: 2;
+}
+#watch-status.faded {
+  opacity: 0;
+}
+#error {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  margin: 0;
+  padding: 12px;
+  color: var(--error);
+  background: #222e;
+  overflow-wrap: anywhere;
+  z-index: 3;
+}
+
+/* Mini player: the same panel, condensed. */
+body.mini #controls {
+  width: calc(100% - 12px);
+  bottom: 6px;
+  padding: 2px 6px 6px;
+  border-radius: 10px;
+}
+body.mini #volume,
+body.mini #back,
+body.mini #forward,
+body.mini #fullscreen {
+  display: none;
+}
+body.mini button.icon.play {
+  width: 36px;
+  height: 36px;
+}
+body.mini button.icon.play svg {
+  width: 24px;
+  height: 24px;
+}
+body.mini #menu {
+  max-height: calc(100vh - 100px);
+}

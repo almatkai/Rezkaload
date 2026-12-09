@@ -12,21 +12,24 @@ struct RezkaloadApp: App {
     @StateObject private var directoryVM = DirectoryViewModel()
     @StateObject private var downloadVM: DownloadViewModel
     @StateObject private var player: PlayerViewModel
+    @StateObject private var watch: WatchTogetherController
     @StateObject private var updates: AppUpdater
 
     init() {
         let downloads = DownloadViewModel()
         _downloadVM = StateObject(wrappedValue: downloads)
-        _player = StateObject(wrappedValue: PlayerViewModel(downloadVM: downloads))
+        let playback = PlayerViewModel(downloadVM: downloads)
+        _player = StateObject(wrappedValue: playback)
+        _watch = StateObject(wrappedValue: WatchTogetherController(player: playback))
         _updates = StateObject(wrappedValue: AppUpdater(downloads: downloads))
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView(directoryVM: directoryVM, downloadVM: downloadVM, player: player)
+            ContentView(directoryVM: directoryVM, downloadVM: downloadVM, player: player, watch: watch)
         }
         .commands {
-            LocalVideoCommands(player: player)
+            LocalVideoCommands(player: player, watch: watch)
             CommandGroup(after: .appInfo) {
                 Button("Проверить обновления…") { updates.checkForUpdates() }
                     .disabled(!updates.canCheckForUpdates)
@@ -39,7 +42,7 @@ struct RezkaloadApp: App {
             DownloadSettingsView(directoryVM: directoryVM, downloadVM: downloadVM)
         }
         Window("Плеер", id: "player") {
-            PlayerView(player: player)
+            PlayerView(player: player, watch: watch)
         }
         .defaultSize(width: 960, height: 540)
     }
@@ -88,6 +91,7 @@ private struct DownloadSettingsView: View {
 
 private struct LocalVideoCommands: Commands {
     let player: PlayerViewModel
+    @ObservedObject var watch: WatchTogetherController
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -99,6 +103,12 @@ private struct LocalVideoCommands: Commands {
                 }
             }
             .keyboardShortcut("o", modifiers: .command)
+            Button("Смотреть вместе…") {
+                openWindow(id: "player")
+                watch.showsSheet = true
+                NSApp.activate()
+            }
+            .keyboardShortcut("w", modifiers: [.command, .shift])
         }
     }
 }
