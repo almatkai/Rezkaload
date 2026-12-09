@@ -57,6 +57,9 @@ final class WatchTogetherController: ObservableObject {
     private var pendingCatalogMedia: WatchMedia?
     private var alignedBarrier = -1
     private var lastReadiness: String?
+    private var readiness = WatchReadiness()
+    private var stallStartedAt: Double?
+    private var playbackWarning = false
     private var applyingRemote = false
     private var lastMessageAt = 0.0
     private var lastPongAt = 0.0
@@ -315,6 +318,7 @@ final class WatchTogetherController: ObservableObject {
             }
             if newBarrier {
                 barrier = nextBarrier; alignedBarrier = -1; lastReadiness = nil
+                readiness = WatchReadiness(); stallStartedAt = nil
                 cancelApply(); if player.watchManaged { player.player.remotePause() }
             } else if newRevision { cancelApply() }
             status = peers.count < 2 ? "Ожидаем второго участника" : (state.paused ? "Общая пауза" : "Смотрим вместе")
@@ -387,18 +391,24 @@ final class WatchTogetherController: ObservableObject {
            spec.qualityHeight == media.qualityHeight,
            !(player.localVideoURL != nil && (spec.startTime ?? 0) > 0) {
             acceptedItem = current; alignedBarrier = -1; lastReadiness = nil
+            readiness = WatchReadiness(); stallStartedAt = nil
         }
         guard let item = acceptedItem, item === av.currentItem else {
             av.remotePause()
             reportReady(false, buffering: false)
             return
         }
-        if item.status == .failed {
-            error = "Источник видео недоступен. Откройте карточку или локальный файл заново."
+        if item.status == .failed || player.playbackError != nil {
+            if !player.isRefreshingSource {
+                error = "Источник видео недоступен. Проверьте интернет и откройте карточку или локальный файл заново."
+                playbackWarning = true
+            }
+            readiness = WatchReadiness()
             av.remotePause(); reportReady(false, buffering: false); return
         }
-        guard item.status == .readyToPlay, player.playbackError == nil, !player.isRefreshingSource,
+        guard item.status == .readyToPlay, !player.isRefreshingSource,
               let duration = player.duration, duration.isFinite, duration > 0 else {
+            readiness = WatchReadiness()
             av.remotePause(); reportReady(false, buffering: false); return
         }
         let mismatch = media.kind == "local" ? abs(duration - (media.duration ?? 0)) > 0.5
@@ -420,10 +430,29 @@ final class WatchTogetherController: ObservableObject {
             align(to: timeline.position(at: serverNow), barrier: barrier)
             return
         }
-        let buffering = (item.isPlaybackBufferEmpty || av.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        let stalled = (item.isPlaybackBufferEmpty || av.timeControlStatus == .waitingToPlayAtSpecifiedRate)
             && !item.isPlaybackLikelyToKeepUp
-        reportReady(!buffering, buffering: buffering, duration: duration)
-        guard !buffering, peers.count == 2, peers.allSatisfy({ $0.connected && $0.ready && !$0.buffering }) else { av.remotePause(); return }
+        if stalled { readiness = WatchReadiness() }
+        let ranges = item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
+            let range = value.timeRangeValue
+            let start = range.start.seconds, end = CMTimeRangeGetEnd(range).seconds
+            return start.isFinite && end.isFinite && end >= start ? start...end : nil
+        }
+        let ready = readiness.update(playable: !stalled && item.isPlaybackLikelyToKeepUp,
+                                     position: position, duration: duration, ranges: ranges, now: now)
+        let buffering = !ready && stalled && !timeline.paused
+        if ready {
+            stallStartedAt = nil
+            if playbackWarning { error = nil; playbackWarning = false }
+        } else if media.kind == "catalog", !timeline.paused || ["waiting", "buffering"].contains(timeline.reason) {
+            if stallStartedAt == nil { stallStartedAt = now }
+            if now - stallStartedAt! >= 60_000 {
+                stallStartedAt = nil
+                player.recoverWatchStall()
+            }
+        }
+        reportReady(ready, buffering: buffering, duration: duration)
+        guard ready, peers.count == 2, peers.allSatisfy({ $0.connected && $0.ready && !$0.buffering }) else { av.remotePause(); return }
         guard !applyingRemote else { return }
         guard timeline.paused || clock.hasSample else {
             av.remotePause(); status = "Синхронизация часов…"; return
@@ -444,6 +473,7 @@ final class WatchTogetherController: ObservableObject {
     /// The guard survives asynchronous seeks; stale completion cannot ready or start a later barrier.
     private func align(to position: Double, barrier targetBarrier: Int) {
         guard !applyingRemote, let item = acceptedItem else { return }
+        readiness = WatchReadiness()
         cancelApply()
         applyingRemote = true
         let id = applyID, currentEpoch = epoch
