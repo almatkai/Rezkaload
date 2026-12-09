@@ -8,6 +8,10 @@ import assert from "node:assert/strict";
 const launchTimeout = Number(process.env.REZKALOAD_LAUNCH_TIMEOUT) || 30_000;
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+
+// No trailing separator: on Windows `"C:\\app\\"` escapes the closing quote and Electron gets a bad path.
+
+const appDir = path.resolve(root);
 const profile = await mkdtemp(path.join(tmpdir(), "rezkaload-smoke-"));
 let app;
 try {
@@ -17,7 +21,7 @@ try {
     REZKALOAD_SMOKE: "1",
   };
   delete env.ELECTRON_RUN_AS_NODE;
-  app = await electron.launch({ args: [root], env, timeout: launchTimeout });
+  app = await electron.launch({ args: [appDir], env, timeout: launchTimeout });
   const page = await app.firstWindow({ timeout: launchTimeout });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));

@@ -18,6 +18,8 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
   const { default: ffmpeg } = await import('ffmpeg-static');
   const { createWatchServer } = await import('../../watch-server/server.js');
   const root = fileURLToPath(new URL('../', import.meta.url));
+  // No trailing separator: on Windows `"C:\\app\\"` escapes the closing quote and Electron gets a bad path.
+  const appDir = path.resolve(root);
   const temp = await mkdtemp(path.join(tmpdir(), 'rezka-watch-electron-'));
   const shots = process.env.REZKALOAD_SCREENSHOTS;
   const instance = createWatchServer({ host: '127.0.0.1', port: 0 });
@@ -64,7 +66,7 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     async function launch(profile) {
       const env = { ...process.env, REZKALOAD_DATA_DIR: path.join(temp, profile), REZKALOAD_SMOKE: '1' };
       delete env.ELECTRON_RUN_AS_NODE;
-      const app = await electron.launch({ args: [root], env, timeout: 30000 }); apps.add(app);
+      const app = await electron.launch({ args: [appDir], env, timeout: 30000 }); apps.add(app);
       app.on('window', win => win.on('pageerror', e => errors.push(e.message)));
       const main = await app.firstWindow();
       await main.locator('#watch-open').waitFor();
