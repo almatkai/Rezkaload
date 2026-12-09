@@ -40,7 +40,8 @@
 .watch-presence-text { font-size: 12px; color: var(--muted, #b4b4b4); align-self: end; line-height: 35px; white-space: nowrap; }
 
 /* Offer card in the main window: first block, above «Загрузки». */
-#watch-offer {
+#watch-offer,
+#update-banner {
   margin: 16px 20px 0;
   padding: 14px 16px;
   background: var(--panel);
@@ -57,6 +58,6 @@
 .offer-text [role="alert"] { margin-top: 4px; }
 .offer-actions { display: flex; gap: 8px; flex: none; }
 @media (max-width: 900px) {
-  #watch-offer { flex-wrap: wrap; }
+  #watch-offer, #update-banner { flex-wrap: wrap; }
   .offer-actions { width: 100%; justify-content: flex-end; }
 }
