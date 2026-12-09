@@ -55,15 +55,32 @@ test('watch scheduled start, real buffering and recovery use barrier readiness, 
   transport.update(s); assert.equal(video.paused, true);
   clock(1399); transport.tick(); assert.equal(video.paused, true);
   clock(1400); transport.tick(); await Promise.resolve(); assert.equal(video.paused, false);
-  video.dispatchEvent(new Event('waiting'));
+  video.readyState = 2; video.dispatchEvent(new Event('waiting'));
   assert.equal(readiness.at(-1).buffering, true);
   transport.update(snapshot({ barrier: 2, state: { ...s.state, paused: true, revision: 2, reason: 'buffering' } }));
   assert.equal(video.paused, true);
   assert.equal(readiness.at(-1).ready, false, 'server barrier does not clear a local stall');
-  video.dispatchEvent(new Event('canplay'));
+  transport.tick();
+  assert.equal(readiness.at(-1).ready, false, 'tick keeps a stall while data is still missing');
+  video.readyState = 4; video.dispatchEvent(new Event('canplay'));
   assert.equal(readiness.at(-1).ready, true);
   assert.equal(readiness.at(-1).barrier, 2);
   assert.deepEqual(controls, []);
+});
+test('watch stalled fetch with playable data is not a stall; a paused stall recovers on tick without canplay', async t => {
+  const { transport, video, clock, readiness } = setup(t);
+  const s = snapshot({ state: { ...snapshot().state, paused: false, at: 1000 } });
+  transport.update(s); await Promise.resolve(); assert.equal(video.paused, false);
+  video.dispatchEvent(new Event('stalled'));
+  assert.notEqual(readiness.at(-1).buffering, true, 'slow network with buffered data must not pause the room');
+  video.readyState = 1; video.dispatchEvent(new Event('stalled'));
+  assert.equal(readiness.at(-1).buffering, true, 'stalled without data is a real stall');
+  transport.update(snapshot({ barrier: 2, state: { ...s.state, paused: true, revision: 2, reason: 'buffering' } }));
+  assert.equal(readiness.at(-1).ready, false);
+  video.readyState = 4; clock(2000); transport.tick();
+  assert.equal(readiness.at(-1).buffering, false, 'recovered data clears buffering even when no canplay fires');
+  assert.equal(readiness.at(-1).ready, true);
+  assert.equal(readiness.at(-1).barrier, 2);
 });
 test('watch soft correction is relative to shared rate and restores after a short correction', async t => {
   const { transport, video, clock } = setup(t);
