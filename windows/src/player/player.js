@@ -244,11 +244,11 @@ function setLabel(id, label, hint = label) {
   $(id).setAttribute("aria-label", label);
   $(id).title = hint;
 }
-function renderPlaying() {
-  const playing = !video.paused;
+function renderPlaying(show = true) {
+  const playing = transport.intendsToPlay;
   $("toggle").classList.toggle("playing", playing);
   setLabel("toggle", playing ? "Пауза" : "Воспроизвести", (playing ? "Пауза" : "Воспроизвести") + " (пробел)");
-  wake();
+  if (show) wake();
 }
 function renderClock() {
   $("current").textContent = time(seekTarget ?? video.currentTime);
@@ -506,6 +506,7 @@ api.subscribe((state) => {
     const wasBound = watchState.bound;
     watchState = state.watch;
     transport.update(state.watch);
+    renderPlaying(false);
     renderWatchMenu(state.watch);
     if (wasBound && !state.watch.bound) showStatus("Совместный просмотр завершён");
     if (transport.roomMode) { resumePending = false; $('resume').hidden = true; }

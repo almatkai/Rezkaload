@@ -241,17 +241,24 @@ final class RoomAwarePlayer: AVPlayer {
             self.roomControl?(actual == 0 ? "pause" : "play", nil)
         }
     }
-    deinit { if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) } }
+    deinit {
+        scrub?.cancel(); scrubCompletion?(false)
+        if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
+    }
     var interception: ((String) -> Void)?
     private var applyingSuper = false
     private var scrub: DispatchWorkItem?
+    private var scrubCompletion: ((Bool) -> Void)?
     private(set) var remoteGeneration = UUID()
     private(set) var remoteRevision = -1
 
     func tagRemote(generation: UUID, revision: Int) {
-        guard remoteGeneration != generation || remoteRevision != revision else { return }
-        remoteGeneration = generation; remoteRevision = revision
-        scrub?.cancel(); scrub = nil; remoteSeeking = false
+        if remoteGeneration != generation {
+            remoteGeneration = generation
+            cancelScrub(); remoteSeeking = false
+        }
+        if remoteRevision != revision { remoteSeeking = false }
+        remoteRevision = revision
     }
     func remotePause() { anchor(); expectedRate = 0; applyingSuper = true; defer { applyingSuper = false }; super.pause() }
     func remoteRate(_ value: Float) { anchor(); expectedRate = value; applyingSuper = true; defer { applyingSuper = false }; super.rate = value }
@@ -292,16 +299,23 @@ final class RoomAwarePlayer: AVPlayer {
         get { super.defaultRate }
         set { if !route("rate", Double(newValue)) { super.defaultRate = newValue } }
     }
+    private func cancelScrub() {
+        scrub?.cancel(); scrub = nil
+        let completion = scrubCompletion; scrubCompletion = nil
+        completion?(false)
+    }
     private func scrub(to time: CMTime, completion: ((Bool) -> Void)? = nil) -> Bool {
         guard !applyingSuper, roomControl != nil else { return false }
         interception?("seek")
-        scrub?.cancel()
-        let generation = remoteGeneration, revision = remoteRevision
+        cancelScrub()
+        let generation = remoteGeneration
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.remoteGeneration == generation, self.remoteRevision == revision else { completion?(false); return }
+            guard let self, self.remoteGeneration == generation else { return }
+            self.scrub = nil
+            let completion = self.scrubCompletion; self.scrubCompletion = nil
             self.roomControl?("seek", time.seconds); completion?(false)
         }
-        scrub = work
+        scrub = work; scrubCompletion = completion
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
         return true
     }

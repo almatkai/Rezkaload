@@ -39,6 +39,7 @@ final class WatchTogetherController: ObservableObject {
     private var barrier = -1
     private var clock = WatchClock()
     private var generation = UUID()
+    private var playerGeneration = UUID()
     private var applyID = UUID()
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -203,6 +204,8 @@ final class WatchTogetherController: ObservableObject {
     private func openSocket(auth: [String: Any]) {
         guard let endpoint, isActive else { return }
         generation = UUID()
+        playerGeneration = UUID()
+        player.player.tagRemote(generation: playerGeneration, revision: -1)
         let id = generation
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -290,6 +293,8 @@ final class WatchTogetherController: ObservableObject {
             let newBarrier = newMedia || nextBarrier != barrier
             let newRevision = newMedia || state.revision != timeline?.revision
             if newMedia {
+                playerGeneration = UUID()
+                player.player.tagRemote(generation: playerGeneration, revision: state.revision)
                 sourceTask?.cancel(); sourceTask = nil
                 cancelApply()
                 acceptedItem = nil; matchedLocalURL = nil
@@ -303,7 +308,7 @@ final class WatchTogetherController: ObservableObject {
                 }
             }
             self.peers = peers; timeline = state
-            player.player.tagRemote(generation: generation, revision: state.revision)
+            player.player.tagRemote(generation: playerGeneration, revision: state.revision)
             if newMedia { player.setWatchManaged(message.media != nil) }
             if let partner = peers.first(where: { $0.id != participantID }) {
                 partnerName = partner.name; defaults.set(partner.name, forKey: "watch.partner")
@@ -497,7 +502,8 @@ final class WatchTogetherController: ObservableObject {
             else { playAfterRate = rate; control("rate", value: rate) }
             return
         }
-        let action = action == "toggle" ? (timeline.paused ? "play" : "pause") : action
+        let intendsToPlay = !timeline.paused || ["waiting", "buffering"].contains(timeline.reason)
+        let action = action == "toggle" ? (intendsToPlay ? "pause" : "play") : action
         guard ["play", "pause", "seek", "rate"].contains(action) else { return }
         guard action == "pause" || canControl else { player.player.remotePause(); return }
         var fields: [String: Any] = ["type": "control", "epoch": epoch, "revision": timeline.revision, "action": action]
@@ -672,6 +678,8 @@ final class WatchTogetherController: ObservableObject {
 
     private func stopTransport() {
         generation = UUID()
+        playerGeneration = UUID()
+        player.player.tagRemote(generation: playerGeneration, revision: -1)
         receiveTask?.cancel(); receiveTask = nil
         pingTask?.cancel(); pingTask = nil
         authTask?.cancel(); authTask = nil

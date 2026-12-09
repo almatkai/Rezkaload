@@ -731,7 +731,7 @@ function installIPC() {
   handle('watchControl', ['player'], (e, value) => {
     if (watchPlayer !== e.sender.id) throw Error('Это видео не связано с комнатой');
     const s = watch.snapshot();
-    if (value?.epoch !== s.epoch || value?.action !== 'pause' && value?.revision !== s.state?.revision)
+    if (value?.epoch !== s.epoch)
       throw Error('Состояние обновилось. Повторите действие.');
     watch.control(value);
   });

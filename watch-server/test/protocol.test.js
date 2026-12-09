@@ -162,20 +162,24 @@ test('playing seek holds target until both acknowledge newest barrier; old ready
   assertScheduled(s);
 });
 
-test('stale revisions rejected except safe pause; stale epoch always rejected', async t => {
+test('old revision controls are last-writer-wins; stale epoch always rejected', async t => {
   const { host, guest, state } = await prepared(t);
   let s = await host.control(state, 'play');
   for (const action of ['play', 'seek', 'rate']) {
     const fields = { epoch: s.epoch, revision: state.state.revision, action, ...(action === 'seek' ? { position: 4 } : {}), ...(action === 'rate' ? { rate: 1.25 } : {}) };
-    const mark = guest.messages.length;
-    await guest.fail('control', fields, 'stale');
-    const fresh = await guest.wait('snapshot', () => true, mark);
-    assert.equal(fresh.state.revision, s.state.revision);
+    const previous = s;
+    s = await guest.request('control', fields);
+    assert.equal(s.state.revision, previous.state.revision + 1);
+    if (action === 'seek') assert.equal(s.state.position, 4);
+    if (action === 'rate') assert.equal(s.state.rate, 1.25);
   }
   s = await guest.request('control', { epoch: s.epoch, revision: 0, action: 'pause' });
   assert.equal(s.state.paused, true);
   const newMedia = await host.request('media', { descriptor: local });
-  await guest.fail('control', { epoch: s.epoch, revision: 0, action: 'pause' }, 'stale');
+  for (const action of ['pause', 'play', 'seek', 'rate']) {
+    await guest.fail('control', { epoch: s.epoch, revision: 0, action,
+      ...(action === 'seek' ? { position: 4 } : {}), ...(action === 'rate' ? { rate: 1.25 } : {}) }, 'stale');
+  }
   await guest.fail('ready', { epoch: s.epoch, barrier: newMedia.barrier, ready: true, buffering: false }, 'stale');
 });
 
@@ -199,6 +203,47 @@ test('buffering creates a barrier, pauses both and resumes only once both newly 
   assert.equal(s.state.position, position);
 });
 
+test('both participants can play, pause and seek with old revisions', async t => {
+  const { host, guest, state } = await prepared(t);
+  let s = state;
+  for (const client of [host, guest]) {
+    s = await client.control(s, 'play', { revision: 0 }); assertScheduled(s);
+    s = await client.control(s, 'pause', { revision: 0 }); assert.equal(s.state.reason, 'pause');
+    s = await client.control(s, 'seek', { position: 42, revision: 0 }); assert.equal(s.state.position, 42);
+    s = await host.ready(s); s = await guest.ready(s); assert.equal(s.state.paused, true);
+  }
+});
+
+test('play while buffering waits without error, repeated play is a no-op, then both ready auto-start', async t => {
+  const { host, guest, state } = await prepared(t);
+  let s = await guest.ready(state, { ready: false, buffering: true });
+  s = await host.control(s, 'play');
+  assert.equal(s.state.paused, true); assert.equal(s.state.reason, 'waiting');
+  await guest.request('ping', { t0: 0 }, 'pong');
+  const revision = s.state.revision, mark = guest.messages.length;
+  guest.send('control', { epoch: s.epoch, revision: 0, action: 'play' });
+  guest.send('ping', { t0: 1 });
+  await guest.wait('pong', m => m.t0 === 1, mark);
+  assert.deepEqual(guest.messages.slice(mark).map(m => m.type), ['pong']);
+  s = await host.ready(s);
+  assert.equal(s.state.revision, revision); assert.equal(s.state.paused, true);
+  s = await guest.ready(s); assertScheduled(s);
+  assert.ok(!host.messages.some(m => m.type === 'error'));
+  assert.ok(!guest.messages.some(m => m.type === 'error'));
+});
+
+test('pause while waiting prevents auto-start and broadcasts even when already paused', async t => {
+  const { host, guest, state } = await prepared(t);
+  let s = await guest.ready(state, { ready: false, buffering: true });
+  s = await host.control(s, 'play');
+  s = await guest.control(s, 'pause', { revision: 0 });
+  assert.equal(s.state.reason, 'pause'); assert.equal(s.state.paused, true);
+  const revision = s.state.revision;
+  s = await host.control(s, 'pause', { revision: 0 }); assert.equal(s.state.revision, revision + 1);
+  s = await host.ready(s); s = await guest.ready(s);
+  assert.equal(s.state.paused, true); assert.equal(s.state.reason, 'pause');
+});
+
 test('explicit pause cancels pending buffering and seek autoplay', async t => {
   const { host, guest, state } = await prepared(t);
   let s = await host.control(state, 'play');
@@ -215,18 +260,19 @@ test('explicit pause cancels pending buffering and seek autoplay', async t => {
   assert.equal(s.state.paused, true);
 });
 
-test('play needs media, two connected participants and readiness', async t => {
+test('play needs media and waits for two connected ready participants', async t => {
   const { host, guest, joined } = await pair(t);
   await host.fail('control', { epoch: joined.epoch, revision: joined.state.revision, action: 'play' }, 'not_ready');
   let s = await host.request('media', { descriptor: catalog });
-  await host.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'play' }, 'not_ready');
   s = await host.ready(s);
-  await host.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'play' }, 'not_ready');
+  s = await host.control(s, 'play');
+  assert.equal(s.state.paused, true); assert.equal(s.state.reason, 'waiting');
   const mark = host.messages.length;
   await guest.request('leave', {}, 'closed');
   s = await host.wait('snapshot', m => m.peers.length === 1, mark);
   s = await host.ready(s);
-  await host.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'play' }, 'not_ready');
+  s = await host.control(s, 'play');
+  assert.equal(s.state.paused, true); assert.equal(s.state.reason, 'waiting');
 });
 
 test('catalog duration mismatch cannot be erased by omitted duration; seek bounded by common duration', async t => {
@@ -235,7 +281,8 @@ test('catalog duration mismatch cannot be erased by omitted duration; seek bound
   s = await host.ready(s, { duration: 120 });
   await guest.fail('ready', { epoch: s.epoch, barrier: s.barrier, ready: true, buffering: false, duration: 123 }, 'mismatch');
   await guest.fail('ready', { epoch: s.epoch, barrier: s.barrier, ready: true, buffering: false }, 'mismatch');
-  await host.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'play' }, 'not_ready');
+  s = await host.control(s, 'play');
+  assert.equal(s.state.paused, true); assert.equal(s.state.reason, 'waiting');
   s = await guest.ready(s, { duration: 121.5 });
   assert.equal(s.peers.find(p => !p.isHost).ready, true);
   await guest.fail('control', { epoch: s.epoch, revision: s.state.revision, action: 'seek', position: 120.01 }, 'bad_message');

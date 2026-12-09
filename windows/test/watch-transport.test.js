@@ -29,6 +29,16 @@ test('watch transport solo buttons/slider/rate retain local behaviour without an
   await transport.dispatch({ action: 'rate', rate: 1.5 }); assert.equal(video.playbackRate, 1.5);
   assert.deepEqual(controls, []);
 });
+test('room toggle and button intent pause while waiting or buffering, play after explicit pause', async t => {
+  const { transport, controls, video } = setup(t);
+  for (const reason of ['waiting', 'buffering', 'pause']) {
+    transport.update(snapshot({ state: { ...snapshot().state, reason } }));
+    assert.equal(video.paused, true);
+    assert.equal(transport.intendsToPlay, reason !== 'pause');
+    await transport.toggle();
+    assert.equal(controls.at(-1).action, reason === 'pause' ? 'play' : 'pause');
+  }
+});
 test('watch remote paused seek remains tagged across async events and never echoes user intent', async t => {
   const { transport, video, controls, readiness } = setup(t);
   const s = snapshot({ state: { ...snapshot().state, position: 20 } });

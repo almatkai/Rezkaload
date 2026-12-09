@@ -197,6 +197,15 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await guestPlayer.locator('video').evaluate(v => { delete v.duration; v.dispatchEvent(new Event('durationchange')); });
     await bothReady([hostMain, guestMain]);
     await guestMain.waitForFunction(() => !window.__watch?.sourceError);
+    // An old revision must reach the room; a different media epoch is still rejected.
+    const oldRevision = await hostPlayer.evaluate(async () => {
+      const s = await window.rezka.watchState();
+      try { await window.rezka.watchControl({ action: 'seek', position: 0, epoch: s.epoch, revision: 0 }); return ''; }
+      catch (e) { return e.message; }
+    });
+    assert.equal(oldRevision, '');
+    await hostMain.waitForFunction(() => window.__watch?.state.reason === 'seek');
+    await bothReady([hostMain, guestMain]);
     const stale = await hostPlayer.evaluate(async () => {
       const s = await window.rezka.watchState();
       try { await window.rezka.watchControl({ action: 'seek', position: 8, epoch: s.epoch - 1, revision: s.state.revision }); return ''; }
@@ -248,10 +257,12 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await hostPlayer.keyboard.press('Space');
     for (const player of [hostPlayer, guestPlayer]) await player.waitForFunction(() => !document.querySelector('video').paused && document.querySelector('video').currentTime > 5.4);
     // The test muted the video: M unmutes, M again mutes (local only, never sent to the room).
+    // volumechange is dispatched asynchronously, so wait for the label instead of reading it at once.
+    const muteLabel = label => guestPlayer.waitForFunction(value => document.querySelector('#mute').getAttribute('aria-label') === value, label, { timeout: 5000 });
     await guestPlayer.keyboard.press('KeyM');
-    assert.equal(await guestPlayer.locator('#mute').getAttribute('aria-label'), 'Выключить звук');
+    await muteLabel('Выключить звук');
     await guestPlayer.keyboard.press('KeyM');
-    assert.equal(await guestPlayer.locator('#mute').getAttribute('aria-label'), 'Включить звук');
+    await muteLabel('Включить звук');
     // Opening another player unbinds AND pauses the old one; the replacement plays solo.
     const replaced = hostApp.waitForEvent('window');
     await hostMain.evaluate(spec => window.rezka.play(spec), spec);
