@@ -250,6 +250,7 @@ final class PlayerViewModel: ObservableObject {
         else { subtitles.show(tracks: stream.subtitles, referer: stream.referer, key: subtitleKey) }
         let asset = AVURLAsset(url: stream.url, options: stream.url.isFileURL ? nil : ["AVURLAssetHTTPHeaderFieldsKey": stream.httpHeaders])
         let media = AVPlayerItem(asset: asset)
+        if !stream.url.isFileURL { media.preferredForwardBufferDuration = 120 }
         observe(media: media)
         player.replaceCurrentItem(with: media)
         let recorded = downloadItemID.flatMap { id in downloadVM.downloadHistory.first { $0.id == id }?.playbackPosition }
@@ -459,6 +460,13 @@ final class PlayerViewModel: ObservableObject {
                     else if status == .readyToPlay { self.playbackError = nil }
                 }
             }
+    }
+
+    /// Room stalls use the same one-shot source renewal as failed AVPlayerItems.
+    /// If renewal is unavailable/exhausted, PlayerView shows a Russian error.
+    func recoverWatchStall() {
+        guard watchManaged, !isRefreshingSource, let media = player.currentItem else { return }
+        playbackFailed(media: media, error: WatchFailure("Видео долго загружается. Проверьте интернет и откройте видео заново."))
     }
 
     private func playbackFailed(media: AVPlayerItem, error: Error?) {

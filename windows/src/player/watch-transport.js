@@ -1,4 +1,5 @@
 import { control, drift, timeline } from '../core/watch-protocol.js';
+import { watchReadiness, bufferedRanges } from './watch-readiness.js';
 
 // The only user-intent transport entry point, in both solo and room mode.
 // Media events report readiness, NEVER infer play/pause/seek intent.
@@ -8,8 +9,7 @@ export class WatchTransport {
     const listen = (event, fn) => { video.addEventListener(event, fn); this.listeners.push([event, fn]); };
     for (const event of ['loadedmetadata', 'durationchange', 'canplay', 'canplaythrough', 'playing', 'seeked']) listen(event, () => {
       if (event !== 'loadedmetadata' && event !== 'durationchange') {
-        this.buffering = false;
-        if (!video.error) this.mediaError = false;
+        if (!video.error && !this.recovering) this.mediaError = false;
       }
       if (event === 'seeked' && this.applyingRemote?.generation === this.generation) this.applyingRemote.seeking = false;
       this.tick(); this.report();
@@ -19,10 +19,11 @@ export class WatchTransport {
       // means the network fetch is slow: it counts only once playable data has actually run out.
       if (event === 'stalled' && video.readyState >= 3) return;
       if (this.connected && !this.applyingRemote?.seeking && !video.seeking && (!video.paused || this.applyingRemote?.starting)) {
-        this.buffering = true; this.report();
+        this.buffering = true; this.readiness = {}; this.report();
       }
     });
-    listen('error', () => this.failed());
+    listen('seeking', () => { this.readiness = {}; });
+    listen('error', () => { if (!this.recovering) this.failed(); });
     this.timer = interval ? setInterval(() => this.tick(), interval) : null;
   }
   // v2: the partner link stays connected in the background, so only the player bound to the
@@ -36,6 +37,7 @@ export class WatchTransport {
         (next.state?.revision < old.state?.revision || next.barrier < old.barrier))) return;
     const newer = next.code !== old.code || next.epoch !== old.epoch || next.barrier !== old.barrier || next.state?.revision !== old.state?.revision || next.status !== old.status || next.bound !== old.bound;
     this.snapshot = next;
+    if (next.code !== old.code || next.epoch !== old.epoch || next.barrier !== old.barrier) this.readiness = {};
     if (newer) {
       ++this.generation;
       this.applyingRemote = null;
@@ -72,14 +74,30 @@ export class WatchTransport {
     return this.roomMode ? !!state && (!state.paused || ['waiting', 'buffering'].includes(state.reason)) : !this.video.paused;
   }
   toggle() { return this.dispatch({ action: this.intendsToPlay ? 'pause' : 'play' }); }
-  failed() { this.mediaError = true; this.report(); }
+  failed() { this.mediaError = true; this.readiness = {}; this.report(); }
+  setRecovering(value) {
+    this.recovering = value;
+    this.buffering = value;
+    this.readiness = {};
+    if (value) { this.mediaError = false; this.video.pause(); }
+    this.tick();
+  }
+  updateReadiness() {
+    const v = this.video;
+    this.readiness = watchReadiness(this.readiness, {
+      playable: !this.mediaError && !this.recovering && !v.error && !v.seeking && v.readyState >= 3,
+      position: v.currentTime, duration: v.duration, ranges: bufferedRanges(v), now: this.now(),
+    });
+    if (this.readiness.ready) this.buffering = false;
+    return this.readiness.ready;
+  }
   report() {
     const v = this.video, s = this.snapshot;
     if (!(Number.isFinite(v.duration) && v.duration > 0)) return;
-    let ready = this.connected && !this.mediaError && !this.buffering && !v.seeking && v.readyState >= 3;
+    let ready = this.connected && this.updateReadiness();
     if (ready && s.state.paused) ready = Math.abs(timeline(s.state, this.now() + (s.clockOffset ?? 0)).position - v.currentTime) <= .12;
     if (ready && s.media.kind === 'catalog' && s.peers?.some(p => p.id !== s.participantId && p.duration != null && Math.abs(p.duration - v.duration) > 2)) ready = false;
-    const value = { epoch: s.epoch ?? 0, barrier: s.barrier ?? 0, ready: !!ready, buffering: !!(this.connected && this.buffering), duration: v.duration };
+    const value = { epoch: s.epoch ?? 0, barrier: s.barrier ?? 0, ready: !!ready, buffering: !!(this.connected && (this.recovering || (this.buffering && !s.state.paused))), duration: v.duration };
     const key = JSON.stringify(value);
     if (this.lastReady === key) return;
     this.lastReady = key;
@@ -95,12 +113,11 @@ export class WatchTransport {
     return { generation: this.generation, epoch: s.epoch, revision: s.state.revision, barrier: s.barrier, seeking: false, starting: false };
   }
   tick() {
-    if (!this.connected) { this.report(); return; }
     const v = this.video, s = this.snapshot;
-    // A stall can recover without another canplay event (for example while the room is paused):
-    // once enough data is buffered again, report ready so the shared playback resumes.
-    if (this.buffering && v.readyState >= 3 && !v.seeking) this.buffering = false;
-    if (!Number.isFinite(v.duration) || v.duration <= 0 || v.readyState < 1 || this.mediaError) { v.pause(); this.report(); return; }
+    // Chromium need not emit canplay again after recovery while the room is paused.
+    if (!this.recovering && v.readyState >= 3 && !v.error) this.mediaError = false;
+    if (!this.connected) { this.report(); return; }
+    if (!Number.isFinite(v.duration) || v.duration <= 0 || v.readyState < 1 || this.mediaError || this.recovering) { v.pause(); this.report(); return; }
     const serverNow = this.now() + (s.clockOffset ?? 0);
     const target = timeline(s.state, serverNow);
     target.position = Math.min(v.duration, target.position);
@@ -120,7 +137,9 @@ export class WatchTransport {
       if (this.now() < this.correctUntil) v.playbackRate = correction.rate;
       else { v.playbackRate = s.state.rate; this.correctUntil = 0; }
     } else { v.playbackRate = s.state.rate; this.correctUntil = 0; }
-    if (target.shouldPlay && !this.buffering && v.readyState >= 3 && v.paused && !this.applyingRemote?.starting) {
+    const ready = this.updateReadiness();
+    if (!ready) v.pause();
+    if (target.shouldPlay && ready && v.paused && !this.applyingRemote?.starting) {
       const tag = this.applyingRemote = { ...this.tag(), starting: true };
       Promise.resolve(v.play()).then(() => {
         if (tag.generation !== this.generation) {
@@ -130,8 +149,15 @@ export class WatchTransport {
         tag.starting = false;
         if (!tag.seeking) this.applyingRemote = null;
       }).catch(error => {
-        if (tag.generation !== this.generation) return;
-        this.applyingRemote = null; this.failed(); this.onError(error);
+        tag.starting = false;
+        if (tag.generation !== this.generation || this.applyingRemote !== tag) return;
+        this.applyingRemote = null;
+        // pause()/seek()/load() commonly interrupt play(). The interval retries; never
+        // recursively retry a rejected promise (which could spin in a microtask loop).
+        if (error?.name === 'AbortError' || (v.paused && error?.name !== 'NotSupportedError' && !v.error)) return;
+        if (error?.name === 'NotSupportedError' || v.error) {
+          this.failed(); this.onError(new Error('Не удалось воспроизвести видео. Откройте его заново.'));
+        }
       });
     } else if (this.applyingRemote && !this.applyingRemote.starting && !this.applyingRemote.seeking) this.applyingRemote = null;
     this.report();

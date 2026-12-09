@@ -3,6 +3,8 @@ import { parseSubtitles, preferredSubtitle } from "../core/subtitles.js";
 import { time } from "../renderer/model.js";
 import { createLoader } from "./loader.js";
 import { WatchTransport } from './watch-transport.js';
+import { hlsConfig, HlsRecovery, STREAM_FAILURE } from './hls-policy.js';
+import { watchReadiness, bufferedRanges } from './watch-readiness.js';
 import { installWatchDialog, presenceText } from '../renderer/watch-dialog.js';
 import { humanMessage } from '../core/watch-invite.js';
 const api = window.rezka,
@@ -11,6 +13,8 @@ const api = window.rezka,
 let config,
   prefs = {},
   hls,
+  recovery,
+  sourceGeneration = 0,
   cues = [],
   tracks = [],
   subtitleGeneration = 0,
@@ -169,6 +173,8 @@ function pickPreferred() {
   }
 }
 function begin(url, position = 0, autoplay = false) {
+  const generation = ++sourceGeneration;
+  recovery?.dispose(); recovery = null;
   if (hls) {
     hls.destroy();
     hls = null;
@@ -176,47 +182,54 @@ function begin(url, position = 0, autoplay = false) {
   video.pause();
   video.removeAttribute("src");
   video.load();
+  transport.setRecovering(false);
   mediaReady = false;
   if (config.local) {
     video.src = url;
     video.load();
   } else if (Hls.isSupported()) {
-    hls = new Hls({
-      loader: createLoader(api),
-      enableWorker: false,
-      maxBufferLength: 30,
-      maxMaxBufferLength: 60,
-      maxBufferSize: 32 * 1024 * 1024,
-      manifestLoadingMaxRetry: 1,
-      levelLoadingMaxRetry: 1,
-      fragLoadingMaxRetry: 2,
+    hls = new Hls({ ...hlsConfig(Hls.DefaultConfig), loader: createLoader(api) });
+    let recoveryReadiness = {}, refreshing = false;
+    recovery = new HlsRecovery({
+      hls, url,
+      onRecovering: value => {
+        if (value) recoveryReadiness = {};
+        else error('');
+        transport.setRecovering(value);
+      },
+      onFailure: failure => { transport.failed(); error(failure); },
+      hasRecovered: () => {
+        recoveryReadiness = watchReadiness(recoveryReadiness, {
+          playable: video.readyState >= 3 && !video.error && !video.seeking,
+          position: video.currentTime, duration: video.duration, ranges: bufferedRanges(video), now: performance.now(),
+        });
+        return recoveryReadiness.ready;
+      },
     });
     hls.on(Hls.Events.ERROR, (_event, data) => {
+      if (generation !== sourceGeneration || refreshing) return;
       const code = data.response?.code ?? data.error?.code;
       if ((code === 403 || code === 410) && !refreshUsed) {
-        refreshUsed = true;
+        refreshUsed = true; refreshing = true;
         const pos = video.currentTime;
-        hls.stopLoad();
-        action(async () => {
-          const refreshed = await api.playerRefresh();
-          config = { ...config, ...refreshed };
-          tracks = config.subtitles ?? [];
-          renderTracks();
-          pickPreferred();
-          begin(config.url, pos, true);
-        });
+        recovery.dispose();
+        hls.stopLoad(); transport.setRecovering(true);
+        (async () => {
+          try {
+            const refreshed = await api.playerRefresh();
+            if (generation !== sourceGeneration || closing) return;
+            config = { ...config, ...refreshed };
+            tracks = config.subtitles ?? [];
+            renderTracks(); pickPreferred();
+            begin(config.url, pos, true);
+          } catch {
+            if (generation !== sourceGeneration || closing) return;
+            transport.setRecovering(false); transport.failed(); error(new Error(STREAM_FAILURE));
+          }
+        })();
         return;
       }
-      if (data.fatal) {
-        transport.failed();
-        error(
-          new Error(
-            data.error?.message ??
-              "Не удалось воспроизвести поток. Откройте видео повторно или скачайте его.",
-          ),
-        );
-        hls.stopLoad();
-      }
+      recovery.handle(data);
     });
     hls.loadSource(url);
     hls.attachMedia(video);
@@ -282,6 +295,8 @@ video.ondurationchange = () => {
   renderClock();
 };
 video.onerror = () => {
+  // hls.js owns MSE errors and its bounded media/network recovery, including the banner.
+  if (hls) return;
   transport.failed();
   error(new Error(config?.local
     ? 'Не удалось декодировать этот файл. Кодеки TS/MKV могут не поддерживаться встроенным плеером. Откройте файл во внешнем плеере.'
@@ -499,6 +514,7 @@ window.addEventListener("beforeunload", () => {
   clearInterval(saveTimer);
   transport.dispose();
   save();
+  ++sourceGeneration; recovery?.dispose();
   if (hls) hls.destroy();
 });
 api.subscribe((state) => {

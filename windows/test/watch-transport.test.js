@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { WatchTransport } from '../src/player/watch-transport.js';
 
 class Video extends EventTarget {
-  constructor() { super(); this.position = 0; this.duration = 120; this.readyState = 4; this.paused = true; this.seeking = false; this.playbackRate = 1; this.error = null; this.seeks = 0; }
+  constructor() { super(); this.position = 0; this.duration = 120; this.readyState = 4; this.paused = true; this.seeking = false; this.playbackRate = 1; this.error = null; this.seeks = 0; this.bufferedEnd = 120; }
+  get buffered() { return { length: 1, start: () => 0, end: () => this.bufferedEnd }; }
   get currentTime() { return this.position; }
   set currentTime(value) { this.position = value; this.seeking = true; this.seeks++; this.dispatchEvent(new Event('seeking')); }
   finishSeek() { this.seeking = false; this.readyState = 4; this.dispatchEvent(new Event('seeked')); }
@@ -137,4 +138,49 @@ test('watch source errors and catalog duration mismatch remain not-ready; dispos
   const count = readiness.length;
   transport.dispose(); video.dispatchEvent(new Event('canplay'));
   assert.equal(readiness.length, count);
+});
+test('interrupted play is transient and the next tick can start playback', async t => {
+  const { transport, video, errors } = setup(t);
+  const play = video.play.bind(video);
+  video.play = () => { video.play = play; return Promise.reject(new DOMException('interrupted by pause', 'AbortError')); };
+  transport.update(snapshot({ state: { ...snapshot().state, paused: false } }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(transport.mediaError, false);
+  assert.deepEqual(errors, []);
+  transport.tick(); await Promise.resolve();
+  assert.equal(video.paused, false);
+});
+test('tick clears a previous media failure when playable data returns without an event', t => {
+  const { transport, video, readiness } = setup(t);
+  transport.update(snapshot());
+  video.readyState = 1; transport.failed();
+  video.readyState = 3; transport.tick();
+  assert.equal(transport.mediaError, false);
+  assert.equal(readiness.at(-1).ready, true);
+});
+test('stall readiness waits for ten buffered seconds, not a short canplay burst', async t => {
+  const { transport, video, readiness } = setup(t);
+  const s = snapshot({ state: { ...snapshot().state, paused: false } });
+  transport.update(s); await Promise.resolve();
+  video.readyState = 2; video.dispatchEvent(new Event('waiting'));
+  transport.update(snapshot({ barrier: 2, state: { ...s.state, paused: true, revision: 2, reason: 'buffering' } }));
+  video.bufferedEnd = 3; video.readyState = 3; video.dispatchEvent(new Event('canplay'));
+  assert.equal(readiness.at(-1).ready, false);
+  assert.equal(readiness.at(-1).buffering, false, 'paused barrier waits without reporting a new playback stall');
+  video.bufferedEnd = 10; transport.tick();
+  assert.equal(readiness.at(-1).ready, true);
+});
+test('short buffers become ready only after eight continuous playable seconds', t => {
+  const { transport, video, readiness, clock } = setup(t);
+  video.bufferedEnd = 3;
+  transport.update(snapshot());
+  assert.equal(readiness.at(-1).ready, false);
+  clock(8999); transport.tick(); assert.equal(readiness.at(-1).ready, false);
+  clock(9000); transport.tick(); assert.equal(readiness.at(-1).ready, true);
+  transport.update(snapshot({ barrier: 2 }));
+  assert.equal(readiness.at(-1).ready, false, 'new barriers reset the fallback clock');
+  clock(16000); video.readyState = 2; transport.tick();
+  clock(17000); video.readyState = 3; transport.tick();
+  clock(24999); transport.tick(); assert.equal(readiness.at(-1).ready, false);
+  clock(25000); transport.tick(); assert.equal(readiness.at(-1).ready, true);
 });

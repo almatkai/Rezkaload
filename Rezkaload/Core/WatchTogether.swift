@@ -136,6 +136,31 @@ struct WatchMedia: Codable, Equatable, Sendable {
     }
 }
 
+/// Pure readiness latch shared in semantics with the Windows client. `now` is
+/// monotonic milliseconds; media positions and buffered ranges are seconds.
+struct WatchReadiness {
+    private(set) var ready = false
+    private(set) var playableSince: Double?
+    private var latched = false
+
+    /// A short playability dip keeps the latch; only an explicit reset (a new value on
+    /// stall/seek/barrier) re-arms the buffered-ahead threshold.
+    mutating func update(playable: Bool, position: Double, duration: Double,
+                         ranges: [ClosedRange<Double>], now: Double) -> Bool {
+        latched = latched || ready
+        guard playable else { ready = false; playableSince = nil; return false }
+        if latched { ready = true; return true }
+        if playableSince == nil { playableSince = now }
+        var end = position
+        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if range.lowerBound <= end + 0.05, range.upperBound >= position { end = max(end, range.upperBound) }
+        }
+        let enough = end - position >= 10 || (duration > 0 && end >= duration - 0.25)
+        ready = ready || enough || now - playableSince! >= 8_000
+        return ready
+    }
+}
+
 struct WatchTimeline: Codable, Equatable, Sendable {
     let revision: Int
     let paused: Bool

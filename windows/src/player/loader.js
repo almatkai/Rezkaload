@@ -19,6 +19,13 @@ export function createLoader(api) {
     load(context, config, callbacks) {
       this.context = context;
       this.callbacks = callbacks;
+      this.config = config;
+      this.attempt();
+    }
+    attempt() {
+      const { context, config, callbacks } = this;
+      const attempt = this.attemptID = (this.attemptID ?? 0) + 1;
+      this.id = crypto.randomUUID();
       this.stats.loading.start = performance.now();
       const range =
         context.rangeEnd > context.rangeStart
@@ -29,15 +36,16 @@ export function createLoader(api) {
       this.timer = setTimeout(
         () => {
           if (this.done || this.stats.aborted) return;
-          this.abort();
-          callbacks.onTimeout(this.stats, context, null);
+          this.attemptID++;
+          api.playerCancel(this.id).catch(() => {});
+          this.retryOrFinish('timeoutRetry', () => callbacks.onTimeout(this.stats, context, null));
         },
         Math.min(timeout, 45000),
       );
       api
         .playerRequest(this.id, context.url, range)
         .then((response) => {
-          if (this.stats.aborted || this.done) return;
+          if (this.stats.aborted || this.done || attempt !== this.attemptID) return;
           this.done = true;
           clearTimeout(this.timer);
           this.stats.loading.first = this.stats.loading.end = performance.now();
@@ -55,22 +63,29 @@ export function createLoader(api) {
           );
         })
         .catch((error) => {
-          if (this.stats.aborted || this.done) return;
-          this.done = true;
+          if (this.stats.aborted || this.done || attempt !== this.attemptID) return;
           clearTimeout(this.timer);
           const match = /\b(\d{3})\b/.exec(error.message);
-          callbacks.onError(
-            { code: match ? Number(match[1]) : 0, text: error.message },
-            context,
-            null,
-            this.stats,
-          );
+          const code = match ? Number(match[1]) : 0;
+          this.retryOrFinish('errorRetry', () => callbacks.onError(
+            { code, text: error.message }, context, null, this.stats,
+          ), code === 0 || code === 408 || code === 429 || code >= 500);
         });
+    }
+    retryOrFinish(kind, finish, transient = true) {
+      const policy = this.config.loadPolicy?.[kind];
+      if (transient && policy && this.stats.retry < policy.maxNumRetry) {
+        const count = this.stats.retry++;
+        const delay = Math.min(policy.maxRetryDelayMs, policy.retryDelayMs * (policy.backoff === 'linear' ? count + 1 : 2 ** count));
+        this.retryTimer = setTimeout(() => this.attempt(), delay);
+      } else { this.done = true; finish(); }
     }
     abort() {
       if (this.done || this.stats.aborted) return;
       this.stats.aborted = true;
+      this.attemptID++;
       clearTimeout(this.timer);
+      clearTimeout(this.retryTimer);
       this.stats.loading.end = performance.now();
       api.playerCancel(this.id).catch(() => {});
     }
