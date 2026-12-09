@@ -20,82 +20,86 @@
         ><button id="resume-yes">Продолжить</button
         ><button id="resume-no">С начала</button>
       </div>
-      <p id="error" role="alert" hidden></p>
-    </main>
-    <section id="controls" aria-label="Управление плеером">
-      <div class="timeline">
-        <label for="seek">Позиция</label
-        ><input
-          id="seek"
-          type="range"
-          min="0"
-          max="0"
-          value="0"
-          step="0.1"
-        /><output id="clock">00:00 / 00:00</output>
-      </div>
-      <div class="row">
-        <button id="toggle">Воспроизвести</button
-        ><button id="mute">Без звука</button
-        ><label
-          >Громкость
-          <input
-            id="volume"
-            type="range"
-            min="0"
-            max="1"
-            step="0.01"
-            value="1" /></label
-        ><label
-          >Скорость
-          <select id="speed">
-            <option value="0.5">0,5×</option>
-            <option value="0.75">0,75×</option>
-            <option value="1" selected>1×</option>
-            <option value="1.25">1,25×</option>
-            <option value="1.5">1,5×</option>
-            <option value="1.75">1,75×</option>
-            <option value="2">2×</option>
-          </select></label
-        ><button id="fullscreen">Полный экран</button
-        ><button id="mini">Мини-плеер</button><button id="more">Ещё</button
-        ><button id="watch-open">Смотреть вместе</button>
-      </div>
-      <div id="extras" hidden>
-        <div class="row">
-          <label
-            >Субтитры
-            <select id="tracks">
-              <option value="">Выключены</option>
-            </select></label
-          ><button id="subtitle-file">Открыть SRT/VTT…</button
-          ><label
-            >Язык
-            <input id="language" placeholder="ru, en…" maxlength="50" /></label
-          ><label
-            >Сдвиг, с
-            <input
-              id="offset"
-              type="number"
-              min="-3600"
-              max="3600"
-              step="0.1"
-              value="0" /></label
-          ><button id="reset-position">Сбросить положение</button>
-        </div>
-        <p class="hint">
-          Положительный сдвиг задерживает субтитры. Текст можно перетащить
-          мышью.
-        </p>
-        <div class="row">
-          <button id="external">Открыть во внешнем плеере</button
-          ><button id="download">Скачать с текущей позиции</button
-          ><button id="open-local">Открыть видео…</button>
-        </div>
-      </div>
-      <p id="title"></p>
       <p id="watch-status" role="status" hidden></p>
-    </section>
+      <p id="error" role="alert" hidden></p>
+      <section id="controls" aria-label="Управление плеером">
+        <div class="bar">
+          <div class="group start">
+            <button id="mute" class="icon" type="button" aria-label="Выключить звук" title="Выключить звук (M)">
+              <svg class="when-sound" viewBox="0 0 24 24" aria-hidden="true"><path class="solid" d="M4 9.5h3l4.5-4v13L7 14.5H4z"/><path d="M15 9.2a4 4 0 0 1 0 5.6M17.8 6.6a7.6 7.6 0 0 1 0 10.8"/></svg>
+              <svg class="when-muted" viewBox="0 0 24 24" aria-hidden="true"><path class="solid" d="M4 9.5h3l4.5-4v13L7 14.5H4z"/><path d="M15.5 9.5l5 5M20.5 9.5l-5 5"/></svg>
+            </button>
+            <input id="volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="Громкость" title="Громкость (↑/↓)" />
+          </div>
+          <div class="group middle">
+            <button id="back" class="icon" type="button" aria-label="Назад на 10 секунд" title="Назад на 10 с (←)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5a8 8 0 1 1-7.6 5.5M12 4.5l2.4-2.3M12 4.5l2.4 2.3"/><text x="12" y="16.3">10</text></svg>
+            </button>
+            <button id="toggle" class="icon play" type="button" aria-label="Воспроизвести" title="Воспроизвести (пробел)">
+              <svg class="when-paused" viewBox="0 0 24 24" aria-hidden="true"><path class="solid" d="M8 5.2v13.6l11-6.8z"/></svg>
+              <svg class="when-playing" viewBox="0 0 24 24" aria-hidden="true"><path class="solid" d="M7.2 5.5h3v13h-3zM13.8 5.5h3v13h-3z"/></svg>
+            </button>
+            <button id="forward" class="icon" type="button" aria-label="Вперёд на 10 секунд" title="Вперёд на 10 с (→)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5a8 8 0 1 0 7.6 5.5M12 4.5L9.6 2.2M12 4.5L9.6 6.8"/><text x="12" y="16.3">10</text></svg>
+            </button>
+          </div>
+          <div class="group end">
+            <button id="gear" class="icon" type="button" aria-label="Настройки" title="Скорость, субтитры, смотреть вместе" aria-haspopup="true" aria-expanded="false" aria-controls="menu">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.19 5.24L10.53 2.72L13.47 2.72L13.81 5.24A7.0 7.0 0 0 1 15.50 5.94L17.53 4.40L19.60 6.47L18.06 8.50A7.0 7.0 0 0 1 18.76 10.19L21.28 10.53L21.28 13.47L18.76 13.81A7.0 7.0 0 0 1 18.06 15.50L19.60 17.53L17.53 19.60L15.50 18.06A7.0 7.0 0 0 1 13.81 18.76L13.47 21.28L10.53 21.28L10.19 18.76A7.0 7.0 0 0 1 8.50 18.06L6.47 19.60L4.40 17.53L5.94 15.50A7.0 7.0 0 0 1 5.24 13.81L2.72 13.47L2.72 10.53L5.24 10.19A7.0 7.0 0 0 1 5.94 8.50L4.40 6.47L6.47 4.40L8.50 5.94A7.0 7.0 0 0 1 10.19 5.24Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+            <button id="mini" class="icon" type="button" aria-label="Мини-плеер" title="Мини-плеер поверх окон">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect class="solid" x="12.5" y="12" width="6" height="4.5" rx="0.8"/></svg>
+            </button>
+            <button id="fullscreen" class="icon" type="button" aria-label="Полный экран" title="Полный экран (F)">
+              <svg class="when-window" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"/></svg>
+              <svg class="when-full" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v3.5A1.5 1.5 0 0 1 7.5 9H4M20 9h-3.5A1.5 1.5 0 0 1 15 7.5V4M15 20v-3.5a1.5 1.5 0 0 1 1.5-1.5H20M4 15h3.5A1.5 1.5 0 0 1 9 16.5V20"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="timeline">
+          <output id="current" aria-label="Текущее время">0:00</output>
+          <input id="seek" type="range" min="0" max="0" value="0" step="0.1" aria-label="Позиция" />
+          <output id="duration" aria-label="Длительность">0:00</output>
+        </div>
+        <div id="menu" role="group" aria-label="Настройки воспроизведения" hidden>
+          <div class="menu-section">
+            <label class="menu-row">Скорость
+              <select id="speed">
+                <option value="0.5">0,5×</option>
+                <option value="0.75">0,75×</option>
+                <option value="1" selected>1×</option>
+                <option value="1.25">1,25×</option>
+                <option value="1.5">1,5×</option>
+                <option value="1.75">1,75×</option>
+                <option value="2">2×</option>
+              </select></label>
+          </div>
+          <div class="menu-section">
+            <h3>Субтитры</h3>
+            <label class="menu-row">Дорожка
+              <select id="tracks"><option value="">Выкл.</option></select></label>
+            <label class="menu-row">Язык
+              <input id="language" placeholder="ru, en…" maxlength="50" /></label>
+            <label class="menu-row">Сдвиг, с
+              <input id="offset" type="number" min="-3600" max="3600" step="0.1" value="0" title="Положительный сдвиг задерживает субтитры" /></label>
+            <button id="subtitle-file" class="menu-item" type="button">Открыть SRT/VTT…</button>
+            <button id="reset-position" class="menu-item" type="button" title="Текст субтитров можно перетащить мышью">Вернуть субтитры на место</button>
+          </div>
+          <div class="menu-section" id="watch-section">
+            <h3>Смотреть вместе</h3>
+            <p id="watch-presence" class="menu-hint" hidden></p>
+            <button id="watch-detach" class="menu-item" type="button" hidden>Смотреть одному</button>
+            <button id="watch-open" class="menu-item" type="button">Настройки совместного просмотра…</button>
+          </div>
+          <div class="menu-section">
+            <h3>Ещё</h3>
+            <button id="external" class="menu-item" type="button">Открыть во внешнем плеере</button>
+            <button id="download" class="menu-item" type="button">Скачать с текущей позиции</button>
+            <button id="open-local" class="menu-item" type="button">Открыть видео…</button>
+          </div>
+        </div>
+      </section>
+    </main>
     <script type="module" src="player.js"></script>
   </body>
 </html>

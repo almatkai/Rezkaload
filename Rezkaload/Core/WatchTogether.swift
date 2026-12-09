@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import CryptoKit
 import Network
@@ -198,4 +199,129 @@ struct WatchMessage: Decodable {
     var media: WatchMedia?
     var state: WatchTimeline?
     var peers: [WatchPeer]?
+}
+
+/// AVKit and keyboard transport share this interception point. With no handler the
+/// superclass retains all solo playback semantics. Remote writes never re-enter it.
+final class RoomAwarePlayer: AVPlayer {
+    var roomControl: ((String, Double?) -> Void)? { didSet { configureFallback() } }
+    private var jumpObserver: NSObjectProtocol?
+    private var statusObserver: NSKeyValueObservation?
+    private var remoteSeeking = false
+    private var expectedRate: Float = 0
+    private var referencePosition = 0.0
+    private var referenceUptime = ProcessInfo.processInfo.systemUptime
+    private var expectedPosition: Double {
+        referencePosition + (ProcessInfo.processInfo.systemUptime - referenceUptime) * Double(expectedRate)
+    }
+    private func anchor(_ position: Double? = nil) {
+        referencePosition = position ?? currentTime().seconds
+        referenceUptime = ProcessInfo.processInfo.systemUptime
+    }
+    private func configureFallback() {
+        if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
+        statusObserver = nil; jumpObserver = nil
+        guard roomControl != nil else { return }
+        anchor(); expectedRate = super.rate
+        jumpObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemTimeJumped, object: nil, queue: .main) { [weak self] note in
+            guard let self, let item = note.object as? AVPlayerItem, item === self.currentItem,
+                  !self.applyingSuper, !self.remoteSeeking, self.roomControl != nil else { return }
+            let position = self.currentTime().seconds
+            guard position.isFinite, abs(position - self.expectedPosition) > 0.005 else { return }
+            let authoritative = self.expectedPosition
+            self.interception?("fallback.timeJumped")
+            _ = self.scrub(to: CMTime(seconds: position, preferredTimescale: 600))
+            self.remoteSeek(to: CMTime(seconds: max(0, authoritative), preferredTimescale: 600)) { _ in }
+        }
+        statusObserver = observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            guard let self, !self.applyingSuper, !self.remoteSeeking, self.roomControl != nil else { return }
+            let actual = self.rate
+            guard abs(actual - self.expectedRate) > 0.001 else { return }
+            self.interception?("fallback.timeControlStatus")
+            self.roomControl?(actual == 0 ? "pause" : "play", nil)
+        }
+    }
+    deinit { if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) } }
+    var interception: ((String) -> Void)?
+    private var applyingSuper = false
+    private var scrub: DispatchWorkItem?
+    private(set) var remoteGeneration = UUID()
+    private(set) var remoteRevision = -1
+
+    func tagRemote(generation: UUID, revision: Int) {
+        guard remoteGeneration != generation || remoteRevision != revision else { return }
+        remoteGeneration = generation; remoteRevision = revision
+        scrub?.cancel(); scrub = nil; remoteSeeking = false
+    }
+    func remotePause() { anchor(); expectedRate = 0; applyingSuper = true; defer { applyingSuper = false }; super.pause() }
+    func remoteRate(_ value: Float) { anchor(); expectedRate = value; applyingSuper = true; defer { applyingSuper = false }; super.rate = value }
+    func remoteSeek(to time: CMTime, completion: @escaping (Bool) -> Void) {
+        applyingSuper = true; remoteSeeking = true; anchor(time.seconds)
+        defer { applyingSuper = false }
+        let generation = remoteGeneration, revision = remoteRevision
+        super.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] success in
+            if let self, self.remoteGeneration == generation, self.remoteRevision == revision {
+                self.anchor(); self.remoteSeeking = false
+            }
+            completion(success)
+        }
+    }
+    private func route(_ action: String, _ value: Double? = nil) -> Bool {
+        guard !applyingSuper else { return false }
+        interception?(action)
+        guard let roomControl else { return false }
+        roomControl(action, value); return true
+    }
+    override func play() { if !route("play") { super.play() } }
+    override func pause() { if !route("pause") { super.pause() } }
+    override func playImmediately(atRate rate: Float) {
+        if !applyingSuper, roomControl != nil { _ = route("playAtRate", Double(rate)) }
+        else { super.playImmediately(atRate: rate) }
+    }
+    override var rate: Float {
+        get { super.rate }
+        set {
+            guard !applyingSuper, roomControl != nil else { super.rate = newValue; return }
+            if newValue < 0 { _ = scrub(to: CMTime(seconds: max(0, currentTime().seconds - 10), preferredTimescale: 600)) }
+            else if newValue == 0 { _ = route("pause") }
+            else if super.rate == 0 { _ = route(newValue == super.defaultRate ? "play" : "playAtRate", Double(newValue)) }
+            else { _ = route("rate", Double(newValue)) }
+        }
+    }
+    override var defaultRate: Float {
+        get { super.defaultRate }
+        set { if !route("rate", Double(newValue)) { super.defaultRate = newValue } }
+    }
+    private func scrub(to time: CMTime, completion: ((Bool) -> Void)? = nil) -> Bool {
+        guard !applyingSuper, roomControl != nil else { return false }
+        interception?("seek")
+        scrub?.cancel()
+        let generation = remoteGeneration, revision = remoteRevision
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.remoteGeneration == generation, self.remoteRevision == revision else { completion?(false); return }
+            self.roomControl?("seek", time.seconds); completion?(false)
+        }
+        scrub = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
+        return true
+    }
+    override func seek(to time: CMTime) { if !scrub(to: time) { super.seek(to: time) } }
+    override func seek(to time: CMTime, completionHandler: @escaping (Bool) -> Void) {
+        if !scrub(to: time, completion: completionHandler) { super.seek(to: time, completionHandler: completionHandler) }
+    }
+    override func seek(to time: CMTime, toleranceBefore: CMTime, toleranceAfter: CMTime) {
+        if !scrub(to: time) { super.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) }
+    }
+    override func seek(to time: CMTime, toleranceBefore: CMTime, toleranceAfter: CMTime, completionHandler: @escaping (Bool) -> Void) {
+        if !scrub(to: time, completion: completionHandler) { super.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter, completionHandler: completionHandler) }
+    }
+    override func seek(to date: Date) {
+        guard roomControl != nil else { super.seek(to: date); return }
+        guard let current = currentItem?.currentDate() else { return }
+        _ = scrub(to: CMTime(seconds: currentTime().seconds + date.timeIntervalSince(current), preferredTimescale: 600))
+    }
+    override func seek(to date: Date, completionHandler: @escaping (Bool) -> Void) {
+        guard roomControl != nil else { super.seek(to: date, completionHandler: completionHandler); return }
+        seek(to: date); completionHandler(false)
+    }
 }

@@ -6,6 +6,7 @@ import Security
 final class WatchRoom {
     typealias JSON = [String: Any]
     struct Configuration {
+        var persistentCode: String?
         var reservationMS = 60_000.0
         var maxAgeMS = 43_200_000.0
         var authTimeoutMS = 10_000.0
@@ -64,6 +65,14 @@ final class WatchRoom {
     init(now: @escaping () -> Double, configuration: Configuration = Configuration()) {
         self.now = now; config = configuration
         state = WatchTimeline(revision: 0, paused: true, position: 0, rate: 1, at: now(), reason: "empty")
+    }
+    /// Construct the persistent room locally, before exposing the listener. The host
+    /// authenticates with a private reservation rather than racing remote create().
+    func reservePersistentHost(name: String) -> JSON? {
+        guard let persistentCode = config.persistentCode, code == nil else { return nil }
+        code = persistentCode; created = now(); lastSnapshot = now()
+        let peer = Peer(name: name, isHost: true); peers = [peer]
+        return ["type": "resume", "code": persistentCode, "participantId": peer.id, "resumeToken": peer.token]
     }
     private static func random(_ count: Int) -> Data {
         var bytes = [UInt8](repeating: 0, count: count)
@@ -124,7 +133,7 @@ final class WatchRoom {
             guard code == nil else { error(id, "capacity"); return }
             let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
             let raw = Self.random(12).map { alphabet[Int($0 & 31)] }
-            code = stride(from: 0, to: 12, by: 4).map { String(raw[$0..<$0+4]) }.joined(separator: "-")
+            code = config.persistentCode ?? stride(from: 0, to: 12, by: 4).map { String(raw[$0..<$0+4]) }.joined(separator: "-")
             created = now(); lastSnapshot = now(); epoch = 0; barrier = 0; media = nil; desiredPlaying = false
             state = WatchTimeline(revision: 0, paused: true, position: 0, rate: 1, at: now(), reason: "empty")
             let peer = Peer(name: message["name"] as! String, isHost: true); peers = [peer]; attach(connection, peer)
@@ -132,6 +141,7 @@ final class WatchRoom {
         }
         guard let code, (try? WatchProtocol.roomCode(message["code"] as! String)) == (try? WatchProtocol.roomCode(code)), !expire() else { error(id, "not_found"); return }
         if message["type"] as? String == "join" {
+            peers.removeAll { !$0.isHost && $0.connection == nil }
             guard peers.count < 2 else { error(id, "full"); return }
             let peer = Peer(name: message["name"] as! String, isHost: false); peers.append(peer); attach(connection, peer)
         } else {
@@ -222,10 +232,10 @@ final class WatchRoom {
     }
     @discardableResult private func expire() -> Bool {
         guard code != nil else { return false }
-        if now() - created >= config.maxAgeMS { close(reason: "expired"); return true }
-        if peers.contains(where: { $0.isHost && $0.connection == nil && now() >= $0.expires }) { close(reason: "host_timeout"); return true }
+        if config.persistentCode == nil && now() - created >= config.maxAgeMS { close(reason: "expired"); return true }
+        if config.persistentCode == nil && peers.contains(where: { $0.isHost && $0.connection == nil && now() >= $0.expires }) { close(reason: "host_timeout"); return true }
         let count = peers.count
-        peers.removeAll { $0.connection == nil && now() >= $0.expires }
+        peers.removeAll { $0.connection == nil && now() >= $0.expires && !(config.persistentCode != nil && $0.isHost) }
         if peers.count != count { broadcast() }
         if peers.isEmpty { close(reason: "empty"); return true }
         return false
@@ -293,7 +303,7 @@ final class WatchRoom {
             && (m["participantId"] as? String)?.range(of: "^[0-9a-f-]{36}$", options: .regularExpression) != nil
             && (m["resumeToken"] as? String)?.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil
         case "ping": return keys("t0") && (number(m["t0"]).map { $0 >= 0 } ?? false)
-        case "media": return keys("descriptor") && (m["descriptor"] as? JSON).map(validDescriptor) == true
+        case "media": return keys("descriptor") && (m["descriptor"] is NSNull || (m["descriptor"] as? JSON).map(validDescriptor) == true)
         case "ready": return keys("epoch", "barrier", "ready", "buffering", "duration") && integer(m["epoch"]) && integer(m["barrier"]) && boolean(m["ready"]) && boolean(m["buffering"]) && (m["duration"] == nil || duration(m["duration"]))
         case "control":
             guard keys("epoch", "revision", "action", "position", "rate"), integer(m["epoch"]), integer(m["revision"]), let action = m["action"] as? String, ["play", "pause", "seek", "rate"].contains(action) else { return false }

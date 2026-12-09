@@ -91,6 +91,30 @@ test('only host selects media or closes; media resets epoch/readiness/rate/timel
   assert.equal((await host.closed).code, 1000);
 });
 
+test('v2: host media null removes media, bumps epoch/barrier, resets ready and pauses at 0; guest forbidden', async t => {
+  const { host, guest, state } = await prepared(t);
+  const playing = await guest.control(state, 'play');
+  await guest.fail('media', { descriptor: null }, 'forbidden');
+  const cleared = await host.request('media', { descriptor: null });
+  assert.equal(cleared.media, null);
+  assert.equal(cleared.epoch, playing.epoch + 1);
+  assert.ok(cleared.barrier > playing.barrier);
+  assert.ok(cleared.state.revision > playing.state.revision);
+  assert.equal(cleared.state.paused, true);
+  assert.equal(cleared.state.position, 0);
+  assert.equal(cleared.state.rate, 1);
+  assert.equal(cleared.state.reason, 'media');
+  assert.ok(cleared.peers.every(p => !p.ready && !p.buffering && p.duration === undefined));
+  const seen = await guest.wait('snapshot', m => m.epoch === cleared.epoch);
+  assert.equal(seen.media, null);
+  await guest.fail('ready', { epoch: cleared.epoch, barrier: cleared.barrier, ready: true, buffering: false }, 'not_ready');
+  await guest.fail('control', { epoch: cleared.epoch, revision: cleared.state.revision, action: 'play' }, 'not_ready');
+  await host.fail('media', { descriptor: undefined }, 'bad_message');
+  const again = await host.request('media', { descriptor: catalog });
+  assert.equal(again.epoch, cleared.epoch + 1);
+  assert.deepEqual(again.media, catalog);
+});
+
 test('both control scheduled play/rate, immediate pause and paused seek; play/pause ignore local currentTime', async t => {
   const { host, guest, state } = await prepared(t);
   let s = await guest.control(state, 'play');

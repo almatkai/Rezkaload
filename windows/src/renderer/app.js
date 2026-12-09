@@ -1,4 +1,5 @@
-import { installWatchDialog } from './watch-dialog.js';
+import { installWatchDialog, mediaSummary } from './watch-dialog.js';
+import { humanMessage } from '../core/watch-invite.js';
 import {
   statuses,
   finished,
@@ -159,6 +160,7 @@ async function loadCatalog(url, fromSearch = false) {
     const c = await api.catalog(url);
     if (gen !== generation) return;
     catalog = c;
+    renderOffer(lastWatch);
     source = null;
     path = [];
     voice = null;
@@ -685,8 +687,44 @@ document.addEventListener("keydown", (e) => {
     openSettings();
   }
 });
-installWatchDialog(api, $('watch-open'));
+installWatchDialog(api, $('watch-open'), { presence: $('watch-presence') });
+// v2 offer card: what the partner is watching, first in the window. Opens only on «Подключиться».
+let offerBusy = false;
+function samePage(a, b) {
+  const clean = (value) => String(value ?? '').replace(/[?#].*$/, '').replace(/\/+$/, '');
+  return Boolean(a && b) && clean(a) === clean(b);
+}
+function renderOffer(watch) {
+  const offer = watch?.offer;
+  $('watch-offer').hidden = !offer;
+  if (!offer) return;
+  const media = offer.media;
+  const who = offer.isHost ? 'В комнате' : `${offer.hostName || 'Собеседник'} смотрит`;
+  $('offer-title').textContent = `${who} «${media.title}»`;
+  $('offer-meta').textContent = mediaSummary(media);
+  const poster = media.kind === 'catalog' && catalog?.posterURL && samePage(catalog.pageURL, media.pageURL) ? catalog.posterURL : '';
+  $('offer-poster').hidden = !poster;
+  if (poster && $('offer-poster').getAttribute('src') !== poster) $('offer-poster').src = poster;
+  const message = offer.error ? humanMessage(offer.error) : '';
+  $('offer-error').textContent = message;
+  $('offer-error').hidden = !message;
+  const accept = $('offer-accept');
+  accept.textContent = offer.opening ? 'Открываем…' : message ? 'Повторить'
+    : media.kind === 'local' ? 'Выбрать свою копию…' : 'Подключиться';
+  accept.title = media.kind === 'local' ? 'Сам файл не передаётся. Нужна копия с тем же содержимым.' : '';
+  accept.disabled = offerBusy || offer.opening;
+}
+let lastWatch = null;
+$('offer-accept').onclick = async () => {
+  offerBusy = true; renderOffer(lastWatch);
+  try { error(''); await api.watchAccept(); }
+  catch (e) { error(humanMessage(e)); }
+  finally { offerBusy = false; renderOffer(lastWatch); }
+};
+$('offer-dismiss').onclick = () => api.watchDismiss().catch((e) => error(humanMessage(e)));
+api.watchState().then((w) => { lastWatch = w; renderOffer(w); }).catch(() => {});
 api.subscribe((next) => {
+  if (next.watch) { lastWatch = next.watch; renderOffer(next.watch); }
   // Watch updates are partial; they must not erase queue/settings state.
   if (!next.items) return;
   state = { ...state, ...next };

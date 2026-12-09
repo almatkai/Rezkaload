@@ -59,7 +59,8 @@ function validMessage(message) {
       && typeof message.participantId === 'string' && /^[0-9a-f-]{36}$/u.test(message.participantId)
       && typeof message.resumeToken === 'string' && /^[A-Za-z0-9_-]{43}$/u.test(message.resumeToken);
     case 'ping': return keys('t0') && number(message.t0) && message.t0 >= 0;
-    case 'media': return keys('descriptor') && validateDescriptor(message.descriptor);
+    // v2: a null descriptor removes the media from the room ("watch alone").
+    case 'media': return keys('descriptor') && (message.descriptor === null || validateDescriptor(message.descriptor));
     case 'ready': return keys('epoch', 'barrier', 'ready', 'buffering', 'duration') && integer(message.epoch) && integer(message.barrier)
       && typeof message.ready === 'boolean' && typeof message.buffering === 'boolean'
       && (message.duration === undefined || duration(message.duration));
@@ -262,7 +263,13 @@ export function createWatchServer(options = {}) {
     const room = rooms.get(normalizeCode(message.code));
     if (!room || expireRoom(room, now())) { error(connection.socket, 'not_found'); return; }
     if (message.type === 'join') {
-      if (room.peers.length >= 2) { error(connection.socket, 'full'); return; }
+      if (room.peers.length >= 2) {
+        // v2: a returning guest with the right code replaces its own disconnected reservation
+        // (the old participantId/resumeToken become invalid). A connected guest still means full.
+        const stale = room.peers.find(item => !item.isHost && !item.socket);
+        if (!stale) { error(connection.socket, 'full'); return; }
+        room.peers = room.peers.filter(item => item !== stale);
+      }
       const peer = makePeer(message.name, false);
       room.peers.push(peer);
       attach(connection, room, peer);

@@ -290,24 +290,32 @@ struct ContentView: View {
                 } label: { Label("Скачать видео", systemImage: "arrow.down.to.line") }
                     .disabled(media.spec == nil || directoryVM.directory == nil)
 
-                Button {
-                    watchStream()
-                } label: { Label("Смотреть онлайн", systemImage: "play.fill") }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(media.streamItem == nil)
-                    .help("Смотреть в плеере приложения без скачивания на диск")
+                HStack {
+                    Button { watchStream() } label: { Label("Смотреть онлайн", systemImage: "play.fill") }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(media.streamItem == nil)
+                        .help("Смотреть в плеере приложения без скачивания на диск")
+                    Button {
+                        guard watch.partnerName != nil else { openWindow(id: "player"); watch.showsSheet = true; return }
+                        watchStream(together: true)
+                    } label: { Label("Смотреть вместе", systemImage: "person.2") }
+                        .disabled(media.streamItem == nil)
+                }
             }
         }
     }
 
-    private func watchStream() {
+    private func watchStream(together: Bool = false) {
         guard let stream = media.streamItem else { return }
         var itemID: UUID?
         if let spec = media.spec {
             let item = downloadVM.recordStream(spec: spec, streamItem: stream, directory: directoryVM.directory)
             itemID = item.id
         }
-        player.stream(stream, downloadItemID: itemID)
+        if !together { watch.watchAlone(); player.setWatchManaged(false) }
+        else { player.setWatchManaged(true) }
+        player.stream(stream, downloadItemID: itemID, watchTogether: together)
+        if together { watch.shareCurrentWhenConnected() }
         openWindow(id: "player")
         NSApp.activate(ignoringOtherApps: true)
     }

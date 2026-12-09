@@ -53,6 +53,7 @@ public final class WatchHost: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var sockets: [UUID: Socket] = [:]
     private var room: WatchRoom!
+    public private(set) var ownerCredentials: [String: String]?
     private var startCompletion: ((Result<URL, Error>) -> Void)?
     private var stopped = false
     private var started = false
@@ -60,19 +61,25 @@ public final class WatchHost: @unchecked Sendable {
     /// Called on the host serial queue, without payloads, codes or tokens.
     public var onFailure: ((String) -> Void)?
 
-    public convenience init() { self.init(address: nil, port: nil, addresses: TailscaleAddress.all) }
+    public convenience init() { self.init(persistentCode: nil) }
+    public convenience init(persistentCode: String?, hostName: String = "Host") {
+        var configuration = WatchRoom.Configuration()
+        configuration.persistentCode = persistentCode
+        self.init(address: nil, port: nil, addresses: TailscaleAddress.all, roomConfiguration: configuration, hostName: hostName)
+    }
     /// Explicit SPI for local integration harnesses, never called by app code.
     @_spi(Testing) public convenience init(loopbackPort: UInt16 = 0, simulateBackpressure: Bool = false) {
         self.init(address: "127.0.0.1", port: loopbackPort, addresses: TailscaleAddress.all,
                   bufferedBytes: { simulateBackpressure ? 65536 : $0 })
     }
-    init(address: String?, port: UInt16?, addresses: @escaping () -> Set<String>, bufferedBytes: @escaping (Int) -> Int = { $0 }, roomConfiguration: WatchRoom.Configuration = .init(), monitorAddress: Bool? = nil) {
+    init(address: String?, port: UInt16?, addresses: @escaping () -> Set<String>, bufferedBytes: @escaping (Int) -> Int = { $0 }, roomConfiguration: WatchRoom.Configuration = .init(), monitorAddress: Bool? = nil, hostName: String = "Host") {
         precondition(address == nil || address == "127.0.0.1")
         testAddress = address; requestedPort = port; self.addresses = addresses; self.bufferedBytes = bufferedBytes
         monitorsAddress = monitorAddress ?? (address == nil)
         let wall = Date().timeIntervalSince1970 * 1000, mono = ProcessInfo.processInfo.systemUptime
         clock = { wall + (ProcessInfo.processInfo.systemUptime - mono) * 1000 }
         room = WatchRoom(now: clock, configuration: roomConfiguration)
+        ownerCredentials = room.reservePersistentHost(name: hostName) as? [String: String]
         room.send = { [weak self] id, value in self?.send(id, value) }
         room.closeSocket = { [weak self] id, code in self?.close(id, code: code) }
         room.didClose = { [weak self] _ in

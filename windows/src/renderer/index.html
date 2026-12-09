@@ -24,9 +24,22 @@
       </form>
       <button id="open-local">Открыть видео…</button
       ><button id="watch-open">Смотреть вместе</button
+      ><span id="watch-presence" class="watch-presence-text" role="status" hidden></span
       ><button id="settings-open">Настройки</button>
     </header>
     <p id="error" role="alert" hidden></p>
+    <section id="watch-offer" aria-label="Предложение посмотреть вместе" hidden>
+      <img id="offer-poster" alt="" hidden />
+      <div class="offer-text">
+        <h2 id="offer-title"></h2>
+        <p id="offer-meta" class="muted"></p>
+        <p id="offer-error" role="alert" hidden></p>
+      </div>
+      <div class="offer-actions">
+        <button id="offer-accept" class="primary">Подключиться</button
+        ><button id="offer-dismiss">Не сейчас</button>
+      </div>
+    </section>
     <main>
       <section id="library">
         <div class="section-title">

@@ -23,7 +23,9 @@ export class WatchTransport {
     listen('error', () => this.failed());
     this.timer = interval ? setInterval(() => this.tick(), interval) : null;
   }
-  get roomMode() { return ['connecting', 'connected', 'reconnecting'].includes(this.snapshot.status); }
+  // v2: the partner link stays connected in the background, so only the player bound to the
+  // room's media is in room mode; every other window is an ordinary solo player.
+  get roomMode() { return !!this.snapshot.bound && ['connecting', 'connected', 'reconnecting'].includes(this.snapshot.status); }
   get connected() { return this.snapshot.status === 'connected' && this.snapshot.bound && !!this.snapshot.media && !!this.snapshot.state; }
   update(next) {
     const old = this.snapshot;
@@ -42,10 +44,12 @@ export class WatchTransport {
       // A revision/generation owns all pending seeks, scheduled starts and play promises.
       if (this.roomMode || old.bound) this.video.pause();
     }
-    if (!this.roomMode && old.status !== next.status) this.video.playbackRate = this.soloRate ?? 1;
-    const text = next.status === 'reconnecting' ? 'Связь потеряна — видео приостановлено' :
-      this.roomMode && !next.bound ? (next.media?.kind === 'local' ? 'Выберите свою копию файла в «Смотреть вместе»' : 'Это видео не связано с комнатой') :
-      this.connected ? (next.state.paused ? 'Общий просмотр на паузе' : 'Смотрим вместе') : '';
+    if (!this.roomMode && (old.status !== next.status || !!old.bound !== !!next.bound)) this.video.playbackRate = this.soloRate ?? 1;
+    const waiting = this.connected && next.peers?.some(p => p.id !== next.participantId && (!p.connected || !p.ready));
+    const other = next.peers?.find(p => p.id !== next.participantId);
+    const text = !next.bound ? '' : next.status === 'reconnecting' ? 'Связь потеряна — видео приостановлено' :
+      this.connected ? (!other ? 'Ждём собеседника' : !other.connected ? `${other.name} не в сети` :
+        next.state.paused && waiting ? `Ждём ${other.name}` : next.state.paused ? 'Общий просмотр на паузе' : `Вместе с ${other.name}`) : '';
     this.onStatus(text);
     this.tick();
   }

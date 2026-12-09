@@ -73,7 +73,35 @@ test('unknown room, invalid/foreign token or id, and already-connected resume ar
   await extra.fail('resume', resumeFields(joined, { resumeToken: welcome.resumeToken }), 'forbidden');
   await extra.fail('resume', resumeFields(joined, { participantId: '00000000-0000-0000-0000-000000000000' }), 'forbidden');
   await extra.fail('resume', resumeFields(joined, { resumeToken: 'bad' }), 'bad_message');
-  await extra.fail('join', { code: joined.code, name: 'Other' }, 'full');
+});
+
+test('v2: join with the right code replaces a disconnected guest reservation; connected guest means full', async t => {
+  const { client, host, guest, welcome, joined } = await pair(t);
+  const third = await client();
+  await third.fail('join', { code: welcome.code, name: 'Third' }, 'full');
+  const mark = host.messages.length;
+  guest.ws.terminate();
+  await guest.closed;
+  const gone = await host.wait('snapshot', m => m.state.reason === 'disconnect', mark);
+  assert.equal(gone.peers.length, 2);
+  const returned = await client();
+  await returned.fail('join', { code: '0000-0000-0000', name: 'Guest' }, 'not_found');
+  const again = await returned.request('join', { code: welcome.code.toLowerCase(), name: 'Guest again' }, 'welcome');
+  assert.notEqual(again.participantId, joined.participantId);
+  assert.notEqual(again.resumeToken, joined.resumeToken);
+  assert.equal(again.isHost, false);
+  assert.equal(again.peers.length, 2);
+  assert.deepEqual(again.peers.map(p => p.name).sort(), ['Guest again', 'Host']);
+  assert.ok(again.peers.every(p => p.connected));
+  assert.ok(again.barrier > gone.barrier);
+  const stale = await client();
+  await stale.fail('resume', resumeFields(joined), 'forbidden');
+  await stale.fail('join', { code: welcome.code, name: 'Fourth' }, 'full');
+  // The host reservation is never replaceable by a join.
+  host.ws.terminate();
+  await host.closed;
+  await returned.wait('snapshot', m => m.peers.some(p => p.isHost && !p.connected));
+  await stale.fail('join', { code: welcome.code, name: 'Usurper' }, 'full');
 });
 
 test('guest leave removes reservation immediately and invalidates resume token; next join creates barrier', async t => {

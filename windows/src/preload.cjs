@@ -33,11 +33,29 @@ const methods = [
   "watchControl",
   "watchReady",
   "watchLocal",
+  "watchJoin",
+  "watchAccept",
+  "watchDismiss",
+  "watchDetach",
+  "watchForget",
+  "watchReconnect",
 ];
+// Electron wraps handler errors as "Error invoking remote method 'rezka:x': Error: …".
+// Only the handler's own (already user-facing) message may reach the interface.
+const clean = (error) =>
+  new Error(
+    String(error?.message ?? error ?? "")
+      .replace(/^Error invoking remote method '[^']*':\s*/, "")
+      .replace(/^(?:[A-Za-z]*Error:\s*)+/, "")
+      .trim() || "Не удалось выполнить действие",
+  );
 const api = Object.fromEntries(
   methods.map((name) => [
     name,
-    (...args) => ipcRenderer.invoke(`rezka:${name}`, ...args),
+    (...args) =>
+      ipcRenderer.invoke(`rezka:${name}`, ...args).catch((error) => {
+        throw clean(error);
+      }),
   ]),
 );
 api.subscribe = (listener) => {

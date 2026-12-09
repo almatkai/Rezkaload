@@ -115,6 +115,31 @@ if (tailscale) {
     console.log('INTEROP: create/join/full/not_found/media/ready/play/seek/stale/pause/rate/buffering/disconnect/resume/close verified');
   });
 
+  test('Swift v2 media null and disconnected guest replacement', { timeout: 15000 }, async t => {
+    const { url } = await start(t);
+    const a = new WatchSession(), b = new WatchSession(), replacement = new WatchSession();
+    t.after(() => [a,b,replacement].forEach(c => c.dispose()));
+    a.connect({endpoint:url,name:'Host'});
+    const created = await until(a,s => s.status === 'connected','create');
+    b.connect({endpoint:url,name:'Guest',code:created.code});
+    await both(a,b,s => s.peers.length === 2,'pair');
+    a.share(fixture.localDescriptor);
+    await both(a,b,s => s.media != null,'share');
+    const epoch = a.snapshot().epoch, barrier = a.snapshot().barrier;
+    a.send({v:1,type:'media',descriptor:null});
+    await both(a,b,s => s.media === null && s.epoch === epoch + 1,'clear media');
+    assert.equal(a.snapshot().barrier,barrier + 1);
+    assert.equal(a.snapshot().state.position,0);
+    assert.equal(a.snapshot().state.reason,'media');
+    assert.ok(a.snapshot().peers.every(p => !p.ready));
+    b.dispose();
+    await until(a,s => s.peers.some(p => !p.connected),'disconnect');
+    replacement.connect({endpoint:url,name:'Replacement',code:created.code});
+    await until(replacement,s => s.status === 'connected','replacement');
+    assert.ok(replacement.snapshot().peers.some(p => p.name === 'Replacement'));
+    a.close();
+  });
+
   test('Swift transport heartbeat and auth deadlines match Node semantics', { timeout: 40000 }, async t => {
     const { url } = await start(t);
     const stalled = new WebSocket(url, {autoPong:false}); stalled.on('error',()=>{}); t.after(()=>stalled.terminate());

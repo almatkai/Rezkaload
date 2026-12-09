@@ -29,14 +29,14 @@ export class WatchSession extends EventEmitter {
   }
   // Explicit allow-list: the resume credential never crosses IPC.
   snapshot() {
-    return structuredClone({status:this.status,error:this.message??'',code:this.room?.code??null,participantId:this.identity?.participantId??null,isHost:this.identity?.isHost??false,epoch:this.room?.epoch??0,barrier:this.room?.barrier??0,media:this.room?.media??null,state:this.room?.state??null,peers:this.room?.peers??[],clockOffset:this.offset});
+    return structuredClone({status:this.status,error:this.message??'',errorCode:this.errorCode??'',code:this.room?.code??null,participantId:this.identity?.participantId??null,isHost:this.identity?.isHost??false,epoch:this.room?.epoch??0,barrier:this.room?.barrier??0,media:this.room?.media??null,state:this.room?.state??null,peers:this.room?.peers??[],clockOffset:this.offset});
   }
   changed() { this.emit('change',this.snapshot()); }
   connect({endpoint,name,code} = {}) {
     if (!['idle','closed','error'].includes(this.status)) throw Error('Сначала выйдите из текущей комнаты');
     const url = wire.endpoint(endpoint), displayName = wire.boundedText(name,80);
     const normalized = code ? wire.roomCode(code) : null;
-    this.dispose(); this.room = null; this.identity = null; this.samples=[]; this.offset=0; this.message=''; this.attempt=0;
+    this.dispose(); this.room = null; this.identity = null; this.samples=[]; this.offset=0; this.message=''; this.errorCode=''; this.attempt=0;
     this.url=url; this.auth={v:1,type:normalized?'join':'create',name:displayName,...(normalized?{code:normalized}:{})};
     this.stopped=false; this.open(false);
     return this.snapshot();
@@ -77,7 +77,7 @@ export class WatchSession extends EventEmitter {
       if(value.type==='welcome') {
         if(typeof value.resumeToken!=='string' || !/^[A-Za-z0-9_-]{43}$/.test(value.resumeToken) || typeof value.isHost!=='boolean') throw Error('auth');
         this.identity={participantId:wire.boundedText(value.participantId,128),resumeToken:value.resumeToken,isHost:value.isHost};
-        clearTimeout(this.deadline); this.attempt=0; this.status='connected'; this.message='';
+        clearTimeout(this.deadline); this.attempt=0; this.status='connected'; this.message=''; this.errorCode='';
         clearInterval(this.clockTimer); this.pings=new Set(); this.ping(); this.clockTimer=setInterval(()=>this.ping(),2000);
       }
       if(!this.samples.length) this.offset=next.serverTime-this.now();
@@ -92,10 +92,11 @@ export class WatchSession extends EventEmitter {
       this.samples.push({rtt,offset:value.serverTime-(value.t0+receivedAt)/2}); this.samples=this.samples.slice(-8);
       this.offset=[...this.samples].sort((a,b)=>a.rtt-b.rtt)[0].offset; this.changed(); return;
     }
-    if(value.type==='closed') { this.dispose(); this.identity=null; this.status='closed'; this.message='Комната закрыта'; this.changed(); return; }
+    if(value.type==='closed') { this.dispose(); this.identity=null; this.status='closed'; this.message='Комната закрыта'; this.errorCode='closed'; this.changed(); return; }
     if(value.type==='error') {
+      this.errorCode=['bad_message','not_found','full','forbidden','stale','not_ready','rate_limited','capacity','mismatch'].includes(value.code)?value.code:'error';
       this.message=({not_found:'Комната не найдена. Создайте новую.',full:'В комнате уже два участника',forbidden:'Действие недоступно',mismatch:'Длительности видео не совпадают',not_ready:'Ожидаем готовности обоих участников',stale:'Состояние обновилось. Повторите действие.',rate_limited:'Слишком много команд'})[value.code]??'Сервер отклонил действие';
-      if(['not_found','full','forbidden','capacity','bad_message'].includes(value.code) && this.status!=='connected') this.terminal(this.message);
+      if(['not_found','full','forbidden','capacity','bad_message'].includes(value.code) && this.status!=='connected') this.terminal(this.message, this.errorCode);
       else this.changed();
       return;
     }
@@ -109,17 +110,18 @@ export class WatchSession extends EventEmitter {
     ++this.generation; clearTimeout(this.deadline); clearInterval(this.clockTimer);
     this.socket?.close();
     const tailnet = wire.isTailscaleHost(new URL(this.url).hostname);
-    if(!this.identity || this.attempt>=5) { this.terminal(tailnet ? wire.TAILSCALE_CONNECTION_ERROR : 'Связь потеряна. Подключитесь заново.'); return; }
+    if(!this.identity || this.attempt>=5) { this.terminal(tailnet ? wire.TAILSCALE_CONNECTION_ERROR : 'Связь потеряна. Подключитесь заново.', 'unreachable'); return; }
     this.status='reconnecting'; this.message=tailnet ? wire.TAILSCALE_CONNECTION_ERROR : 'Связь потеряна'; this.changed();
     const delay=Math.min(8000,500*2**this.attempt++)*(.75+this.random()*.5);
     this.retryTimer=setTimeout(()=>this.open(true),delay);
   }
-  terminal(message) { this.dispose(); this.identity=null; this.status='error'; this.message=message; this.changed(); }
+  terminal(message, code='error') { this.dispose(); this.identity=null; this.status='error'; this.message=message; this.errorCode=code; this.changed(); }
   dispose() { this.stopped=true; ++this.generation; clearTimeout(this.retryTimer); clearTimeout(this.deadline); clearInterval(this.clockTimer); this.pings?.clear(); this.socket?.close(); this.socket=null; }
   requireRoom() { if(this.status!=='connected'||!this.room) throw Error('Нет связи с комнатой'); }
-  share(value) { this.requireRoom(); if(!this.identity.isHost) throw Error('Выбор видео доступен создателю'); this.send({v:1,type:'media',descriptor:wire.descriptor(value)}); }
+  // v2: null removes the media from the room («Смотреть одному»).
+  share(value) { this.requireRoom(); if(!this.identity.isHost) throw Error('Выбор видео доступен создателю'); this.send({v:1,type:'media',descriptor:value===null?null:wire.descriptor(value)}); }
   control(value) { this.requireRoom(); this.send({v:1,type:'control',epoch:this.room.epoch,revision:this.room.state.revision,...wire.control(value)}); }
   ready(value) { this.requireRoom(); const r=wire.ready(value); if(r.epoch!==this.room.epoch||r.barrier!==this.room.barrier) return; this.send({v:1,type:'ready',...r}); }
-  leave() { try { this.send({v:1,type:'leave'}); } catch {} this.dispose(); this.room=null; this.identity=null; this.status='idle'; this.message=''; this.changed(); }
+  leave() { try { this.send({v:1,type:'leave'}); } catch {} this.dispose(); this.room=null; this.identity=null; this.status='idle'; this.message=''; this.errorCode=''; this.changed(); }
   close() { this.requireRoom(); if(!this.identity.isHost) throw Error('Только создатель может закрыть комнату'); this.send({v:1,type:'close'}); this.dispose(); this.identity=null; this.status='closed'; this.changed(); }
 }

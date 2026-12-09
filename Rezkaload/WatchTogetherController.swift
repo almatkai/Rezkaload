@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Combine
 import Foundation
+import Security
 
 /// One native socket and timeline owner for the whole app. Credentials never enter defaults or views.
 @MainActor
@@ -9,11 +10,13 @@ final class WatchTogetherController: ObservableObject {
     @Published var server: String
     @Published var name: String
     @Published var showsSheet = false
+    @Published private(set) var partnerName: String?
+    private var startupTask: Task<Void, Never>?
     @Published private(set) var code: String?
     @Published private(set) var isHost = false
     @Published private(set) var connected = false
     @Published private(set) var isActive = false
-    @Published private(set) var status = "Укажите сервер совместного просмотра"
+    @Published private(set) var status = "Собеседник ещё не приглашён"
     @Published private(set) var error: String?
     @Published private(set) var media: WatchMedia?
     @Published private(set) var peers: [WatchPeer] = []
@@ -49,6 +52,8 @@ final class WatchTogetherController: ObservableObject {
     private var acceptedItem: AVPlayerItem?
     private var matchedLocalURL: URL?
     private var pendingLocalURL: URL?
+    private var pendingCatalogItem: AVPlayerItem?
+    private var pendingCatalogMedia: WatchMedia?
     private var alignedBarrier = -1
     private var lastReadiness: String?
     private var applyingRemote = false
@@ -57,6 +62,7 @@ final class WatchTogetherController: ObservableObject {
     private var connectedAt = 0.0
     private var scheduledStart = false
     private var lastEndRevision: Int?
+    private var playAfterRate: Double?
     private var localPanel: NSOpenPanel?
     private var sleepObservation: AnyCancellable?
     // A stable local Unix clock based on monotonic elapsed, unaffected by NTP adjustments.
@@ -69,8 +75,20 @@ final class WatchTogetherController: ObservableObject {
         self.player = player
         self.defaults = defaults
         server = defaults.string(forKey: "watch.server") ?? ""
-        name = defaults.string(forKey: "watch.name") ?? ""
+        name = defaults.string(forKey: "watch.name") ?? NSFullUserName()
+        partnerName = defaults.string(forKey: "watch.partner")
+        player.onSoloPlayback = { [weak self] in self?.watchAlone() }
         player.watchControl = { [weak self] action, value in self?.control(action, value: value) }
+        startupTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.defaults.bool(forKey: "watch.enabled"), !self.isActive, !self.startingHost {
+                    if TailscaleAddress.current() != nil { self.createOnThisMac() }
+                    else { self.status = "Включите Tailscale" }
+                }
+                try? await Task.sleep(for: .seconds(10))
+            }
+        }
         terminationObservation = NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.leave(closeRoom: true) }
@@ -92,7 +110,7 @@ final class WatchTogetherController: ObservableObject {
         authTask?.cancel(); sourceTask?.cancel(); applyTask?.cancel(); sendTask?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
         session?.invalidateAndCancel()
-        hostTask?.cancel(); roomHost?.stop()
+        startupTask?.cancel(); hostTask?.cancel(); roomHost?.stop()
     }
 
     var formattedCode: String {
@@ -106,13 +124,39 @@ final class WatchTogetherController: ObservableObject {
     }
     var commonDuration: Double { peers.compactMap(\.duration).filter { $0.isFinite && $0 > 0 }.min() ?? player.duration ?? 0 }
 
+    var partnerStatus: String {
+        guard let partnerName else { return "Собеседник ещё не подключился" }
+        guard let peer = peers.first(where: { $0.id != participantID }) else { return "\(partnerName) не в сети" }
+        return peer.connected ? (media != nil && !peer.ready ? "Ждём \(partnerName)" : "Вместе с \(partnerName)") : "\(partnerName) не в сети"
+    }
+    var currentIsShared: Bool { media != nil && player.watchManaged }
+    func watchAlone() {
+        guard connected, media != nil else { return }
+        player.setWatchManaged(false); acceptedItem = nil; cancelApply()
+        if isHost { send(["type": "media", "descriptor": NSNull()]) }
+        else { reportReady(false, buffering: false) }
+    }
+    func disable() { defaults.set(false, forKey: "watch.enabled"); leave(closeRoom: true) }
+    func forgetPartner() {
+        do { try WatchPartnerSecret.remove() }
+        catch { self.error = "Не удалось удалить приглашение из Связки ключей. Попробуйте ещё раз."; return }
+        leave(closeRoom: true)
+        partnerName = nil; defaults.removeObject(forKey: "watch.partner")
+        // The old listener drains before a fresh invitation is admitted.
+        Task { try? await Task.sleep(for: .seconds(1.3)); createOnThisMac() }
+    }
+
     func createOnThisMac() {
         guard !isActive, !startingHost else { return }
         guard WatchProtocol.validText(name.trimmingCharacters(in: .whitespacesAndNewlines), maximum: 80) else {
             error = "Введите имя (до 80 символов, без управляющих знаков)."; return
         }
         startingHost = true; error = nil
-        let host = WatchHost(); roomHost = host
+        let savedCode: String
+        do { savedCode = try WatchPartnerSecret.loadOrCreate() }
+        catch { startingHost = false; self.error = "Не удалось сохранить приглашение в Связке ключей."; return }
+        defaults.set(true, forKey: "watch.enabled")
+        let host = WatchHost(persistentCode: savedCode, hostName: name); roomHost = host
         host.onFailure = { [weak self, weak host] message in
             Task { @MainActor in
                 guard let self, let host, self.roomHost === host else { return }
@@ -149,10 +193,9 @@ final class WatchTogetherController: ObservableObject {
             defaults.set(displayName, forKey: "watch.name")
             name = displayName; server = endpoint.absoluteString
             error = nil; isActive = true; attempts = 0
-            player.setWatchManaged(true)
             observeSleep()
             status = "Подключение…"
-            openSocket(auth: room.map { ["type": "join", "code": $0, "name": displayName] } ?? ["type": "create", "name": displayName])
+            openSocket(auth: roomHost?.ownerCredentials ?? room.map { ["type": "join", "code": $0, "name": displayName] } ?? ["type": "create", "name": displayName])
             startTick()
         } catch { self.error = error.localizedDescription }
     }
@@ -250,17 +293,30 @@ final class WatchTogetherController: ObservableObject {
                 sourceTask?.cancel(); sourceTask = nil
                 cancelApply()
                 acceptedItem = nil; matchedLocalURL = nil
-                player.player.pause()
+                if player.watchManaged || message.media != nil { player.player.remotePause() }
                 media = message.media
                 epoch = nextEpoch
-                if let descriptor = message.media { load(descriptor) }
+                if let descriptor = message.media {
+                    if isHost, descriptor == pendingCatalogMedia, let item = pendingCatalogItem, item === player.player.currentItem {
+                        acceptedItem = item; pendingCatalogItem = nil; pendingCatalogMedia = nil
+                    } else { load(descriptor) }
+                }
             }
             self.peers = peers; timeline = state
+            player.player.tagRemote(generation: generation, revision: state.revision)
+            if newMedia { player.setWatchManaged(message.media != nil) }
+            if let partner = peers.first(where: { $0.id != participantID }) {
+                partnerName = partner.name; defaults.set(partner.name, forKey: "watch.partner")
+            }
             if newBarrier {
                 barrier = nextBarrier; alignedBarrier = -1; lastReadiness = nil
-                cancelApply(); player.player.pause()
+                cancelApply(); if player.watchManaged { player.player.remotePause() }
             } else if newRevision { cancelApply() }
             status = peers.count < 2 ? "Ожидаем второго участника" : (state.paused ? "Общая пауза" : "Смотрим вместе")
+            if let rate = playAfterRate, abs(state.rate - rate) < 0.001 {
+                playAfterRate = nil
+                if state.paused { control("play") }
+            }
             tick()
         case "pong":
             if let t0 = message.t0, let time = message.serverTime {
@@ -278,7 +334,7 @@ final class WatchTogetherController: ObservableObject {
                 finish(message: code == "not_found" ? "Комната не найдена. Создайте новую." : "Подключение отклонено (\(code)).")
             } else if code != "stale" {
                 error = code == "mismatch" ? "Длительности видео не совпадают. Откройте одинаковую версию видео." : "Команда отклонена (\(code))."
-                if code == "mismatch" { player.player.pause() }
+                if code == "mismatch" { player.player.remotePause() }
             }
         default: break
         }
@@ -317,29 +373,38 @@ final class WatchTogetherController: ObservableObject {
         if connected, (now - lastMessageAt > 12_000 || now - lastPongAt > 12_000) { disconnected(); return }
         // Only a stable recovery resets the retry budget, not a flapping welcome.
         if connected, now - connectedAt >= 10_000 { attempts = 0 }
-        guard connected, let timeline, let media else { av.pause(); return }
+        guard player.watchManaged, connected, let timeline, let media else { return }
+        // A recorded catalog source can renew its expiring CDN URL in place. Its
+        // durable card identity remains the same while AVPlayerItem changes.
+        if acceptedItem !== av.currentItem, let current = av.currentItem, media.kind == "catalog",
+           let spec = player.watchSpec, spec.pageURL == media.pageURL,
+           spec.folderTitles == media.folderTitles, spec.voiceTitle == media.voiceTitle,
+           spec.qualityHeight == media.qualityHeight,
+           !(player.localVideoURL != nil && (spec.startTime ?? 0) > 0) {
+            acceptedItem = current; alignedBarrier = -1; lastReadiness = nil
+        }
         guard let item = acceptedItem, item === av.currentItem else {
-            av.pause()
+            av.remotePause()
             reportReady(false, buffering: false)
             return
         }
         if item.status == .failed {
             error = "Источник видео недоступен. Откройте карточку или локальный файл заново."
-            av.pause(); reportReady(false, buffering: false); return
+            av.remotePause(); reportReady(false, buffering: false); return
         }
         guard item.status == .readyToPlay, player.playbackError == nil, !player.isRefreshingSource,
               let duration = player.duration, duration.isFinite, duration > 0 else {
-            av.pause(); reportReady(false, buffering: false); return
+            av.remotePause(); reportReady(false, buffering: false); return
         }
         let mismatch = media.kind == "local" ? abs(duration - (media.duration ?? 0)) > 0.5
             : peers.filter { $0.id != participantID }.compactMap(\.duration).contains { abs($0 - duration) > 2 }
         if mismatch {
             error = "Длительности видео не совпадают. Выберите одинаковую версию видео."
-            av.pause(); reportReady(false, buffering: false, duration: duration); return
+            av.remotePause(); reportReady(false, buffering: false, duration: duration); return
         }
         let end = commonDuration > 0 ? commonDuration : duration
         if !timeline.paused, position >= end - 0.05 {
-            av.pause()
+            av.remotePause()
             if lastEndRevision != timeline.revision {
                 lastEndRevision = timeline.revision
                 control("pause")
@@ -353,14 +418,14 @@ final class WatchTogetherController: ObservableObject {
         let buffering = (item.isPlaybackBufferEmpty || av.timeControlStatus == .waitingToPlayAtSpecifiedRate)
             && !item.isPlaybackLikelyToKeepUp
         reportReady(!buffering, buffering: buffering, duration: duration)
-        guard !buffering, peers.count == 2, peers.allSatisfy({ $0.connected && $0.ready && !$0.buffering }) else { av.pause(); return }
+        guard !buffering, peers.count == 2, peers.allSatisfy({ $0.connected && $0.ready && !$0.buffering }) else { av.remotePause(); return }
         guard !applyingRemote else { return }
         guard timeline.paused || clock.hasSample else {
-            av.pause(); status = "Синхронизация часов…"; return
+            av.remotePause(); status = "Синхронизация часов…"; return
         }
         let time = serverNow
         if !timeline.paused, time < timeline.at { scheduleStart(at: timeline.at); return }
-        if timeline.paused { av.pause() }
+        if timeline.paused { av.remotePause() }
         if case .seek(let target) = timeline.correction(localPosition: position, serverTime: time) {
             align(to: target, barrier: barrier)
             return
@@ -368,7 +433,7 @@ final class WatchTogetherController: ObservableObject {
         guard !timeline.paused, time >= timeline.at else { return }
         var rate = timeline.rate
         if case .rate(let correction) = timeline.correction(localPosition: position, serverTime: time) { rate = correction }
-        if abs(Double(av.rate) - rate) > 0.001 { av.rate = Float(rate) }
+        if abs(Double(av.rate) - rate) > 0.001 { av.remoteRate(Float(rate)) }
     }
 
     /// The guard survives asynchronous seeks; stale completion cannot ready or start a later barrier.
@@ -379,11 +444,12 @@ final class WatchTogetherController: ObservableObject {
         let id = applyID, currentEpoch = epoch
         let revision = timeline?.revision
         let target = commonDuration > 0 ? min(commonDuration, max(0, position)) : max(0, position)
-        player.player.pause()
+        player.player.remotePause()
         applyTask = Task { [weak self, item] in
             guard let self else { return }
-            let success = await self.player.player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                                                       toleranceBefore: .zero, toleranceAfter: .zero)
+            let success = await withCheckedContinuation { continuation in
+                self.player.player.remoteSeek(to: CMTime(seconds: target, preferredTimescale: 600)) { continuation.resume(returning: $0) }
+            }
             guard !Task.isCancelled, self.applyID == id, self.epoch == currentEpoch,
                   self.barrier == targetBarrier, self.timeline?.revision == revision,
                   self.player.player.currentItem === item else { return }
@@ -395,7 +461,7 @@ final class WatchTogetherController: ObservableObject {
 
     private func scheduleStart(at serverTime: Double) {
         guard !applyingRemote else { return }
-        player.player.pause()
+        player.player.remotePause()
         applyingRemote = true; scheduledStart = true
         let id = applyID, currentEpoch = epoch, currentBarrier = barrier, revision = timeline?.revision
         let delay = max(0, serverTime - serverNow)
@@ -424,10 +490,16 @@ final class WatchTogetherController: ObservableObject {
     }
 
     func control(_ action: String, value: Double? = nil) {
-        guard connected, media != nil, let timeline else { player.player.pause(); return }
+        guard connected, media != nil, let timeline else { player.player.remotePause(); return }
+        if action == "playAtRate", let value {
+            let rate = min(2, max(0.5, value))
+            if abs(timeline.rate - rate) < 0.001 { control("play") }
+            else { playAfterRate = rate; control("rate", value: rate) }
+            return
+        }
         let action = action == "toggle" ? (timeline.paused ? "play" : "pause") : action
         guard ["play", "pause", "seek", "rate"].contains(action) else { return }
-        guard action == "pause" || canControl else { player.player.pause(); return }
+        guard action == "pause" || canControl else { player.player.remotePause(); return }
         var fields: [String: Any] = ["type": "control", "epoch": epoch, "revision": timeline.revision, "action": action]
         if action == "seek" {
             guard let value, value.isFinite else { return }
@@ -436,8 +508,20 @@ final class WatchTogetherController: ObservableObject {
             guard let value, value.isFinite else { return }
             fields["rate"] = min(2, max(0.5, value))
         }
-        if action == "pause" || action == "seek" { player.player.pause() }
+        if action == "pause" || action == "seek" { playAfterRate = nil; player.player.remotePause() }
         send(fields)
+    }
+
+    func shareCurrentWhenConnected() {
+        if connected { shareCurrent(); return }
+        if !startingHost && !isActive { createOnThisMac() }
+        Task { [weak self] in
+            for _ in 0..<100 {
+                guard let self else { return }
+                if self.connected { self.shareCurrent(); return }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
     }
 
     func shareCurrent() {
@@ -450,7 +534,11 @@ final class WatchTogetherController: ObservableObject {
             guard let self else { return }
             do {
                 let descriptor: WatchMedia
-                if let url = self.player.localVideoURL {
+                if let spec = self.player.watchSpec {
+                    descriptor = WatchMedia(kind: "catalog", title: spec.title, pageURL: try WatchProtocol.pageURL(spec.pageURL),
+                                            year: spec.year, folderTitles: spec.folderTitles, voiceTitle: spec.voiceTitle, qualityHeight: spec.qualityHeight)
+
+                } else if let url = self.player.localVideoURL {
                     guard let duration = self.player.duration, duration.isFinite, duration > 0 else { throw WatchFailure("Дождитесь загрузки длительности файла.") }
                     let fingerprint = try await Task.detached(priority: .userInitiated) { try WatchProtocol.fingerprint(url) }.value
                     try Task.checkCancellation()
@@ -461,13 +549,17 @@ final class WatchTogetherController: ObservableObject {
                     self.pendingLocalURL = url
                 } else if self.acceptedItem === self.player.player.currentItem, let current = self.media, current.kind == "catalog" {
                     descriptor = current
-                } else if let spec = self.player.watchSpec {
-                    descriptor = WatchMedia(kind: "catalog", title: spec.title, pageURL: try WatchProtocol.pageURL(spec.pageURL),
-                                            year: spec.year, folderTitles: spec.folderTitles, voiceTitle: spec.voiceTitle, qualityHeight: spec.qualityHeight)
                 } else { throw WatchFailure("Откройте карточку фильма либо одинаковые локальные файлы. Прямые ссылки на поток не передаются.") }
                 try descriptor.validate()
                 let data = try JSONEncoder().encode(descriptor)
                 let json = try JSONSerialization.jsonObject(with: data)
+                if descriptor.kind == "catalog" {
+                    // A partial download has a different time origin; resolve the full
+                    // catalog stream on the host too before joining the common timeline.
+                    self.pendingCatalogItem = self.player.localVideoURL != nil && (self.player.watchSpec?.startTime ?? 0) > 0 ? nil : sharedItem
+                    self.pendingCatalogMedia = descriptor
+                }
+                self.player.setWatchManaged(true)
                 self.send(["type": "media", "descriptor": json])
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
@@ -498,7 +590,7 @@ final class WatchTogetherController: ObservableObject {
     func retryMedia() {
         guard let media else { return }
         error = nil; sourceTask?.cancel(); acceptedItem = nil; alignedBarrier = -1; lastReadiness = nil
-        player.player.pause(); reportReady(false, buffering: false)
+        player.player.remotePause(); reportReady(false, buffering: false)
         if media.kind == "local", let matchedLocalURL { verifyLocal(matchedLocalURL, descriptor: media, epoch: epoch) }
         else { load(media) }
     }
@@ -530,7 +622,7 @@ final class WatchTogetherController: ObservableObject {
         sourceTask?.cancel()
         acceptedItem = nil; matchedLocalURL = nil
         alignedBarrier = -1; lastReadiness = nil
-        player.player.pause(); reportReady(false, buffering: false)
+        player.player.remotePause(); reportReady(false, buffering: false)
         sourceTask = Task { [weak self] in
             let scope = url.startAccessingSecurityScopedResource()
             defer { if scope { url.stopAccessingSecurityScopedResource() } }
@@ -542,7 +634,7 @@ final class WatchTogetherController: ObservableObject {
                 guard self.epoch == mediaEpoch, self.isActive else { return }
                 guard fingerprint == descriptor.fingerprint, duration.isFinite,
                       abs(duration - (descriptor.duration ?? 0)) <= 0.5 else { throw WatchFailure("Файлы не совпадают (проверка выборок и длительности). Выберите тот же файл.") }
-                self.player.openLocal(url)
+                self.player.openLocal(url, watchTogether: true)
                 self.matchedLocalURL = url; self.acceptedItem = self.player.player.currentItem
                 self.error = nil; self.alignedBarrier = -1; self.lastReadiness = nil
                 self.tick()
@@ -558,7 +650,7 @@ final class WatchTogetherController: ObservableObject {
         retryTask?.cancel(); retryTask = nil
         clock = WatchClock()
         stopTransport()
-        player.player.pause(); cancelApply()
+        player.player.remotePause(); cancelApply()
         connected = false; lastReadiness = nil; alignedBarrier = -1
         status = "Связь потеряна"
         guard let code, let participantID, let resumeToken, attempts < 5 else {
@@ -633,12 +725,37 @@ final class WatchTogetherController: ObservableObject {
         sourceTask?.cancel(); sourceTask = nil
         sleepObservation = nil
         cancelApply(); localPanel?.cancel(nil); localPanel = nil
-        player.player.pause(); player.setWatchManaged(false)
+        if player.watchManaged { player.player.remotePause() }; player.setWatchManaged(false)
         connected = false; isActive = false; isHost = false
         code = nil; participantID = nil; resumeToken = nil; peers = []; media = nil; timeline = nil
         acceptedItem = nil; pendingLocalURL = nil; matchedLocalURL = nil
+        pendingCatalogItem = nil; pendingCatalogMedia = nil; playAfterRate = nil
         epoch = -1; barrier = -1; alignedBarrier = -1; lastReadiness = nil; lastEndRevision = nil; clock = WatchClock()
         status = message ?? "Вы вышли из комнаты"
         error = message
+    }
+}
+
+private enum WatchPartnerSecret {
+    private static var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "Rezkaload") + ".watch.partner", kSecAttrAccount as String: "room"] }
+    static func loadOrCreate() throws -> String {
+        var read = query; read[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(read as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data, let value = String(data: data, encoding: .utf8) { return try WatchProtocol.roomCode(value) }
+        guard status == errSecItemNotFound else { throw WatchFailure("Keychain unavailable") }
+        var bytes = [UInt8](repeating: 0, count: 12)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { throw WatchFailure("Random unavailable") }
+        let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+        let value = String(bytes.map { alphabet[Int($0 & 31)] })
+        var write = query; write[kSecValueData as String] = Data(value.utf8)
+        write[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        guard SecItemAdd(write as CFDictionary, nil) == errSecSuccess else { throw WatchFailure("Keychain unavailable") }
+        return value
+    }
+    static func remove() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw WatchFailure("Keychain unavailable") }
     }
 }

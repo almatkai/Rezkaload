@@ -3,7 +3,8 @@ import { parseSubtitles, preferredSubtitle } from "../core/subtitles.js";
 import { time } from "../renderer/model.js";
 import { createLoader } from "./loader.js";
 import { WatchTransport } from './watch-transport.js';
-import { installWatchDialog } from '../renderer/watch-dialog.js';
+import { installWatchDialog, presenceText } from '../renderer/watch-dialog.js';
+import { humanMessage } from '../core/watch-invite.js';
 const api = window.rezka,
   $ = (id) => document.getElementById(id),
   video = $("video");
@@ -22,16 +23,29 @@ let config,
   mediaReady = false,
   drag = null,
   externalId = null,
-  seekTarget = null;
+  seekTarget = null,
+  watchState = { status: "idle" },
+  statusTimer = null,
+  idleTimer = null;
+const IDLE_MS = 2500;
 function error(e) {
-  $("error").textContent = e?.message ?? String(e ?? "");
+  $("error").textContent = e ? humanMessage(e) : "";
   $("error").hidden = !$("error").textContent;
 }
-const transport = new WatchTransport({ video, api, onError: error, onStatus: value => {
-  $('watch-status').textContent = value;
-  $('watch-status').hidden = !value;
-} });
-installWatchDialog(api, $('watch-open'));
+// Room status plaque (top right): visible with the controls, or 3 s after it changes.
+function showStatus(value) {
+  const node = $("watch-status");
+  if (node.textContent === value && !node.hidden) return;
+  node.textContent = value;
+  node.hidden = !value;
+  node.classList.remove("faded");
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => {
+    if (document.body.classList.contains("idle")) node.classList.add("faded");
+  }, 3000);
+}
+const transport = new WatchTransport({ video, api, onError: error, onStatus: showStatus });
+const watchDialog = installWatchDialog(api, $('watch-open'));
 async function action(fn) {
   try {
     error("");
@@ -41,19 +55,30 @@ async function action(fn) {
   }
 }
 function title(value) {
-  $("title").textContent = value;
   document.title = value + " — Rezkaload";
 }
+// Subtitles keep the saved position but are lifted above the panel while it is visible.
 function renderPosition() {
-  $("subtitle").style.left = prefs.subtitleX + "%";
-  $("subtitle").style.top = prefs.subtitleY + "%";
+  const node = $("subtitle"), stage = $("stage").getBoundingClientRect();
+  node.style.left = (prefs.subtitleX ?? 50) + "%";
+  let top = (stage.height * (prefs.subtitleY ?? 85)) / 100;
+  if (!drag && !document.body.classList.contains("idle") && node.textContent) {
+    const limit = $("controls").getBoundingClientRect().top - stage.top - 10;
+    const half = node.offsetHeight / 2;
+    if (top + half > limit) top = Math.max(half, limit - half);
+  }
+  node.style.top = top + "px";
 }
 function renderCues() {
   const t = video.currentTime - Number(prefs.subtitleOffset ?? 0);
-  $("subtitle").textContent = cues
+  const text = cues
     .filter((c) => c.start <= t && c.end > t)
     .map((c) => c.text)
     .join("\n");
+  if ($("subtitle").textContent !== text) {
+    $("subtitle").textContent = text;
+    renderPosition();
+  }
 }
 async function save() {
   if (!config || saving || (!mediaReady && !closing)) return;
@@ -119,7 +144,7 @@ function renderTracks() {
   select.replaceChildren();
   const off = document.createElement("option");
   off.value = "";
-  off.textContent = "Выключены";
+  off.textContent = "Выкл.";
   select.append(off);
   tracks.forEach((t, i) => {
     const o = document.createElement("option");
@@ -210,27 +235,51 @@ function begin(url, position = 0, autoplay = false) {
   };
   video.addEventListener("loadedmetadata", loaded, { once: true });
 }
+function seekBy(delta) {
+  const duration = Number.isFinite(video.duration) ? video.duration : video.currentTime + Math.abs(delta);
+  const base = seekTarget ?? video.currentTime;
+  return action(() => transport.dispatch({ action: 'seek', position: Math.max(0, Math.min(duration, base + delta)) }));
+}
+function setLabel(id, label, hint = label) {
+  $(id).setAttribute("aria-label", label);
+  $(id).title = hint;
+}
+function renderPlaying() {
+  const playing = !video.paused;
+  $("toggle").classList.toggle("playing", playing);
+  setLabel("toggle", playing ? "Пауза" : "Воспроизвести", (playing ? "Пауза" : "Воспроизвести") + " (пробел)");
+  wake();
+}
+function renderClock() {
+  $("current").textContent = time(seekTarget ?? video.currentTime);
+  $("duration").textContent = time(video.duration);
+}
 $('toggle').onclick = () => action(() => transport.toggle());
-video.onclick = () => action(() => transport.toggle());
-video.ondblclick = () => action(() => api.playerWindow("fullscreen"));
-video.onplay = () => {
-  $("toggle").textContent = "Пауза";
+$('back').onclick = () => seekBy(-10);
+$('forward').onclick = () => seekBy(10);
+let suppressClick = false;
+video.onclick = () => {
+  if (suppressClick) { suppressClick = false; return; }
+  action(() => transport.toggle());
 };
+video.ondblclick = () => action(() => toggleFullscreen());
+video.onplay = renderPlaying;
 video.onended = () => {
   resumePending = false;
   save();
 };
 video.onpause = () => {
-  $("toggle").textContent = "Воспроизвести";
+  renderPlaying();
   save();
 };
 video.ontimeupdate = () => {
   if (seekTarget == null) $('seek').value = String(video.currentTime);
-  $('clock').textContent = `${time(seekTarget ?? video.currentTime)} / ${time(video.duration)}`;
+  renderClock();
   renderCues();
 };
 video.ondurationchange = () => {
   $("seek").max = String(Number.isFinite(video.duration) ? video.duration : 0);
+  renderClock();
 };
 video.onerror = () => {
   transport.failed();
@@ -239,7 +288,7 @@ video.onerror = () => {
     : 'Не удалось воспроизвести видео. Попробуйте открыть его повторно.'));
 };
 $('seek').oninput = () => {
-  if (transport.roomMode) seekTarget = Number($('seek').value);
+  if (transport.roomMode) { seekTarget = Number($('seek').value); renderClock(); }
   else action(() => transport.dispatch({ action: 'seek', position: Number($('seek').value) }));
 };
 $('seek').onchange = () => action(async () => {
@@ -253,33 +302,82 @@ $("volume").oninput = () => {
   video.volume = Number($("volume").value);
   video.muted = false;
 };
-$("mute").onclick = () => {
+function toggleMute() {
   video.muted = !video.muted;
-};
+  if (!video.muted && video.volume === 0) video.volume = 0.5;
+}
+$("mute").onclick = toggleMute;
 video.onvolumechange = () => {
-  $("mute").textContent = video.muted ? "Включить звук" : "Без звука";
-  $("volume").value = String(video.volume);
+  const muted = video.muted || video.volume === 0;
+  $("mute").classList.toggle("muted", muted);
+  setLabel("mute", muted ? "Включить звук" : "Выключить звук", (muted ? "Включить звук" : "Выключить звук") + " (M)");
+  $("volume").value = String(video.muted ? 0 : video.volume);
 };
 $('speed').onchange = () => action(async () => {
   const rate = Number($('speed').value);
   await transport.dispatch({ action: 'rate', rate });
   if (!transport.roomMode) { prefs.speed = rate; await save(); }
 });
-$("fullscreen").onclick = () =>
-  action(async () => {
-    $("fullscreen").textContent = (await api.playerWindow("fullscreen"))
-      ? "Выйти из полного экрана"
-      : "Полный экран";
-  });
+async function toggleFullscreen() {
+  renderFullscreen(await api.playerWindow("fullscreen"));
+}
+function renderFullscreen(full) {
+  $("fullscreen").classList.toggle("full", full);
+  setLabel("fullscreen", full ? "Выйти из полного экрана" : "Полный экран", (full ? "Выйти из полного экрана" : "Полный экран") + " (F)");
+}
+$("fullscreen").onclick = () => action(toggleFullscreen);
 $("mini").onclick = () =>
   action(async () => {
     const mini = await api.playerWindow("mini");
     document.body.classList.toggle("mini", mini);
-    $("mini").textContent = mini ? "Обычный размер" : "Мини-плеер";
+    setLabel("mini", mini ? "Обычный размер" : "Мини-плеер", mini ? "Вернуть обычный размер" : "Мини-плеер поверх окон");
+    renderFullscreen(false);
+    requestAnimationFrame(renderPosition);
   });
-$("more").onclick = () => {
-  $("extras").hidden = !$("extras").hidden;
-};
+// Gear popover.
+function openMenu(open) {
+  $("menu").hidden = !open;
+  $("gear").setAttribute("aria-expanded", String(open));
+  wake();
+}
+function closeMenu() {
+  if ($("menu").hidden) return false;
+  openMenu(false);
+  return true;
+}
+$("gear").onclick = () => openMenu($("menu").hidden);
+document.addEventListener("pointerdown", (e) => {
+  if (!$("menu").hidden && !e.target.closest("#menu, #gear")) {
+    openMenu(false);
+    suppressClick = e.target === video; // Dismissing the menu is not a play/pause click.
+  }
+});
+// Mouse clicks must not leave focus on panel buttons: Space stays play/pause.
+for (const node of document.querySelectorAll("#controls .bar button"))
+  node.addEventListener("mousedown", (e) => e.preventDefault());
+// Auto-hide: while playing, the panel and the cursor disappear after 2.5 s without movement.
+function shouldStayVisible() {
+  return video.paused || !$("menu").hidden || drag || seekTarget != null ||
+    document.querySelector("dialog[open]") || $("controls").matches(":hover") ||
+    $("controls").contains(document.activeElement) && document.activeElement !== document.body && document.activeElement.matches(":focus-visible");
+}
+function setIdle(idle) {
+  if (document.body.classList.contains("idle") === idle) return;
+  document.body.classList.toggle("idle", idle);
+  $("watch-status").classList.toggle("faded", idle);
+  renderPosition();
+}
+function wake() {
+  setIdle(false);
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(function hide() {
+    if (shouldStayVisible()) { idleTimer = setTimeout(hide, IDLE_MS); return; }
+    setIdle(true);
+  }, IDLE_MS);
+}
+for (const event of ["pointermove", "pointerdown", "wheel"]) document.addEventListener(event, wake, { passive: true });
+document.addEventListener("pointerleave", () => { if (!video.paused && !shouldStayVisible()) setIdle(true); });
+window.addEventListener("resize", () => renderPosition());
 $("tracks").onchange = () => selectTrack($("tracks").value);
 $("subtitle-file").onclick = () =>
   action(async () => {
@@ -303,6 +401,7 @@ $("offset").oninput = () => {
 };
 $("offset").onchange = save;
 $("reset-position").onclick = () => {
+  drag = null;
   prefs.subtitleX = 50;
   prefs.subtitleY = 85;
   renderPosition();
@@ -310,6 +409,7 @@ $("reset-position").onclick = () => {
 };
 $("subtitle").onpointerdown = (e) => {
   drag = true;
+  $("subtitle").classList.add("dragging");
   $("subtitle").setPointerCapture(e.pointerId);
 };
 $("subtitle").onpointermove = (e) => {
@@ -327,6 +427,8 @@ $("subtitle").onpointermove = (e) => {
 };
 $("subtitle").onpointerup = () => {
   drag = null;
+  $("subtitle").classList.remove("dragging");
+  renderPosition();
   save();
 };
 $("external").onclick = () =>
@@ -350,6 +452,18 @@ $("download").onclick = async () => {
   }
 };
 $("open-local").onclick = () => action(() => api.openLocal());
+$("watch-detach").onclick = () => action(async () => {
+  closeMenu();
+  await api.watchDetach();
+});
+// The «Смотреть вместе» section of the gear menu: partner status and leaving the shared view.
+function renderWatchMenu(s) {
+  const text = presenceText(s);
+  $("watch-presence").textContent = s.bound ? (s.state?.paused ? `${text} · на паузе` : text) : text;
+  $("watch-presence").hidden = !text;
+  $("watch-detach").hidden = !s.bound;
+  $("watch-detach").textContent = s.isHost ? "Смотреть одному" : "Выйти из совместного просмотра";
+}
 for (const [id, position] of [['resume-yes', () => resumePosition], ['resume-no', () => 0]])
   $(id).onclick = () => action(async () => {
     resumePending = false; $('resume').hidden = true;
@@ -357,30 +471,28 @@ for (const [id, position] of [['resume-yes', () => resumePosition], ['resume-no'
     await transport.dispatch({ action: 'play' });
   });
 document.addEventListener("keydown", (e) => {
-  if (e.target.matches("input,select,textarea,button") || document.querySelector('dialog[open]')) return;
+  if (document.querySelector('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (
-    [
-      " ",
-      "arrowleft",
-      "arrowright",
-      "arrowup",
-      "arrowdown",
-      "f",
-      "escape",
-    ].includes(k)
-  )
+  if (k === "escape") {
     e.preventDefault();
+    if (!closeMenu()) action(() => api.playerWindow("escape").then(renderFullscreen));
+    return;
+  }
+  // Text fields and selects keep their own keys; a focused button keeps Enter/Space.
+  if (e.target.matches("input:not([type=range]),select,textarea")) return;
+  if (e.target.matches("button") && (k === " " || k === "enter")) return;
+  if (e.target.matches("input[type=range]") && k.startsWith("arrow")) return;
+  if (![" ", "arrowleft", "arrowright", "arrowup", "arrowdown", "f", "m", "а", "ь"].includes(k)) return;
+  e.preventDefault();
+  wake();
   if (k === ' ') action(() => transport.toggle());
-  if (k === 'arrowleft' || k === 'arrowright')
-    action(() => transport.dispatch({ action: 'seek', position: Math.max(0, Math.min(
-      Number.isFinite(video.duration) ? video.duration : video.currentTime + 10,
-      video.currentTime + (k === 'arrowleft' ? -10 : 10),
-    )) }));
-  if (k === "arrowup") video.volume = Math.min(1, video.volume + 0.05);
-  if (k === "arrowdown") video.volume = Math.max(0, video.volume - 0.05);
-  if (k === "f") action(() => api.playerWindow("fullscreen"));
-  if (k === "escape") action(() => api.playerWindow("escape"));
+  if (k === 'arrowleft' || k === 'arrowright') seekBy(k === 'arrowleft' ? -10 : 10);
+  if (k === "arrowup" || k === "arrowdown") {
+    video.muted = false;
+    video.volume = Math.max(0, Math.min(1, video.volume + (k === "arrowup" ? 0.05 : -0.05)));
+  }
+  if (k === "f" || k === "а") action(toggleFullscreen);
+  if (k === "m" || k === "ь") toggleMute();
 });
 window.addEventListener("beforeunload", () => {
   closing = true;
@@ -391,7 +503,11 @@ window.addEventListener("beforeunload", () => {
 });
 api.subscribe((state) => {
   if (state.watch) {
+    const wasBound = watchState.bound;
+    watchState = state.watch;
     transport.update(state.watch);
+    renderWatchMenu(state.watch);
+    if (wasBound && !state.watch.bound) showStatus("Совместный просмотр завершён");
     if (transport.roomMode) { resumePending = false; $('resume').hidden = true; }
     if (state.watch.bound && state.watch.state) $('speed').value = String(state.watch.state.rate);
     else if (!transport.roomMode && prefs.speed) $('speed').value = String(prefs.speed);
@@ -434,7 +550,9 @@ api
     $("language").value = prefs.subtitleLanguage ?? "";
     $("speed").value = String(prefs.speed);
     video.playbackRate = transport.soloRate = prefs.speed;
-    transport.update(config.watch ?? { status: 'idle' });
+    watchState = config.watch ?? { status: 'idle' };
+    transport.update(watchState);
+    renderWatchMenu(watchState);
     $("external").textContent = config.local
       ? "Открыть во внешнем плеере"
       : "Скачать и открыть во внешнем плеере";
@@ -445,6 +563,7 @@ api
     resumePosition = config.position ?? 0;
     resumePending = !transport.roomMode && resumePosition > 5;
     begin(config.url);
+    renderPlaying();
     if (resumePending) {
       $("resume-label").textContent =
         "Продолжить с " + time(resumePosition) + "?";

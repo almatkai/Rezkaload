@@ -48,6 +48,48 @@ final class WatchRoomTests: XCTestCase {
     private static let catalog: [String: Any] = ["kind": "catalog", "pageURL": "https://example.test/movie", "title": "Movie", "folderTitles": [], "qualityHeight": 1080]
     private static let local: [String: Any] = ["kind": "local", "title": "Local", "duration": 120.0, "fingerprint": String(repeating: "a", count: 64)]
 
+    func testMediaNullClearsTimelineAndReadinessHostOnly() {
+        let h = Harness(); h.prepare(); h.control(h.host, "seek", 40)
+        let epoch = h.room.epoch, barrier = h.room.barrier
+        h.send(h.guest, "media", ["descriptor": NSNull()])
+        XCTAssertEqual(h.error(h.guest), "forbidden"); XCTAssertNotNil(h.room.media)
+        h.send(h.host, "media", ["descriptor": NSNull()])
+        XCTAssertNil(h.room.media); XCTAssertEqual(h.room.epoch, epoch + 1)
+        XCTAssertEqual(h.room.barrier, barrier + 1); XCTAssertTrue(h.room.state.paused)
+        XCTAssertEqual(h.room.state.position, 0); XCTAssertEqual(h.room.state.reason, "media")
+        XCTAssertTrue(h.peers.allSatisfy { $0["ready"] as? Bool == false })
+    }
+    func testJoinReplacesDisconnectedGuestAndRevokesOldReservation() {
+        let h = Harness(); h.pair(); h.room.disconnected(h.guest)
+        let replacement = UUID(); h.room.connected(replacement)
+        h.send(replacement, "join", ["code": h.room.code!, "name": "Replacement"])
+        XCTAssertEqual(h.peers.count, 2)
+        XCTAssertTrue(h.peers.contains { $0["name"] as? String == "Replacement" })
+        let old = UUID(); h.resume(old, h.joined)
+        XCTAssertEqual(h.error(old), "forbidden")
+        let extra = UUID(); h.room.connected(extra)
+        h.send(extra, "join", ["code": h.room.code!, "name": "Third"])
+        XCTAssertEqual(h.error(extra), "full")
+    }
+    func testPersistentHostIsReservedBeforeAdmission() {
+        var config = WatchRoom.Configuration(); config.persistentCode = "0123456789AB"
+        let h = Harness(configuration: config)
+        let auth = h.room.reservePersistentHost(name: "Host")!
+        let attacker = UUID(); h.room.connected(attacker); h.send(attacker, "create", ["name": "Other"])
+        XCTAssertEqual(h.error(attacker), "capacity")
+        h.room.connected(h.host); h.send(h.host, "resume", ["code": auth["code"]!, "participantId": auth["participantId"]!, "resumeToken": auth["resumeToken"]!])
+        XCTAssertEqual(h.messages[h.host]?.first?["isHost"] as? Bool, true)
+        h.room.disconnected(h.host); h.time += 100_000_000; h.room.tick()
+        XCTAssertNotNil(h.room.code)
+    }
+
+    func testPersistentRoomIgnoresMaximumAge() {
+        var config = WatchRoom.Configuration(); config.persistentCode = "0123456789AB"; config.maxAgeMS = 1
+        let h = Harness(configuration: config); h.pair()
+        h.time += 100_000_000; h.room.tick()
+        XCTAssertEqual(h.room.code, config.persistentCode); XCTAssertTrue(h.reasons.isEmpty)
+    }
+
     func testCreateJoinPrivateTokensAndSingleRoomCapacity() throws {
         let h = Harness(); h.pair()
         XCTAssertEqual(h.room.barrier, 2); XCTAssertTrue(h.room.state.paused); XCTAssertNil(h.room.media)

@@ -8,6 +8,7 @@ import {
   Notification,
   Menu,
   screen,
+  safeStorage,
 } from "electron";
 import { createReadStream } from "node:fs";
 import { readFile, writeFile, rename, mkdir, stat } from "node:fs/promises";
@@ -22,6 +23,8 @@ import { DownloadQueue } from "./core/queue.js";
 import { findSidecars } from "./core/subtitles.js";
 import { WatchSession, localFingerprint } from "./core/watch-session.js";
 import * as watchWire from "./core/watch-protocol.js";
+import { PartnerLink } from "./core/watch-partner.js";
+import { readInvite, InviteError } from "./core/watch-invite.js";
 
 if (process.env.REZKALOAD_DATA_DIR)
   app.setPath("userData", path.resolve(process.env.REZKALOAD_DATA_DIR));
@@ -64,11 +67,29 @@ let queue,
   prefsWrite = Promise.resolve();
 // One session per application. Credentials remain inside WatchSession in main.
 const watch = new WatchSession();
-let activePlayer = null, watchPlayer = null, pendingShare = null;
+// v2: the remembered partner reconnects quietly in the background.
+const partnerLink = new PartnerLink({ session: watch });
+let activePlayer = null, watchPlayer = null, pendingShare = null, pendingJoin = null;
 let watchMediaKey = '', watchSourceError = '', watchResolve = null;
+let offerDismissed = '', offerOpening = false, partnerNote = '';
+const WATCH_SOURCE_ERROR = 'Не удалось открыть источник. Проверьте интернет и нажмите «Повторить».';
+function partnerView() {
+  return { ...partnerLink.view(), note: partnerNote };
+}
+// The offer card: room media that no local player shows yet. Never auto-opens a player.
+function offerView() {
+  const s = watch.snapshot();
+  if (s.status !== 'connected' || !s.media || !watchMediaKey) return null;
+  if (watchPlayer !== null && players.has(watchPlayer)) return null;
+  if (offerDismissed === watchMediaKey) return null;
+  const host = s.peers.find(peer => peer.isHost && peer.id !== s.participantId);
+  return { key: watchMediaKey, media: s.media, isHost: s.isHost,
+    hostName: host?.name ?? partnerLink.partner?.hostName ?? '', opening: offerOpening, error: watchSourceError };
+}
 function watchView(owner) {
   return { ...watch.snapshot(), bound: owner === watchPlayer && watchPlayer !== null,
     sourceError: watchSourceError, currentTitle: players.get(activePlayer)?.title ?? '',
+    partner: partnerView(), offer: offerView(),
     preferences: { endpoint: prefs.watch?.endpoint ?? '', name: prefs.watch?.name ?? '' } };
 }
 function broadcastWatch() {
@@ -94,32 +115,105 @@ function bindWatchPlayer(id) {
   watchSourceError = '';
   broadcastWatch();
 }
+function sourceErrorText(error) {
+  const message = String(error?.message ?? '');
+  // Provider errors in Russian are already user-facing; anything else is internal.
+  return /[а-яё]/iu.test(message) && !/Некорректн/u.test(message)
+    ? `Не удалось открыть источник: ${message.replace(/\.$/u, '')}. Нажмите «Повторить».` : WATCH_SOURCE_ERROR;
+}
+function persistPartner(partner) {
+  if (!safeStorage.isEncryptionAvailable()) {
+    delete prefs.watchPartner;
+    partnerNote = 'Собеседник не сохранён: шифрование Windows недоступно. После перезапуска приглашение придётся вставить снова.';
+  } else {
+    prefs.watchPartner = { hostName: partner.hostName, endpoint: partner.endpoint, name: partner.name,
+      code: safeStorage.encryptString(partner.code).toString('base64') };
+    partnerNote = '';
+  }
+  persistPrefs().catch(() => {});
+}
+function loadPartner() {
+  const saved = prefs.watchPartner;
+  if (!saved) return null;
+  try {
+    if (!safeStorage.isEncryptionAvailable()) throw Error('unavailable');
+    const code = watchWire.roomCode(safeStorage.decryptString(Buffer.from(saved.code, 'base64')));
+    return { hostName: watchWire.boundedText(saved.hostName, 80), endpoint: watchWire.endpoint(saved.endpoint),
+      name: watchWire.boundedText(saved.name, 80), code };
+  } catch {
+    delete prefs.watchPartner;
+    persistPrefs().catch(() => {});
+    partnerNote = 'Не удалось прочитать сохранённого собеседника. Вставьте приглашение заново.';
+    return null;
+  }
+}
+partnerLink.on('partner', partner => persistPartner(partner));
+partnerLink.on('change', () => broadcastWatch());
 watch.on('change', (s) => {
+  if (pendingJoin && s.status === 'connected') {
+    const join = pendingJoin; pendingJoin = null;
+    const host = s.peers.find(peer => peer.isHost && peer.id !== s.participantId);
+    if (!s.isHost && host) {
+      const partner = { ...join, hostName: host.name };
+      persistPartner(partner);
+      partnerLink.adopt(partner);
+    }
+  } else if (pendingJoin && ['idle', 'closed', 'error'].includes(s.status)) pendingJoin = null;
   if (['idle', 'closed', 'error'].includes(s.status)) {
     watchResolve?.abort(); watchResolve = null;
-    watchMediaKey = ''; watchPlayer = null; pendingShare = null; watchSourceError = '';
+    watchMediaKey = ''; watchPlayer = null; pendingShare = null; watchSourceError = ''; offerOpening = false;
+  } else if (s.status === 'connected' && !s.media) {
+    // v2 media null («Смотреть одному»): hide the offer and unbind any synced player.
+    if (watchMediaKey) {
+      watchResolve?.abort(); watchResolve = null;
+      watchMediaKey = ''; watchPlayer = null; watchSourceError = ''; offerOpening = false;
+    }
   } else if (s.status === 'connected' && s.media) {
     const key = `${s.code}:${s.epoch}`;
     if (key !== watchMediaKey) {
       watchMediaKey = key;
-      watchResolve?.abort(); watchResolve = new AbortController();
-      const signal = watchResolve.signal;
-      watchPlayer = null; watchSourceError = '';
+      watchResolve?.abort(); watchResolve = null;
+      watchPlayer = null; watchSourceError = ''; offerOpening = false;
       const shared = pendingShare; pendingShare = null;
       if (s.isHost && shared && players.has(shared)) bindWatchPlayer(shared);
-      else if (s.media.kind === 'catalog') {
-        streamPlayer({ ...s.media, format: 'mp4' }, { signal, watchKey: key })
-          .catch(() => {
-            if (!signal.aborted && watchMediaKey === key) {
-              watchSourceError = 'Не удалось открыть источник. Откройте карточку повторно или попросите создателя выбрать другое видео.';
-              broadcastWatch();
-            }
-          });
-      }
     }
   }
   broadcastWatch();
 });
+// «Подключиться» on the offer card: open the same card/episode/voice via our own provider.
+async function acceptOffer(owner) {
+  const s = watch.snapshot(), key = watchMediaKey;
+  if (s.status !== 'connected' || !s.media || !key) throw Error('Собеседник сейчас ничего не показывает');
+  if (watchPlayer !== null && players.has(watchPlayer)) {
+    const win = windows.get(watchPlayer)?.win;
+    if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.focus(); }
+    return;
+  }
+  if (s.media.kind === 'local') { await chooseLocalCopy(owner); return; }
+  watchResolve?.abort();
+  const controller = watchResolve = new AbortController();
+  offerOpening = true; watchSourceError = ''; offerDismissed = '';
+  broadcastWatch();
+  try {
+    await streamPlayer({ ...s.media, format: 'mp4' }, { signal: controller.signal, watchKey: key });
+  } catch (error) {
+    if (!controller.signal.aborted && watchMediaKey === key) watchSourceError = sourceErrorText(error);
+  } finally {
+    if (watchResolve === controller) { watchResolve = null; offerOpening = false; }
+    broadcastWatch();
+  }
+}
+async function chooseLocalCopy(owner) {
+  const s = watch.snapshot();
+  if (s.status !== 'connected' || s.media?.kind !== 'local') throw Error('Собеседник не выбрал локальный файл');
+  const result = await dialog.showOpenDialog(windows.get(owner).win, {
+    title: 'Выберите свою копию видео', properties: ['openFile'],
+    filters: [{ name: 'Видео', extensions: ['mp4','mkv','webm','ts','mov','m4v'] }],
+  });
+  if (result.canceled || watch.snapshot().code !== s.code || watch.snapshot().epoch !== s.epoch) return;
+  const id = await localPlayer(result.filePaths[0], null, { watchKey: watchMediaKey });
+  if (id && watch.snapshot().code === s.code && watch.snapshot().epoch === s.epoch) bindWatchPlayer(id);
+}
 let updateState = { status: "idle", message: "" };
 const autoUpdater = updater.autoUpdater;
 const MAX_BINARY = 32 * 1024 * 1024;
@@ -527,15 +621,82 @@ async function requireSignedUpdater() {
 function installIPC() {
   const roles = ['main', 'player'];
   handle('watchState', roles, (e) => watchView(e.sender.id));
+  const busyStatuses = ['connecting', 'connected', 'reconnecting'];
+  // Leaving an offline/retrying partner link is implied by a fresh explicit connect.
+  const releaseForConnect = () => {
+    if (busyStatuses.includes(watch.snapshot().status)) {
+      if (!partnerLink.active || partnerLink.online) throw Error('Сначала отключитесь от текущего совместного просмотра');
+    }
+    partnerLink.stop();
+    if (watch.snapshot().status !== 'idle') watch.leave();
+  };
+  const humanName = (value) => {
+    try { return watchWire.boundedText(value, 80); } catch { throw Error('Введите своё имя — его увидит собеседник'); }
+  };
+  // v2 primary flow: name + one invitation string.
+  handle('watchJoin', roles, async (_e, options) => {
+    const name = humanName(options?.name);
+    let invite;
+    try { invite = readInvite(options?.invite); }
+    catch (error) { throw Error(error instanceof InviteError ? error.message : 'Проверьте приглашение'); }
+    releaseForConnect();
+    partnerNote = '';
+    pendingJoin = { endpoint: invite.endpoint, name, code: invite.code };
+    prefs.watch = { endpoint: invite.endpoint, name }; // Code only via safeStorage (partner).
+    await persistPrefs();
+    return watch.connect({ endpoint: invite.endpoint, name, code: invite.code });
+  });
+  // «Дополнительно»: an external WSS server, create or join by code. Not remembered as a partner.
   handle('watchConnect', roles, async (_e, options) => {
-    const endpoint = watchWire.endpoint(options?.endpoint);
-    const name = watchWire.boundedText(options?.name, 80);
-    const result = watch.connect({ endpoint, name, code: options?.code });
-    prefs.watch = { endpoint, name }; // Never persist room code or resume token.
+    let endpoint;
+    try { endpoint = watchWire.endpoint(options?.endpoint); }
+    catch { throw Error('Адрес сервера не распознан. Нужен wss://адрес или адрес Tailscale.'); }
+    const name = humanName(options?.name);
+    let code = null;
+    if (options?.code) {
+      try { code = watchWire.roomCode(options.code); }
+      catch { throw Error('Код комнаты — 12 символов, например ABCD-EFGH-JKMN'); }
+    }
+    releaseForConnect();
+    pendingJoin = null;
+    const result = watch.connect({ endpoint, name, ...(code ? { code } : {}) });
+    prefs.watch = { endpoint, name }; // Never persist room code or resume token here.
     await persistPrefs();
     return result;
   });
-  handle('watchLeave', roles, () => watch.leave());
+  handle('watchAccept', ['main'], (e) => acceptOffer(e.sender.id));
+  handle('watchDismiss', ['main'], () => {
+    offerDismissed = watchMediaKey;
+    watchResolve?.abort(); watchResolve = null; offerOpening = false;
+    broadcastWatch();
+  });
+  // Player gear «Смотреть одному»: the host takes the media out of the room (media null);
+  // a guest only detaches this window and keeps watching on its own.
+  handle('watchDetach', ['player'], (e) => {
+    const s = watch.snapshot();
+    if (s.status === 'connected' && s.isHost && s.media && watchPlayer === e.sender.id) {
+      watch.share(null);
+      return;
+    }
+    if (watchPlayer === e.sender.id) {
+      unbindWatchPlayer();
+      offerDismissed = watchMediaKey;
+    }
+    broadcastWatch();
+  });
+  handle('watchForget', roles, async () => {
+    partnerLink.forget();
+    pendingJoin = null; partnerNote = '';
+    delete prefs.watchPartner;
+    await persistPrefs();
+    watch.leave();
+  });
+  handle('watchReconnect', roles, () => {
+    if (!partnerLink.partner) throw Error('Собеседник не сохранён');
+    if (busyStatuses.includes(watch.snapshot().status) && !partnerLink.active) watch.leave();
+    partnerLink.retryNow();
+  });
+  handle('watchLeave', roles, () => { partnerLink.stop(); pendingJoin = null; watch.leave(); });
   handle('watchClose', roles, () => watch.close());
   handle('watchShare', roles, async (e) => {
     const s = watch.snapshot();
@@ -588,17 +749,7 @@ function installIPC() {
     watch.ready(r);
     if (watchSourceError !== previousError) broadcastWatch();
   });
-  handle('watchLocal', roles, async (e) => {
-    const s = watch.snapshot();
-    if (s.status !== 'connected' || s.media?.kind !== 'local') throw Error('В комнате не выбран локальный файл');
-    const result = await dialog.showOpenDialog(windows.get(e.sender.id).win, {
-      title: 'Выберите свою копию видео', properties: ['openFile'],
-      filters: [{ name: 'Видео', extensions: ['mp4','mkv','webm','ts','mov','m4v'] }],
-    });
-    if (result.canceled || watch.snapshot().code !== s.code || watch.snapshot().epoch !== s.epoch) return;
-    const id = await localPlayer(result.filePaths[0], null, { watchKey: watchMediaKey });
-    if (id && watch.snapshot().code === s.code && watch.snapshot().epoch === s.epoch) bindWatchPlayer(id);
-  });
+  handle('watchLocal', roles, (e) => chooseLocalCopy(e.sender.id));
   handle("snapshot", ["main"], (e) => ({ ...state(), watch: watchView(e.sender.id) }));
   handle("cancelCatalog", ["main"], (e) => {
     for (const key of ["catalog", "source", "search"]) {
@@ -1151,6 +1302,9 @@ async function start() {
   installIPC();
   Menu.setApplicationMenu(null);
   main = secureWindow("main");
+  // v2: the remembered partner reconnects in the background; failures retry quietly.
+  const partner = loadPartner();
+  if (partner) partnerLink.start(partner);
   cacheTimer = setInterval(async () => {
     if (cacheRefreshing || quitting) return;
     cacheRefreshing = true;
@@ -1220,6 +1374,7 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   quitting = true;
   clearInterval(cacheTimer);
+  partnerLink.stop();
   watch.leave();
   watchResolve?.abort();
   Promise.all([queue.shutdown(), persistPrefs()])

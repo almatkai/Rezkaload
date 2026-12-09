@@ -98,7 +98,10 @@ try {
     tracks.subtitles[0].url,
   );
   assert.match(subtitle, /Subtitle playback verification/);
-  await player.locator("#more").click();
+  // The floating panel hides while playing; a pointer move shows it, as for a user.
+  await player.mouse.move(40, 40);
+  await player.mouse.move(60, 60);
+  await player.locator("#gear").click();
   await player.locator("#tracks").selectOption("0");
   await player
     .locator("#subtitle")

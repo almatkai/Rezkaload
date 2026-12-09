@@ -18,12 +18,13 @@ final class PlayerViewModel: ObservableObject {
     @Published private(set) var isRefreshingSource = false
     @Published private(set) var watchManaged = false
     /// Room transport is explicit; AVKit rate changes are not user-intent signals.
+    var onSoloPlayback: (() -> Void)?
     var watchControl: ((String, Double?) -> Void)?
 
     /// Brings the player window to the front; the window sets it when it appears.
     var showWindow: (() -> Void)?
 
-    let player = AVPlayer()
+    let player = RoomAwarePlayer()
     let subtitles: SubtitleController
 
     private let downloadVM: DownloadViewModel
@@ -104,7 +105,8 @@ final class PlayerViewModel: ObservableObject {
     func setWatchManaged(_ enabled: Bool) {
         guard watchManaged != enabled else { return }
         watchManaged = enabled
-        player.pause()
+        player.roomControl = enabled ? { [weak self] action, value in self?.watchControl?(action, value) } : nil
+        player.remotePause()
         // Invalidate old bookmark seeks and source refreshes before the room takes ownership.
         beginPlaybackRequest()
         if let media = player.currentItem {
@@ -127,7 +129,7 @@ final class PlayerViewModel: ObservableObject {
         try Task.checkCancellation()
         stream(StreamItem(id: "watch:" + UUID().uuidString, title: descriptor.title,
                           url: quality.url, referer: source.referer, duration: source.duration,
-                          qualityHeight: quality.height, subtitles: source.subtitles))
+                          qualityHeight: quality.height, subtitles: source.subtitles), watchTogether: true)
     }
 
     func chooseLocalVideo(onOpen: @escaping () -> Void) {
@@ -152,10 +154,16 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// Standalone files use their own resume identity and never enter download history.
-    func openLocal(_ url: URL) {
+    func openLocal(_ url: URL, watchTogether: Bool = false) {
         guard url.isFileURL else { return }
         stream(StreamItem(id: "file:" + url.standardizedFileURL.path,
-                          title: url.deletingPathExtension().lastPathComponent, url: url))
+                          title: url.deletingPathExtension().lastPathComponent, url: url), watchTogether: watchTogether)
+    }
+
+    private func prepareSoloPlayback() {
+        guard watchManaged else { return }
+        setWatchManaged(false)
+        onSoloPlayback?()
     }
 
     private func releaseLocalScope() {
@@ -165,6 +173,7 @@ final class PlayerViewModel: ObservableObject {
 
     /// Local files stay instant. A failed item must be rebuilt, not merely played again.
     func open(_ item: DownloadItem, forceReload: Bool = false) {
+        if !forceReload { prepareSoloPlayback() }
         guard let file = downloadVM.playableFile(item) else { streamItem(item); return }
         persist()
         beginPlaybackRequest()
@@ -198,7 +207,8 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// Plays a source just resolved by the card; failures can renew it from its saved page.
-    func stream(_ stream: StreamItem, downloadItemID: UUID? = nil) {
+    func stream(_ stream: StreamItem, downloadItemID: UUID? = nil, watchTogether: Bool = false) {
+        if !watchTogether { prepareSoloPlayback() }
         persist()
         beginPlaybackRequest()
         playStream(stream, downloadItemID: downloadItemID)
@@ -251,6 +261,7 @@ final class PlayerViewModel: ObservableObject {
 
     /// A CDN URL is disposable. History playback resolves the durable HTML page again.
     func streamItem(_ item: DownloadItem) {
+        prepareSoloPlayback()
         if downloadVM.playableFile(item) != nil { open(item); return }
         let current = downloadVM.downloadHistory.first { $0.id == item.id } ?? item
         let identity = activeItemID == current.id ? stream?.id : nil
