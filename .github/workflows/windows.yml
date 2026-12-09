@@ -5,6 +5,8 @@ on:
   pull_request:
     paths:
       - 'windows/**'
+      - 'watch-server/**'
+      - 'shared/**'
       - 'Tests/RezkaloadCoreTests/Fixtures/**'
       - '.github/workflows/windows.yml'
 
@@ -24,8 +26,15 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: windows/package-lock.json
+          cache-dependency-path: |
+            windows/package-lock.json
+            watch-server/package-lock.json
       - run: npm ci --no-audit --no-fund
+      - name: Install and test room server (used by watch integration tests)
+        working-directory: watch-server
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
       - run: npm run check
       - run: npm test
       - run: npm run smoke
