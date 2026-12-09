@@ -4,6 +4,7 @@ struct ContentView: View {
     @ObservedObject var directoryVM: DirectoryViewModel
     @ObservedObject var downloadVM: DownloadViewModel
     @ObservedObject var player: PlayerViewModel
+    @ObservedObject var watch: WatchTogetherController
     @StateObject private var media = MediaViewModel()
     @State private var showEpisodes = false
     @Environment(\.openSettings) private var openSettings
@@ -76,6 +77,12 @@ struct ContentView: View {
                 } label: { Image(systemName: "folder") }
                     .help("Открыть видео с компьютера… (⌘O)")
                     .accessibilityLabel("Открыть видео с компьютера")
+                Button {
+                    openWindow(id: "player")
+                    watch.showsSheet = true
+                    NSApp.activate()
+                } label: { Image(systemName: "person.2") }
+                    .help("Смотреть вместе… (⇧⌘W)").accessibilityLabel("Смотреть вместе")
                 Button { openSettings() } label: { Image(systemName: "gearshape") }
                     .help("Настройки загрузок").accessibilityLabel("Настройки загрузок")
             }

@@ -25,6 +25,14 @@ const methods = [
   "playerExternal",
   "playerDownload",
   "update",
+  "watchState",
+  "watchConnect",
+  "watchLeave",
+  "watchClose",
+  "watchShare",
+  "watchControl",
+  "watchReady",
+  "watchLocal",
 ];
 const api = Object.fromEntries(
   methods.map((name) => [

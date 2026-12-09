@@ -20,6 +20,8 @@ import updater from "electron-updater";
 import { Provider } from "./core/provider.js";
 import { DownloadQueue } from "./core/queue.js";
 import { findSidecars } from "./core/subtitles.js";
+import { WatchSession, localFingerprint } from "./core/watch-session.js";
+import * as watchWire from "./core/watch-protocol.js";
 
 if (process.env.REZKALOAD_DATA_DIR)
   app.setPath("userData", path.resolve(process.env.REZKALOAD_DATA_DIR));
@@ -60,6 +62,64 @@ let queue,
     },
   },
   prefsWrite = Promise.resolve();
+// One session per application. Credentials remain inside WatchSession in main.
+const watch = new WatchSession();
+let activePlayer = null, watchPlayer = null, pendingShare = null;
+let watchMediaKey = '', watchSourceError = '', watchResolve = null;
+function watchView(owner) {
+  return { ...watch.snapshot(), bound: owner === watchPlayer && watchPlayer !== null,
+    sourceError: watchSourceError, currentTitle: players.get(activePlayer)?.title ?? '',
+    preferences: { endpoint: prefs.watch?.endpoint ?? '', name: prefs.watch?.name ?? '' } };
+}
+function broadcastWatch() {
+  for (const [id, entry] of windows)
+    if (!entry.win.isDestroyed()) entry.win.webContents.send('rezka:change', { watch: watchView(id) });
+}
+function unbindWatchPlayer() {
+  const previous = watchPlayer, s = watch.snapshot();
+  watchPlayer = null;
+  if (previous !== null && s.status === 'connected' && s.media) {
+    try { watch.ready({ epoch: s.epoch, barrier: s.barrier, ready: false, buffering: false }); } catch { /* transport close owns recovery */ }
+  }
+}
+function activatePlayer(id) {
+  activePlayer = id;
+  unbindWatchPlayer(); // Pause the room too, not just the previously bound window.
+  broadcastWatch();
+}
+function bindWatchPlayer(id) {
+  if (!players.has(id)) return;
+  watchPlayer = id;
+  activePlayer = id;
+  watchSourceError = '';
+  broadcastWatch();
+}
+watch.on('change', (s) => {
+  if (['idle', 'closed', 'error'].includes(s.status)) {
+    watchResolve?.abort(); watchResolve = null;
+    watchMediaKey = ''; watchPlayer = null; pendingShare = null; watchSourceError = '';
+  } else if (s.status === 'connected' && s.media) {
+    const key = `${s.code}:${s.epoch}`;
+    if (key !== watchMediaKey) {
+      watchMediaKey = key;
+      watchResolve?.abort(); watchResolve = new AbortController();
+      const signal = watchResolve.signal;
+      watchPlayer = null; watchSourceError = '';
+      const shared = pendingShare; pendingShare = null;
+      if (s.isHost && shared && players.has(shared)) bindWatchPlayer(shared);
+      else if (s.media.kind === 'catalog') {
+        streamPlayer({ ...s.media, format: 'mp4' }, { signal, watchKey: key })
+          .catch(() => {
+            if (!signal.aborted && watchMediaKey === key) {
+              watchSourceError = 'Не удалось открыть источник. Откройте карточку повторно или попросите создателя выбрать другое видео.';
+              broadcastWatch();
+            }
+          });
+      }
+    }
+  }
+  broadcastWatch();
+});
 let updateState = { status: "idle", message: "" };
 const autoUpdater = updater.autoUpdater;
 const MAX_BINARY = 32 * 1024 * 1024;
@@ -198,6 +258,9 @@ function secureWindow(role, options = {}) {
       for (const c of p.requests.values()) c.abort();
     }
     players.delete(windowId);
+    if (watchPlayer === windowId) unbindWatchPlayer();
+    if (activePlayer === windowId) activePlayer = null;
+    broadcastWatch();
     for (const [id, owner] of externalOpens)
       if (owner === windowId) externalOpens.delete(id);
     for (const [token, f] of files)
@@ -216,12 +279,13 @@ function grant(file, owner, mime) {
   files.set(token, { file, owner, mime });
   return `rezka-media://local/${token}`;
 }
-async function localPlayer(file, entry) {
+async function localPlayer(file, entry, { watchKey } = {}) {
   const info = await stat(file);
   if (!info.isFile()) throw Error("Файл не найден");
   const key =
     entry?.id ?? `local:${createHash("sha256").update(file).digest("hex")}`;
   const sidecars = await findSidecars(file).catch(() => []);
+  if (watchKey && watchKey !== watchMediaKey) return null;
   const win = secureWindow("player", {
     width: 1000,
     height: 680,
@@ -243,6 +307,8 @@ async function localPlayer(file, entry) {
     requests: new Map(),
     position: entry?.playbackPosition ?? prefs.positions[key]?.position ?? 0,
   });
+  activatePlayer(win.webContents.id);
+  return win.webContents.id;
 }
 function specValidate(spec) {
   if (!spec || typeof spec !== "object") throw Error("Не задано видео");
@@ -289,13 +355,15 @@ async function resolve(spec, signal) {
   if (!quality) throw Error("Нет доступного качества");
   return { catalog, source, quality };
 }
-async function streamPlayer(spec) {
+async function streamPlayer(spec, { signal, watchKey } = {}) {
   spec = specValidate(spec);
-  const { source, quality } = await resolve(spec);
+  const { source, quality } = await resolve(spec, signal);
+  if (signal?.aborted || watchKey && watchKey !== watchMediaKey) return;
   const key = `stream:${createHash("sha256")
     .update(JSON.stringify([spec.pageURL, spec.folderTitles, spec.voiceTitle]))
     .digest("hex")}`;
   const history = await queue.recordStream(spec, source);
+  if (signal?.aborted || watchKey && watchKey !== watchMediaKey) return;
   const win = secureWindow("player", {
     width: 1000,
     height: 680,
@@ -316,6 +384,9 @@ async function streamPlayer(spec) {
     requests: new Map(),
     position: history.playbackPosition ?? prefs.positions[key]?.position ?? 0,
   });
+  activatePlayer(win.webContents.id);
+  if (watchKey === watchMediaKey && watchKey) bindWatchPlayer(win.webContents.id);
+  return win.webContents.id;
 }
 async function boundedFetch(
   url,
@@ -454,7 +525,81 @@ async function requireSignedUpdater() {
     );
 }
 function installIPC() {
-  handle("snapshot", ["main"], () => state());
+  const roles = ['main', 'player'];
+  handle('watchState', roles, (e) => watchView(e.sender.id));
+  handle('watchConnect', roles, async (_e, options) => {
+    const endpoint = watchWire.endpoint(options?.endpoint);
+    const name = watchWire.boundedText(options?.name, 80);
+    const result = watch.connect({ endpoint, name, code: options?.code });
+    prefs.watch = { endpoint, name }; // Never persist room code or resume token.
+    await persistPrefs();
+    return result;
+  });
+  handle('watchLeave', roles, () => watch.leave());
+  handle('watchClose', roles, () => watch.close());
+  handle('watchShare', roles, async (e) => {
+    const s = watch.snapshot();
+    if (s.status !== 'connected' || !s.isHost) throw Error('Выбор видео доступен создателю комнаты');
+    const id = windows.get(e.sender.id).role === 'player' ? e.sender.id : activePlayer;
+    const p = players.get(id);
+    if (!p) throw Error('Сначала откройте видео в плеере');
+    let descriptor;
+    if (p.file) {
+      if (!(p.duration > 0)) throw Error('Дождитесь загрузки длительности видео');
+      descriptor = watchWire.descriptor({ kind: 'local', title: p.title, duration: p.duration,
+        fingerprint: await localFingerprint(p.file) });
+    } else if (p.spec) descriptor = watchWire.descriptor({ ...p.spec, kind: 'catalog' });
+    else throw Error('Откройте карточку или одинаковые локальные файлы');
+    if (watch.snapshot().code !== s.code || watch.snapshot().epoch !== s.epoch || !players.has(id)) return;
+    pendingShare = id;
+    try { watch.share(descriptor); } catch (error) { pendingShare = null; throw error; }
+  });
+  handle('watchControl', ['player'], (e, value) => {
+    if (watchPlayer !== e.sender.id) throw Error('Это видео не связано с комнатой');
+    const s = watch.snapshot();
+    if (value?.epoch !== s.epoch || value?.action !== 'pause' && value?.revision !== s.state?.revision)
+      throw Error('Состояние обновилось. Повторите действие.');
+    watch.control(value);
+  });
+  handle('watchReady', ['player'], async (e, value) => {
+    const p = player(e);
+    const r = watchWire.ready(value);
+    if (r.duration != null) p.duration = r.duration;
+    const s = watch.snapshot();
+    if (watchPlayer !== e.sender.id || s.status !== 'connected' || !s.media || r.epoch !== s.epoch || r.barrier !== s.barrier) return;
+    let validationError = '';
+    const checked = r.ready && s.media.kind === 'local' || s.media.kind === 'catalog';
+    if (r.ready && s.media.kind === 'local') {
+      const fingerprint = p.file ? await localFingerprint(p.file) : '';
+      if (!watchWire.localMatches(s.media, fingerprint, p.duration)) {
+        r.ready = false;
+        validationError = 'Файл не совпадает: выберите файл с тем же содержимым и длительностью (±0,5 с).';
+      }
+    } else if (s.media.kind === 'catalog' && s.peers.some(peer => peer.id !== s.participantId && peer.duration != null && Math.abs(peer.duration - p.duration) > 2)) {
+      r.ready = false;
+      validationError = 'Длительности видео отличаются больше чем на 2 с. Проверьте серию и озвучку.';
+    }
+    const latest = watch.snapshot();
+    if (watchPlayer !== e.sender.id || latest.code !== s.code || latest.epoch !== s.epoch || latest.barrier !== s.barrier || latest.status !== 'connected') return;
+    // Don't let a fingerprint result from an obsolete epoch mutate even the UI.
+    const previousError = watchSourceError;
+    if (validationError) watchSourceError = validationError;
+    else if (checked && /^(Файл не совпадает|Длительности видео)/.test(watchSourceError)) watchSourceError = '';
+    watch.ready(r);
+    if (watchSourceError !== previousError) broadcastWatch();
+  });
+  handle('watchLocal', roles, async (e) => {
+    const s = watch.snapshot();
+    if (s.status !== 'connected' || s.media?.kind !== 'local') throw Error('В комнате не выбран локальный файл');
+    const result = await dialog.showOpenDialog(windows.get(e.sender.id).win, {
+      title: 'Выберите свою копию видео', properties: ['openFile'],
+      filters: [{ name: 'Видео', extensions: ['mp4','mkv','webm','ts','mov','m4v'] }],
+    });
+    if (result.canceled || watch.snapshot().code !== s.code || watch.snapshot().epoch !== s.epoch) return;
+    const id = await localPlayer(result.filePaths[0], null, { watchKey: watchMediaKey });
+    if (id && watch.snapshot().code === s.code && watch.snapshot().epoch === s.epoch) bindWatchPlayer(id);
+  });
+  handle("snapshot", ["main"], (e) => ({ ...state(), watch: watchView(e.sender.id) }));
   handle("cancelCatalog", ["main"], (e) => {
     for (const key of ["catalog", "source", "search"]) {
       jobs.get(`${e.sender.id}:${key}`)?.abort();
@@ -653,6 +798,7 @@ function installIPC() {
       position: p.position,
       preferences: prefs.player,
       canDownload: Boolean(p.spec),
+      watch: watchView(e.sender.id),
     };
   });
   handle("playerRequest", ["player"], async (e, id, url, range) => {
@@ -1074,6 +1220,8 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   quitting = true;
   clearInterval(cacheTimer);
+  watch.leave();
+  watchResolve?.abort();
   Promise.all([queue.shutdown(), persistPrefs()])
     .then(() => app.quit())
     .catch((error) => {

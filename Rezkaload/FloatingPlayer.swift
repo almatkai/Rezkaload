@@ -13,13 +13,16 @@ final class FloatingPlayerController {
     private let subtitles: SubtitleController
     private let onReturn: () -> Void
     private let onClose: () -> Void
+    private let onTransport: (String, Double?) -> Bool
     private var panel: NSPanel?
 
-    init(player: AVPlayer, subtitles: SubtitleController, onReturn: @escaping () -> Void, onClose: @escaping () -> Void) {
+    init(player: AVPlayer, subtitles: SubtitleController, onReturn: @escaping () -> Void, onClose: @escaping () -> Void,
+         onTransport: @escaping (String, Double?) -> Bool = { _, _ in false }) {
         self.player = player
         self.subtitles = subtitles
         self.onReturn = onReturn
         self.onClose = onClose
+        self.onTransport = onTransport
     }
 
     func show() {
@@ -37,6 +40,7 @@ final class FloatingPlayerController {
         let content = FloatingPlayerView(player: player, subtitles: subtitles, aspect: aspect)
         content.onReturn = onReturn
         content.onClose = onClose
+        content.onTransport = onTransport
         let panel = FloatingPlayerPanel(frame: frame)
         panel.contentView = content
         panel.contentAspectRatio = NSSize(width: aspect, height: 1)
@@ -82,6 +86,7 @@ private final class FloatingPlayerPanel: NSPanel {
 private final class FloatingPlayerView: NSView {
     var onReturn: (() -> Void)?
     var onClose: (() -> Void)?
+    var onTransport: ((String, Double?) -> Bool)?
 
     private let player: AVPlayer
     private let playerLayer: AVPlayerLayer
@@ -310,17 +315,20 @@ private final class FloatingPlayerView: NSView {
     @objc private func forwardTapped() { skip(10) }
 
     @objc private func playTapped() {
+        if onTransport?("toggle", nil) == true { return }
         if player.timeControlStatus == .paused { player.play() } else { player.pause() }
     }
 
     private func skip(_ seconds: Double) {
         let target = max(0, player.currentTime().seconds + seconds)
+        if onTransport?("seek", target) == true { return }
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
         updateTime()
     }
 
     private func seek(to fraction: Double) {
         guard let duration = player.currentItem?.duration.seconds, duration.isFinite, duration > 0 else { return }
+        if onTransport?("seek", duration * fraction) == true { return }
         player.seek(to: CMTime(seconds: duration * fraction, preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .zero)
         showControls()

@@ -1,3 +1,4 @@
+import { installWatchDialog } from './watch-dialog.js';
 import {
   statuses,
   finished,
@@ -684,8 +685,11 @@ document.addEventListener("keydown", (e) => {
     openSettings();
   }
 });
+installWatchDialog(api, $('watch-open'));
 api.subscribe((next) => {
-  state = next;
+  // Watch updates are partial; they must not erase queue/settings state.
+  if (!next.items) return;
+  state = { ...state, ...next };
   renderQueue();
 });
 api

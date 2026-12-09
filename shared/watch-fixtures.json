@@ -1,0 +1,319 @@
+{
+  "version": 1,
+  "timeline": [
+    {
+      "name": "paused holds anchor",
+      "state": {
+        "revision": 1,
+        "paused": true,
+        "position": 100,
+        "rate": 1,
+        "at": 1000000,
+        "reason": "pause"
+      },
+      "now": 1010000,
+      "expectedPosition": 100,
+      "shouldPlay": false
+    },
+    {
+      "name": "future scheduled start holds position",
+      "state": {
+        "revision": 2,
+        "paused": false,
+        "position": 12,
+        "rate": 1,
+        "at": 1000400,
+        "reason": "play"
+      },
+      "now": 1000000,
+      "expectedPosition": 12,
+      "shouldPlay": false
+    },
+    {
+      "name": "scheduled start reached",
+      "state": {
+        "revision": 2,
+        "paused": false,
+        "position": 12,
+        "rate": 1,
+        "at": 1000400,
+        "reason": "play"
+      },
+      "now": 1000400,
+      "expectedPosition": 12,
+      "shouldPlay": true
+    },
+    {
+      "name": "playing at shared rate",
+      "state": {
+        "revision": 3,
+        "paused": false,
+        "position": 20,
+        "rate": 1.5,
+        "at": 1000000,
+        "reason": "rate"
+      },
+      "now": 1002000,
+      "expectedPosition": 23,
+      "shouldPlay": true
+    },
+    {
+      "name": "paused retains selected speed",
+      "state": {
+        "revision": 4,
+        "paused": true,
+        "position": 9.25,
+        "rate": 2,
+        "at": 1000000,
+        "reason": "waiting"
+      },
+      "now": 1010000,
+      "expectedPosition": 9.25,
+      "shouldPlay": false
+    }
+  ],
+  "endpoints": [
+    {
+      "input": "wss://rooms.example/ws",
+      "valid": true,
+      "normalized": "wss://rooms.example/ws"
+    },
+    {
+      "input": "wss://rooms.example",
+      "valid": true,
+      "normalized": "wss://rooms.example/ws"
+    },
+    {
+      "input": "ws://localhost:8080/ws",
+      "valid": true,
+      "normalized": "ws://localhost:8080/ws"
+    },
+    {
+      "input": "ws://127.0.0.1:8080",
+      "valid": true,
+      "normalized": "ws://127.0.0.1:8080/ws"
+    },
+    {
+      "input": "ws://[::1]:8080/ws",
+      "valid": true,
+      "normalized": "ws://[::1]:8080/ws"
+    },
+    {
+      "input": "ws://rooms.example/ws",
+      "valid": false
+    },
+    {
+      "input": "https://rooms.example/ws",
+      "valid": false
+    },
+    {
+      "input": "wss://user:pass@rooms.example/ws",
+      "valid": false
+    },
+    {
+      "input": "wss://rooms.example/ws?token=secret",
+      "valid": false
+    },
+    {
+      "input": "wss://rooms.example/ws#room",
+      "valid": false
+    },
+    {
+      "input": "wss://rooms.example/other",
+      "valid": false
+    },
+    {
+      "input": "ws://127.0.0.2:8080/ws",
+      "valid": false
+    },
+    {
+      "input": "",
+      "valid": false
+    },
+    {
+      "input": "ws://100.67.107.38:47631/ws",
+      "valid": true,
+      "normalized": "ws://100.67.107.38:47631/ws"
+    },
+    {
+      "input": "ws://100.67.107.38:47631",
+      "valid": true,
+      "normalized": "ws://100.67.107.38:47631/ws"
+    },
+    {
+      "input": "100.67.107.38:47631",
+      "valid": true,
+      "normalized": "ws://100.67.107.38:47631/ws"
+    },
+    {
+      "input": "ws://100.64.0.1:47631/ws",
+      "valid": true,
+      "normalized": "ws://100.64.0.1:47631/ws"
+    },
+    {
+      "input": "ws://100.127.255.254:47631/ws",
+      "valid": true,
+      "normalized": "ws://100.127.255.254:47631/ws"
+    },
+    {
+      "input": "ws://mac.tail1234.ts.net:47631",
+      "valid": true,
+      "normalized": "ws://mac.tail1234.ts.net:47631/ws"
+    },
+    {
+      "input": "ws://[fd7a:115c:a1e0::1]:47631/ws",
+      "valid": true,
+      "normalized": "ws://[fd7a:115c:a1e0::1]:47631/ws"
+    },
+    {
+      "input": "rooms.example",
+      "valid": true,
+      "normalized": "wss://rooms.example/ws"
+    },
+    {
+      "input": "ws://100.128.0.1:47631/ws",
+      "valid": false
+    },
+    {
+      "input": "ws://100.63.255.255:47631/ws",
+      "valid": false
+    },
+    {
+      "input": "ws://192.168.1.10:47631/ws",
+      "valid": false
+    },
+    {
+      "input": "ws://evil.ts.net.example.com:47631/ws",
+      "valid": false
+    },
+    {
+      "input": "ws://[fd7a:115c:a1e1::1]:47631/ws",
+      "valid": false
+    }
+  ],
+  "drift": [
+    {
+      "name": "within tolerance",
+      "target": 10,
+      "actual": 10.05,
+      "paused": false,
+      "rate": 1,
+      "expectedAction": "none"
+    },
+    {
+      "name": "lagging modestly",
+      "target": 10,
+      "actual": 9.6,
+      "paused": false,
+      "rate": 1,
+      "expectedAction": "rate",
+      "expectedRate": 1.03
+    },
+    {
+      "name": "ahead modestly",
+      "target": 10,
+      "actual": 10.4,
+      "paused": false,
+      "rate": 1,
+      "expectedAction": "rate",
+      "expectedRate": 0.97
+    },
+    {
+      "name": "large drift",
+      "target": 10,
+      "actual": 8,
+      "paused": false,
+      "rate": 1,
+      "expectedAction": "seek",
+      "expectedPosition": 10
+    },
+    {
+      "name": "paused position must match",
+      "target": 10,
+      "actual": 9.6,
+      "paused": true,
+      "rate": 1,
+      "expectedAction": "seek",
+      "expectedPosition": 10
+    },
+    {
+      "name": "correction relative to shared speed",
+      "target": 10,
+      "actual": 9.6,
+      "paused": false,
+      "rate": 1.5,
+      "expectedAction": "rate",
+      "expectedRate": 1.545
+    }
+  ],
+  "localFingerprint": [
+    {
+      "name": "short repeated samples",
+      "base64": "UmV6a2Fsb2FkIGZpeHR1cmU=",
+      "size": 17,
+      "expected": "72e1b4dc371bb76c5c1814f53ac3d3b74c4250cc993cb8a33934e40634246e3c"
+    },
+    {
+      "name": "overlapping middle and end offsets",
+      "pattern": "ascending-mod-251",
+      "size": 1048593,
+      "expected": "641517d6d10b90428f30c62c51d5c8a832acbfd0bfb5482119fe71c66fc528bc"
+    }
+  ],
+  "catalogDescriptor": {
+    "kind": "catalog",
+    "pageURL": "https://lv.hdrezka.inc/serialy/4325-igra-prestolov.html",
+    "title": "Игра престолов",
+    "year": "2011",
+    "folderTitles": [
+      "Сезон 1",
+      "Серия 2"
+    ],
+    "voiceTitle": "English",
+    "qualityHeight": 1080
+  },
+  "localDescriptor": {
+    "kind": "local",
+    "title": "Тестовое видео",
+    "duration": 120,
+    "fingerprint": "72e1b4dc371bb76c5c1814f53ac3d3b74c4250cc993cb8a33934e40634246e3c"
+  },
+  "invites": [
+    {
+      "input": "100.67.107.38:47631 ABCD-EFGH-JKMN",
+      "valid": true,
+      "endpoint": "ws://100.67.107.38:47631/ws",
+      "code": "ABCDEFGHJKMN"
+    },
+    {
+      "input": "  ws://100.67.107.38:47631/ws\nabcd-efgh-jkmn ",
+      "valid": true,
+      "endpoint": "ws://100.67.107.38:47631/ws",
+      "code": "ABCDEFGHJKMN"
+    },
+    {
+      "input": "mac.tail1234.ts.net:47631 ABCDEFGHJKMN",
+      "valid": true,
+      "endpoint": "ws://mac.tail1234.ts.net:47631/ws",
+      "code": "ABCDEFGHJKMN"
+    },
+    {
+      "input": "100.67.107.38:47631",
+      "valid": true,
+      "endpoint": "ws://100.67.107.38:47631/ws",
+      "code": null
+    },
+    {
+      "input": "100.67.107.38:47631 ABCD-EFGH-JKMI",
+      "valid": false
+    },
+    {
+      "input": "192.168.1.10:47631 ABCD-EFGH-JKMN",
+      "valid": false
+    },
+    {
+      "input": "просто текст",
+      "valid": false
+    }
+  ]
+}

@@ -16,6 +16,9 @@ final class PlayerViewModel: ObservableObject {
     @Published private(set) var playbackError: String?
     @Published private(set) var activeItemID: UUID?
     @Published private(set) var isRefreshingSource = false
+    @Published private(set) var watchManaged = false
+    /// Room transport is explicit; AVKit rate changes are not user-intent signals.
+    var watchControl: ((String, Double?) -> Void)?
 
     /// Brings the player window to the front; the window sets it when it appears.
     var showWindow: (() -> Void)?
@@ -48,7 +51,12 @@ final class PlayerViewModel: ObservableObject {
         player: player,
         subtitles: subtitles,
         onReturn: { [weak self] in self?.returnFromFloating() },
-        onClose: { [weak self] in self?.closeFloating() }
+        onClose: { [weak self] in self?.closeFloating() },
+        onTransport: { [weak self] action, value in
+            guard let self, self.watchManaged else { return false }
+            self.watchControl?(action, value)
+            return true
+        }
     )
 
     init(downloadVM: DownloadViewModel, http: HTTPClient = HTTPClient(), defaults: UserDefaults = .standard) {
@@ -72,11 +80,55 @@ final class PlayerViewModel: ObservableObject {
             .sink { [weak self] id in if id != nil { self?.subtitles.refreshSidecars() } }
     }
 
-    deinit { localScope?.stopAccessingSecurityScopedResource() }
+    deinit {
+        sourceTask?.cancel()
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        localScope?.stopAccessingSecurityScopedResource()
+        for scope in scopes { scope.stopAccessingSecurityScopedResource() }
+    }
 
     var title: String { stream?.title ?? item?.movieName ?? "Плеер" }
     var hasVideo: Bool { player.currentItem != nil }
     var isStreaming: Bool { stream.map { !$0.url.isFileURL } ?? false }
+
+    var watchSpec: DownloadSpec? {
+        guard let activeItemID else { return nil }
+        return downloadVM.downloadHistory.first { $0.id == activeItemID }?.spec
+    }
+
+    var localVideoURL: URL? {
+        guard let url = (player.currentItem?.asset as? AVURLAsset)?.url, url.isFileURL else { return nil }
+        return url
+    }
+
+    func setWatchManaged(_ enabled: Bool) {
+        guard watchManaged != enabled else { return }
+        watchManaged = enabled
+        player.pause()
+        // Invalidate old bookmark seeks and source refreshes before the room takes ownership.
+        beginPlaybackRequest()
+        if let media = player.currentItem {
+            media.cancelPendingSeeks()
+            observe(media: media)
+            loadDuration(media: media, requestID: playbackID)
+        }
+    }
+
+    /// Resolve the public identity independently, checking cancellation before installation.
+    func resolveWatchMedia(_ descriptor: WatchMedia) async throws {
+        try descriptor.validate()
+        guard let url = descriptor.pageURL else { throw WatchFailure("Нет карточки видео.") }
+        let spec = DownloadSpec(pageURL: url, title: descriptor.title, year: descriptor.year ?? "",
+                                folderTitles: descriptor.folderTitles ?? [], voiceTitle: descriptor.voiceTitle,
+                                qualityHeight: descriptor.qualityHeight ?? 0)
+        let catalog = try await provider.catalog(at: url)
+        let source = try await provider.source(catalog: catalog, voice: spec.voice(in: catalog))
+        guard let quality = source.quality(closestTo: spec.qualityHeight) else { throw WatchFailure("Нет доступного качества видео.") }
+        try Task.checkCancellation()
+        stream(StreamItem(id: "watch:" + UUID().uuidString, title: descriptor.title,
+                          url: quality.url, referer: source.referer, duration: source.duration,
+                          qualityHeight: quality.height, subtitles: source.subtitles))
+    }
 
     func chooseLocalVideo(onOpen: @escaping () -> Void) {
         if let panel = localVideoPanel { panel.makeKeyAndOrderFront(nil); return }
@@ -124,7 +176,7 @@ final class PlayerViewModel: ObservableObject {
             if finishedCurrent {
                 finishedCurrent = false
                 startPlayback(media: media, resumeAt: 0)
-            } else { player.play() }
+            } else if !watchManaged { player.play() }
             return
         }
         player.replaceCurrentItem(with: nil)
@@ -161,7 +213,7 @@ final class PlayerViewModel: ObservableObject {
             if finishedCurrent {
                 finishedCurrent = false
                 startPlayback(media: media, resumeAt: 0)
-            } else { player.play() }
+            } else if !watchManaged { player.play() }
             return
         }
         player.replaceCurrentItem(with: nil)
@@ -303,17 +355,21 @@ final class PlayerViewModel: ObservableObject {
     /// Delayed seeks and duration loads must never start or update another movie.
     private func startPlayback(media: AVPlayerItem, resumeAt: Double?) {
         let requestID = playbackID
-        pendingResume = resumeAt
-        if let saved = resumeAt {
+        pendingResume = watchManaged ? nil : resumeAt
+        if let saved = resumeAt, !watchManaged {
             Task { [weak self] in
                 guard let self, self.playbackID == requestID, self.player.currentItem === media else { return }
                 let succeeded = await self.player.seek(to: CMTime(seconds: saved, preferredTimescale: 600),
                                                       toleranceBefore: .zero, toleranceAfter: .zero)
                 guard self.playbackID == requestID, self.player.currentItem === media else { return }
                 if succeeded { self.pendingResume = nil }
-                self.player.play()
+                if !self.watchManaged { self.player.play() }
             }
-        } else { player.play() }
+        } else if !watchManaged { player.play() }
+        loadDuration(media: media, requestID: requestID)
+    }
+
+    private func loadDuration(media: AVPlayerItem, requestID: UUID) {
         Task { [weak self] in
             guard let seconds = try? await media.asset.load(.duration).seconds,
                   seconds.isFinite, seconds > 0, let self,
@@ -325,6 +381,7 @@ final class PlayerViewModel: ObservableObject {
     /// The player window closed: the bookmark is saved, the video stays loaded
     /// so that reopening continues from the same place instantly.
     func windowClosed() {
+        if watchManaged { watchControl?("pause", nil) }
         leaveFloating()
         persist()
         sourceTask?.cancel()
@@ -334,6 +391,7 @@ final class PlayerViewModel: ObservableObject {
         pendingResume = nil
         endObservation = nil; statusObservation = nil; failureObservation = nil
         player.pause()
+        if watchManaged, let media = player.currentItem { loadDuration(media: media, requestID: playbackID) }
     }
 
     /// Moves the video into the mini player floating above every app.
@@ -351,6 +409,7 @@ final class PlayerViewModel: ObservableObject {
 
     /// The mini player's close button pauses, like the system PIP.
     private func closeFloating() {
+        if watchManaged { watchControl?("pause", nil) }
         player.pause()
         persist()
         leaveFloating()

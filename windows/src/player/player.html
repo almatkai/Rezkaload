@@ -9,6 +9,7 @@
     />
     <title>Rezkaload — плеер</title>
     <link rel="stylesheet" href="player.css" />
+    <link rel="stylesheet" href="watch.css" />
   </head>
   <body>
     <main id="stage">
@@ -57,7 +58,8 @@
             <option value="2">2×</option>
           </select></label
         ><button id="fullscreen">Полный экран</button
-        ><button id="mini">Мини-плеер</button><button id="more">Ещё</button>
+        ><button id="mini">Мини-плеер</button><button id="more">Ещё</button
+        ><button id="watch-open">Смотреть вместе</button>
       </div>
       <div id="extras" hidden>
         <div class="row">
@@ -92,6 +94,7 @@
         </div>
       </div>
       <p id="title"></p>
+      <p id="watch-status" role="status" hidden></p>
     </section>
     <script type="module" src="player.js"></script>
   </body>

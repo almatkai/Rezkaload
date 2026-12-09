@@ -1,0 +1,28 @@
+.watch-dialog {
+  font: inherit;
+  color: inherit;
+  background: var(--panel, #202020);
+  border: 1px solid var(--line, #606060);
+  border-radius: 6px;
+  padding: 20px;
+  width: 560px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+}
+.watch-dialog::backdrop { background: #0008; }
+.watch-heading, .watch-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.watch-heading { justify-content: space-between; }
+.watch-heading h2 { margin: 0; font-size: 20px; font-weight: 600; }
+.watch-dialog [data-connect] { display: grid; gap: 12px; }
+.watch-dialog label { display: grid; gap: 6px; }
+.watch-dialog input { width: 100%; min-width: 0; }
+.watch-dialog [data-code] { font-size: 20px; letter-spacing: 1px; }
+.watch-dialog [data-error] { white-space: pre-line; color: var(--error, #ffb4ab); overflow-wrap: anywhere; }
+.watch-dialog li { margin: 10px 0; overflow-wrap: anywhere; }
+.watch-dialog p { line-height: 1.5; }
+.watch-dialog [data-local-hint] { color: var(--muted, #bbb); font-size: 12px; }
+.watch-dialog [data-media] { overflow-wrap: anywhere; }
+.watch-dialog .watch-actions { margin: 14px 0 0; }
+#watch-status { color: var(--muted, #bbb); margin: 8px 0 0; font-size: 12px; }
+.watch-connection { font-size: 12px; color: var(--muted, #bbb); }

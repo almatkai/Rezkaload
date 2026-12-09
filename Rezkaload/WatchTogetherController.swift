@@ -1,0 +1,644 @@
+import AppKit
+import AVFoundation
+import Combine
+import Foundation
+
+/// One native socket and timeline owner for the whole app. Credentials never enter defaults or views.
+@MainActor
+final class WatchTogetherController: ObservableObject {
+    @Published var server: String
+    @Published var name: String
+    @Published var showsSheet = false
+    @Published private(set) var code: String?
+    @Published private(set) var isHost = false
+    @Published private(set) var connected = false
+    @Published private(set) var isActive = false
+    @Published private(set) var status = "Укажите сервер совместного просмотра"
+    @Published private(set) var error: String?
+    @Published private(set) var media: WatchMedia?
+    @Published private(set) var peers: [WatchPeer] = []
+    @Published private(set) var timeline: WatchTimeline?
+    @Published private(set) var position = 0.0
+    @Published private(set) var hostedAddress: String?
+    @Published private(set) var startingHost = false
+    private var roomHost: WatchHost?
+    private var hostTask: Task<Void, Never>?
+    private var terminationObservation: AnyCancellable?
+
+    let player: PlayerViewModel
+    private let defaults: UserDefaults
+    private var session: URLSession?
+    private var socket: URLSessionWebSocketTask?
+    private var endpoint: URL?
+    private var participantID: String?
+    private var resumeToken: String?
+    private var epoch = -1
+    private var barrier = -1
+    private var clock = WatchClock()
+    private var generation = UUID()
+    private var applyID = UUID()
+    private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var tickTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+    private var authTask: Task<Void, Never>?
+    private var sourceTask: Task<Void, Never>?
+    private var applyTask: Task<Void, Never>?
+    private var sendTask: Task<Void, Never>?
+    private var attempts = 0
+    private var acceptedItem: AVPlayerItem?
+    private var matchedLocalURL: URL?
+    private var pendingLocalURL: URL?
+    private var alignedBarrier = -1
+    private var lastReadiness: String?
+    private var applyingRemote = false
+    private var lastMessageAt = 0.0
+    private var lastPongAt = 0.0
+    private var connectedAt = 0.0
+    private var scheduledStart = false
+    private var lastEndRevision: Int?
+    private var localPanel: NSOpenPanel?
+    private var sleepObservation: AnyCancellable?
+    // A stable local Unix clock based on monotonic elapsed, unaffected by NTP adjustments.
+    private let wallOrigin = Date().timeIntervalSince1970 * 1000
+    private let uptimeOrigin = ProcessInfo.processInfo.systemUptime
+    private var now: Double { wallOrigin + (ProcessInfo.processInfo.systemUptime - uptimeOrigin) * 1000 }
+    private var serverNow: Double { clock.serverTime(local: now) }
+
+    init(player: PlayerViewModel, defaults: UserDefaults = .standard) {
+        self.player = player
+        self.defaults = defaults
+        server = defaults.string(forKey: "watch.server") ?? ""
+        name = defaults.string(forKey: "watch.name") ?? ""
+        player.watchControl = { [weak self] action, value in self?.control(action, value: value) }
+        terminationObservation = NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.leave(closeRoom: true) }
+            }
+    }
+
+    private func observeSleep() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        sleepObservation = workspace.publisher(for: NSWorkspace.willSleepNotification)
+            .merge(with: workspace.publisher(for: NSWorkspace.didWakeNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.disconnected() }
+            }
+    }
+
+    deinit {
+        receiveTask?.cancel(); pingTask?.cancel(); tickTask?.cancel(); retryTask?.cancel()
+        authTask?.cancel(); sourceTask?.cancel(); applyTask?.cancel(); sendTask?.cancel()
+        socket?.cancel(with: .goingAway, reason: nil)
+        session?.invalidateAndCancel()
+        hostTask?.cancel(); roomHost?.stop()
+    }
+
+    var formattedCode: String {
+        guard let code else { return "" }
+        let chars = Array(code)
+        return stride(from: 0, to: chars.count, by: 4).map { String(chars[$0..<min($0 + 4, chars.count)]) }.joined(separator: "-")
+    }
+    var canControl: Bool { connected && media != nil && acceptedItem === player.player.currentItem && acceptedItem != nil }
+    var localChoiceNeeded: Bool {
+        media?.kind == "local" && (matchedLocalURL == nil || acceptedItem !== player.player.currentItem)
+    }
+    var commonDuration: Double { peers.compactMap(\.duration).filter { $0.isFinite && $0 > 0 }.min() ?? player.duration ?? 0 }
+
+    func createOnThisMac() {
+        guard !isActive, !startingHost else { return }
+        guard WatchProtocol.validText(name.trimmingCharacters(in: .whitespacesAndNewlines), maximum: 80) else {
+            error = "Введите имя (до 80 символов, без управляющих знаков)."; return
+        }
+        startingHost = true; error = nil
+        let host = WatchHost(); roomHost = host
+        host.onFailure = { [weak self, weak host] message in
+            Task { @MainActor in
+                guard let self, let host, self.roomHost === host else { return }
+                self.finish(message: message)
+            }
+        }
+        hostTask = Task { [weak self, host] in
+            do {
+                let url = try await host.start()
+                guard !Task.isCancelled, let self else { host.stop(); return }
+                self.startingHost = false
+                self.hostedAddress = "\(url.host!):\(url.port!)"
+                self.server = url.absoluteString
+                self.connect()
+                if !self.isActive { host.stop(); self.roomHost = nil; self.hostedAddress = nil }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.startingHost = false; self.roomHost = nil; self.hostedAddress = nil
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func connect(code input: String? = nil) {
+        guard !isActive, !startingHost else { return }
+        do {
+            let invitation = try WatchProtocol.parseInvite(server)
+            let endpoint = invitation.endpoint
+            let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard WatchProtocol.validText(displayName, maximum: 80) else { throw WatchFailure("Введите имя (до 80 символов, без управляющих знаков).") }
+            let room = try invitation.code ?? input.map(WatchProtocol.roomCode)
+            self.endpoint = endpoint
+            defaults.set(endpoint.absoluteString, forKey: "watch.server")
+            defaults.set(displayName, forKey: "watch.name")
+            name = displayName; server = endpoint.absoluteString
+            error = nil; isActive = true; attempts = 0
+            player.setWatchManaged(true)
+            observeSleep()
+            status = "Подключение…"
+            openSocket(auth: room.map { ["type": "join", "code": $0, "name": displayName] } ?? ["type": "create", "name": displayName])
+            startTick()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func openSocket(auth: [String: Any]) {
+        guard let endpoint, isActive else { return }
+        generation = UUID()
+        let id = generation
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForRequest = 12
+        // Socket liveness is checked by app ping/pong, not a short whole-resource timeout.
+        configuration.timeoutIntervalForResource = 12 * 60 * 60
+        lastMessageAt = now; lastPongAt = now
+        let session = URLSession(configuration: configuration)
+        let socket = session.webSocketTask(with: endpoint)
+        socket.maximumMessageSize = WatchProtocol.maximumPayload
+        self.session = session; self.socket = socket
+        socket.resume()
+        send(auth)
+        receiveTask = Task { [weak self, socket] in
+            do {
+                while !Task.isCancelled {
+                    let frame = try await socket.receive()
+                    guard let self, self.generation == id else { return }
+                    let data: Data
+                    switch frame {
+                    case .string(let text): data = Data(text.utf8)
+                    case .data(let bytes): data = bytes
+                    @unknown default: throw WatchFailure("Неизвестное сообщение сервера.")
+                    }
+                    guard data.count <= WatchProtocol.maximumPayload else { throw WatchFailure("Слишком большое сообщение сервера.") }
+                    let message = try JSONDecoder().decode(WatchMessage.self, from: data)
+                    try self.receive(message)
+                }
+            } catch {
+                guard let self, self.generation == id, !Task.isCancelled else { return }
+                if let failure = error as? WatchFailure { self.finish(message: failure.message) }
+                else if error is DecodingError { self.finish(message: "Сервер прислал несовместимые данные. Проверьте версию сервера.") }
+                else { self.disconnected() }
+            }
+        }
+        authTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled, let self, self.generation == id, !self.connected else { return }
+            self.disconnected()
+        }
+    }
+
+    private func send(_ fields: [String: Any]) {
+        guard let socket, isActive else { return }
+        var fields = fields; fields["v"] = 1
+        guard let data = try? JSONSerialization.data(withJSONObject: fields), data.count <= WatchProtocol.maximumPayload,
+              let text = String(data: data, encoding: .utf8) else { error = "Сообщение превышает допустимый размер."; return }
+        let id = generation
+        let previous = sendTask
+        sendTask = Task { [weak self, socket] in
+            await previous?.value
+            guard !Task.isCancelled, let self, self.generation == id else { return }
+            do { try await socket.send(.string(text)) }
+            catch { if self.generation == id { self.disconnected() } }
+        }
+    }
+
+    private func receive(_ message: WatchMessage) throws {
+        lastMessageAt = now
+        guard message.v == 1 else { throw WatchFailure("Несовместимая версия сервера.") }
+        switch message.type {
+        case "welcome", "snapshot":
+            guard let nextEpoch = message.epoch, nextEpoch >= 0, let nextBarrier = message.barrier, nextBarrier >= 0,
+                  let state = message.state, state.isValid, let peers = message.peers, peers.count <= 2,
+                  let room = message.code else { throw WatchFailure("Некорректное состояние комнаты.") }
+            let normalizedRoom = try WatchProtocol.roomCode(room)
+            try message.media?.validate()
+            if message.type == "snapshot", !connected || code != normalizedRoom { throw WatchFailure("Получено состояние другой комнаты.") }
+            if message.type == "welcome" {
+                guard let token = message.resumeToken, token.utf8.count == 43,
+                      token.allSatisfy({ $0.isASCII && ( $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
+                      let id = message.participantId, UUID(uuidString: id) != nil,
+                      let host = message.isHost else { throw WatchFailure("Нет данных подключения.") }
+                resumeToken = token; participantID = id; isHost = host; code = normalizedRoom
+                connected = true; connectedAt = now; authTask?.cancel(); retryTask?.cancel()
+                status = "Подключено"; error = nil
+                startPing()
+            }
+            guard nextEpoch >= epoch else { return }
+            if nextEpoch == epoch, let timeline, state.revision < timeline.revision { return }
+            if nextEpoch == epoch, nextBarrier < barrier || message.media != media { throw WatchFailure("Нарушен порядок обновления видео.") }
+            let newMedia = nextEpoch != epoch
+            let newBarrier = newMedia || nextBarrier != barrier
+            let newRevision = newMedia || state.revision != timeline?.revision
+            if newMedia {
+                sourceTask?.cancel(); sourceTask = nil
+                cancelApply()
+                acceptedItem = nil; matchedLocalURL = nil
+                player.player.pause()
+                media = message.media
+                epoch = nextEpoch
+                if let descriptor = message.media { load(descriptor) }
+            }
+            self.peers = peers; timeline = state
+            if newBarrier {
+                barrier = nextBarrier; alignedBarrier = -1; lastReadiness = nil
+                cancelApply(); player.player.pause()
+            } else if newRevision { cancelApply() }
+            status = peers.count < 2 ? "Ожидаем второго участника" : (state.paused ? "Общая пауза" : "Смотрим вместе")
+            tick()
+        case "pong":
+            if let t0 = message.t0, let time = message.serverTime {
+                clock.record(sent: t0, received: now, server: time)
+                lastPongAt = now
+                // A better clock sample may change the pending scheduled start deadline.
+                if scheduledStart { cancelApply() }
+                tick()
+            }
+        case "closed":
+            finish(message: "Комната закрыта. Можно создать новую.")
+        case "error":
+            let code = message.code ?? "bad_message"
+            if ["not_found", "forbidden", "full", "capacity", "bad_message"].contains(code) {
+                finish(message: code == "not_found" ? "Комната не найдена. Создайте новую." : "Подключение отклонено (\(code)).")
+            } else if code != "stale" {
+                error = code == "mismatch" ? "Длительности видео не совпадают. Откройте одинаковую версию видео." : "Команда отклонена (\(code))."
+                if code == "mismatch" { player.player.pause() }
+            }
+        default: break
+        }
+    }
+
+    private func startPing() {
+        pingTask?.cancel()
+        let id = generation
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.generation == id, self.connected else { return }
+                self.send(["type": "ping", "t0": self.now])
+                self.socket?.sendPing { [weak self] error in
+                    if error != nil { Task { @MainActor in if self?.generation == id { self?.disconnected() } } }
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func startTick() {
+        tickTask?.cancel()
+        tickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.tick()
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+
+    private func tick() {
+        guard isActive else { return }
+        let av = player.player
+        let current = av.currentTime().seconds
+        if current.isFinite { position = max(0, current) }
+        if connected, (now - lastMessageAt > 12_000 || now - lastPongAt > 12_000) { disconnected(); return }
+        // Only a stable recovery resets the retry budget, not a flapping welcome.
+        if connected, now - connectedAt >= 10_000 { attempts = 0 }
+        guard connected, let timeline, let media else { av.pause(); return }
+        guard let item = acceptedItem, item === av.currentItem else {
+            av.pause()
+            reportReady(false, buffering: false)
+            return
+        }
+        if item.status == .failed {
+            error = "Источник видео недоступен. Откройте карточку или локальный файл заново."
+            av.pause(); reportReady(false, buffering: false); return
+        }
+        guard item.status == .readyToPlay, player.playbackError == nil, !player.isRefreshingSource,
+              let duration = player.duration, duration.isFinite, duration > 0 else {
+            av.pause(); reportReady(false, buffering: false); return
+        }
+        let mismatch = media.kind == "local" ? abs(duration - (media.duration ?? 0)) > 0.5
+            : peers.filter { $0.id != participantID }.compactMap(\.duration).contains { abs($0 - duration) > 2 }
+        if mismatch {
+            error = "Длительности видео не совпадают. Выберите одинаковую версию видео."
+            av.pause(); reportReady(false, buffering: false, duration: duration); return
+        }
+        let end = commonDuration > 0 ? commonDuration : duration
+        if !timeline.paused, position >= end - 0.05 {
+            av.pause()
+            if lastEndRevision != timeline.revision {
+                lastEndRevision = timeline.revision
+                control("pause")
+            }
+            return
+        }
+        if alignedBarrier != barrier {
+            align(to: timeline.position(at: serverNow), barrier: barrier)
+            return
+        }
+        let buffering = (item.isPlaybackBufferEmpty || av.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+            && !item.isPlaybackLikelyToKeepUp
+        reportReady(!buffering, buffering: buffering, duration: duration)
+        guard !buffering, peers.count == 2, peers.allSatisfy({ $0.connected && $0.ready && !$0.buffering }) else { av.pause(); return }
+        guard !applyingRemote else { return }
+        guard timeline.paused || clock.hasSample else {
+            av.pause(); status = "Синхронизация часов…"; return
+        }
+        let time = serverNow
+        if !timeline.paused, time < timeline.at { scheduleStart(at: timeline.at); return }
+        if timeline.paused { av.pause() }
+        if case .seek(let target) = timeline.correction(localPosition: position, serverTime: time) {
+            align(to: target, barrier: barrier)
+            return
+        }
+        guard !timeline.paused, time >= timeline.at else { return }
+        var rate = timeline.rate
+        if case .rate(let correction) = timeline.correction(localPosition: position, serverTime: time) { rate = correction }
+        if abs(Double(av.rate) - rate) > 0.001 { av.rate = Float(rate) }
+    }
+
+    /// The guard survives asynchronous seeks; stale completion cannot ready or start a later barrier.
+    private func align(to position: Double, barrier targetBarrier: Int) {
+        guard !applyingRemote, let item = acceptedItem else { return }
+        cancelApply()
+        applyingRemote = true
+        let id = applyID, currentEpoch = epoch
+        let revision = timeline?.revision
+        let target = commonDuration > 0 ? min(commonDuration, max(0, position)) : max(0, position)
+        player.player.pause()
+        applyTask = Task { [weak self, item] in
+            guard let self else { return }
+            let success = await self.player.player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                                                       toleranceBefore: .zero, toleranceAfter: .zero)
+            guard !Task.isCancelled, self.applyID == id, self.epoch == currentEpoch,
+                  self.barrier == targetBarrier, self.timeline?.revision == revision,
+                  self.player.player.currentItem === item else { return }
+            self.applyingRemote = false; self.applyTask = nil
+            if success { self.alignedBarrier = targetBarrier; self.tick() }
+            else { self.error = "Не удалось перейти к общей позиции."; self.reportReady(false, buffering: false) }
+        }
+    }
+
+    private func scheduleStart(at serverTime: Double) {
+        guard !applyingRemote else { return }
+        player.player.pause()
+        applyingRemote = true; scheduledStart = true
+        let id = applyID, currentEpoch = epoch, currentBarrier = barrier, revision = timeline?.revision
+        let delay = max(0, serverTime - serverNow)
+        applyTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard !Task.isCancelled, let self, self.applyID == id, self.epoch == currentEpoch,
+                  self.barrier == currentBarrier, self.timeline?.revision == revision else { return }
+            self.applyingRemote = false; self.scheduledStart = false; self.applyTask = nil
+            self.tick()
+        }
+    }
+
+    private func cancelApply() {
+        applyID = UUID(); applyTask?.cancel(); applyTask = nil; applyingRemote = false; scheduledStart = false
+        player.player.currentItem?.cancelPendingSeeks()
+    }
+
+    private func reportReady(_ ready: Bool, buffering: Bool, duration: Double? = nil) {
+        guard connected, media != nil else { return }
+        let key = "\(epoch):\(barrier):\(ready):\(buffering):\(duration ?? 0)"
+        guard key != lastReadiness else { return }
+        lastReadiness = key
+        var fields: [String: Any] = ["type": "ready", "epoch": epoch, "barrier": barrier, "ready": ready, "buffering": buffering]
+        if let duration { fields["duration"] = duration }
+        send(fields)
+    }
+
+    func control(_ action: String, value: Double? = nil) {
+        guard connected, media != nil, let timeline else { player.player.pause(); return }
+        let action = action == "toggle" ? (timeline.paused ? "play" : "pause") : action
+        guard ["play", "pause", "seek", "rate"].contains(action) else { return }
+        guard action == "pause" || canControl else { player.player.pause(); return }
+        var fields: [String: Any] = ["type": "control", "epoch": epoch, "revision": timeline.revision, "action": action]
+        if action == "seek" {
+            guard let value, value.isFinite else { return }
+            fields["position"] = min(max(0, value), commonDuration > 0 ? commonDuration : value)
+        } else if action == "rate" {
+            guard let value, value.isFinite else { return }
+            fields["rate"] = min(2, max(0.5, value))
+        }
+        if action == "pause" || action == "seek" { player.player.pause() }
+        send(fields)
+    }
+
+    func shareCurrent() {
+        guard connected, isHost else { return }
+        sourceTask?.cancel(); error = nil
+        let requestGeneration = generation
+        let sharedItem = player.player.currentItem
+        let title = player.title
+        sourceTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let descriptor: WatchMedia
+                if let url = self.player.localVideoURL {
+                    guard let duration = self.player.duration, duration.isFinite, duration > 0 else { throw WatchFailure("Дождитесь загрузки длительности файла.") }
+                    let fingerprint = try await Task.detached(priority: .userInitiated) { try WatchProtocol.fingerprint(url) }.value
+                    try Task.checkCancellation()
+                    guard self.connected, self.generation == requestGeneration, self.player.player.currentItem === sharedItem else {
+                        throw WatchFailure("Видео или соединение сменилось. Повторите отправку текущего видео.")
+                    }
+                    descriptor = WatchMedia(kind: "local", title: title, duration: duration, fingerprint: fingerprint)
+                    self.pendingLocalURL = url
+                } else if self.acceptedItem === self.player.player.currentItem, let current = self.media, current.kind == "catalog" {
+                    descriptor = current
+                } else if let spec = self.player.watchSpec {
+                    descriptor = WatchMedia(kind: "catalog", title: spec.title, pageURL: try WatchProtocol.pageURL(spec.pageURL),
+                                            year: spec.year, folderTitles: spec.folderTitles, voiceTitle: spec.voiceTitle, qualityHeight: spec.qualityHeight)
+                } else { throw WatchFailure("Откройте карточку фильма либо одинаковые локальные файлы. Прямые ссылки на поток не передаются.") }
+                try descriptor.validate()
+                let data = try JSONEncoder().encode(descriptor)
+                let json = try JSONSerialization.jsonObject(with: data)
+                self.send(["type": "media", "descriptor": json])
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+
+    private func load(_ descriptor: WatchMedia) {
+        let mediaEpoch = epoch
+        if descriptor.kind == "local" {
+            if let url = pendingLocalURL { pendingLocalURL = nil; verifyLocal(url, descriptor: descriptor, epoch: mediaEpoch) }
+            else { status = "Выберите такой же локальный файл" }
+            return
+        }
+        sourceTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.player.resolveWatchMedia(descriptor)
+                guard !Task.isCancelled, self.epoch == mediaEpoch else { return }
+                self.acceptedItem = self.player.player.currentItem
+                self.tick()
+            } catch {
+                guard !Task.isCancelled, self.epoch == mediaEpoch else { return }
+                self.error = "Не удалось открыть карточку видео: \(error.localizedDescription)"
+                self.reportReady(false, buffering: false)
+            }
+        }
+    }
+
+    func retryMedia() {
+        guard let media else { return }
+        error = nil; sourceTask?.cancel(); acceptedItem = nil; alignedBarrier = -1; lastReadiness = nil
+        player.player.pause(); reportReady(false, buffering: false)
+        if media.kind == "local", let matchedLocalURL { verifyLocal(matchedLocalURL, descriptor: media, epoch: epoch) }
+        else { load(media) }
+    }
+
+    func chooseMatchingFile() {
+        guard let media, media.kind == "local" else { return }
+        if let localPanel { localPanel.makeKeyAndOrderFront(nil); return }
+        let panel = NSOpenPanel()
+        panel.title = "Выберите такой же файл (файл не отправляется)"
+        panel.allowedContentTypes = [.movie, .video]
+        panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
+        localPanel = panel
+        let mediaEpoch = epoch
+        panel.begin { [weak self] result in
+            guard let self else { return }
+            self.localPanel = nil
+            guard result == .OK, let url = panel.url, self.epoch == mediaEpoch, self.isActive else { return }
+            self.verifyLocal(url, descriptor: media, epoch: mediaEpoch)
+        }
+    }
+
+    /// Same checked entry point as the file panel; useful to native automation without bypassing matching.
+    func matchLocalFile(_ url: URL) {
+        guard isActive, let media, media.kind == "local", url.isFileURL else { return }
+        verifyLocal(url, descriptor: media, epoch: epoch)
+    }
+
+    private func verifyLocal(_ url: URL, descriptor: WatchMedia, epoch mediaEpoch: Int) {
+        sourceTask?.cancel()
+        acceptedItem = nil; matchedLocalURL = nil
+        alignedBarrier = -1; lastReadiness = nil
+        player.player.pause(); reportReady(false, buffering: false)
+        sourceTask = Task { [weak self] in
+            let scope = url.startAccessingSecurityScopedResource()
+            defer { if scope { url.stopAccessingSecurityScopedResource() } }
+            guard let self else { return }
+            do {
+                let fingerprint = try await Task.detached(priority: .userInitiated) { try WatchProtocol.fingerprint(url) }.value
+                let duration = try await AVURLAsset(url: url).load(.duration).seconds
+                try Task.checkCancellation()
+                guard self.epoch == mediaEpoch, self.isActive else { return }
+                guard fingerprint == descriptor.fingerprint, duration.isFinite,
+                      abs(duration - (descriptor.duration ?? 0)) <= 0.5 else { throw WatchFailure("Файлы не совпадают (проверка выборок и длительности). Выберите тот же файл.") }
+                self.player.openLocal(url)
+                self.matchedLocalURL = url; self.acceptedItem = self.player.player.currentItem
+                self.error = nil; self.alignedBarrier = -1; self.lastReadiness = nil
+                self.tick()
+            } catch {
+                guard !Task.isCancelled, self.epoch == mediaEpoch else { return }
+                self.error = error.localizedDescription; self.reportReady(false, buffering: false)
+            }
+        }
+    }
+
+    private func disconnected() {
+        guard isActive, connected || socket != nil else { return }
+        retryTask?.cancel(); retryTask = nil
+        clock = WatchClock()
+        stopTransport()
+        player.player.pause(); cancelApply()
+        connected = false; lastReadiness = nil; alignedBarrier = -1
+        status = "Связь потеряна"
+        guard let code, let participantID, let resumeToken, attempts < 5 else {
+            let connectionError = endpoint?.host.map(WatchProtocol.isTailscaleHost) == true
+                ? "Не удаётся подключиться. Проверьте, что Tailscale включён на обоих компьютерах и вы в одной сети"
+                : "Не удалось подключиться к серверу."
+            finish(message: code == nil ? connectionError : "Связь потеряна. Повторы исчерпаны; подключитесь заново.")
+            return
+        }
+        attempts += 1
+        let delay = min(8.0, pow(2, Double(attempts - 1))) + Double.random(in: 0...0.4)
+        status = "Связь потеряна. Повтор \(attempts)/5…"
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, self.isActive else { return }
+            self.openSocket(auth: ["type": "resume", "code": code, "participantId": participantID, "resumeToken": resumeToken])
+        }
+    }
+
+    private func stopTransport() {
+        generation = UUID()
+        receiveTask?.cancel(); receiveTask = nil
+        pingTask?.cancel(); pingTask = nil
+        authTask?.cancel(); authTask = nil
+        sendTask?.cancel(); sendTask = nil
+        socket?.cancel(with: .goingAway, reason: nil); socket = nil
+        session?.invalidateAndCancel(); session = nil
+    }
+
+    func leave(closeRoom: Bool = false) {
+        // Let the final native-client frame reach the embedded host before stopping it,
+        // preserving host_left/host_closed rather than racing it with shutdown. The room
+        // closes its listener itself; this independent deadline also covers a failed send.
+        if connected, socket != nil, let closingHost = roomHost {
+            roomHost = nil
+            Task {
+                try? await Task.sleep(for: .seconds(1))
+                closingHost.stop()
+            }
+        }
+        // Flush the explicit leave before closing. No reservation token survives locally.
+        if let socket, connected {
+            let previous = sendTask, receiver = receiveTask, closingSession = session
+            let type = closeRoom && isHost ? "close" : "leave"
+            // Detach transport cleanup until the final frame is flushed; finish() still
+            // invalidates generation synchronously, so no late frame can revive this room.
+            self.socket = nil; session = nil; receiveTask = nil
+            Task {
+                let deadline = Task {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
+                    socket.cancel(with: .goingAway, reason: nil)
+                    closingSession?.invalidateAndCancel()
+                }
+                defer { deadline.cancel() }
+                await previous?.value
+                try? await socket.send(.string("{\"v\":1,\"type\":\"\(type)\"}"))
+                receiver?.cancel()
+                socket.cancel(with: .normalClosure, reason: nil)
+                closingSession?.invalidateAndCancel()
+            }
+        }
+        finish(message: nil)
+    }
+
+    private func finish(message: String?) {
+        hostTask?.cancel(); hostTask = nil
+        roomHost?.stop(); roomHost = nil; hostedAddress = nil; startingHost = false
+        stopTransport()
+        retryTask?.cancel(); retryTask = nil
+        tickTask?.cancel(); tickTask = nil
+        sourceTask?.cancel(); sourceTask = nil
+        sleepObservation = nil
+        cancelApply(); localPanel?.cancel(nil); localPanel = nil
+        player.player.pause(); player.setWatchManaged(false)
+        connected = false; isActive = false; isHost = false
+        code = nil; participantID = nil; resumeToken = nil; peers = []; media = nil; timeline = nil
+        acceptedItem = nil; pendingLocalURL = nil; matchedLocalURL = nil
+        epoch = -1; barrier = -1; alignedBarrier = -1; lastReadiness = nil; lastEndRevision = nil; clock = WatchClock()
+        status = message ?? "Вы вышли из комнаты"
+        error = message
+    }
+}

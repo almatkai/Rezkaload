@@ -6,6 +6,7 @@ import SwiftUI
 /// Supports streaming directly from the app as well as playing downloaded local files.
 struct PlayerView: View {
     @ObservedObject var player: PlayerViewModel
+    @ObservedObject var watch: WatchTogetherController
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -38,7 +39,8 @@ struct PlayerView: View {
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 24)
                             Button("Повторить") {
-                                player.retry()
+                                if watch.isActive { watch.retryMedia() }
+                                else { player.retry() }
                             }
                             .buttonStyle(.borderedProminent)
                         }
@@ -54,7 +56,21 @@ struct PlayerView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if watch.isActive { WatchTransportView(watch: watch, player: player) }
+            else if let error = watch.error {
+                HStack {
+                    Label(error, systemImage: "exclamationmark.triangle").font(.callout)
+                    Spacer()
+                    Button("Смотреть вместе…") { watch.showsSheet = true }
+                }.padding(12)
+            }
+        }
         .frame(minWidth: 640, minHeight: 360)
+        .toolbar {
+            Button { watch.showsSheet = true } label: { Label("Смотреть вместе", systemImage: "person.2") }
+        }
+        .sheet(isPresented: $watch.showsSheet) { WatchTogetherView(watch: watch) }
         .navigationTitle(player.title)
         .onAppear {
             player.showWindow = {
@@ -74,7 +90,7 @@ private struct PlayerStage: View {
     @State private var hideButton: Task<Void, Never>?
 
     var body: some View {
-        PlayerSurface(player: player.player, subtitles: player.subtitles)
+        PlayerSurface(player: player.player, subtitles: player.subtitles, roomMode: player.watchManaged)
             .overlay(alignment: .topLeading) {
                 Button { player.enterFloating() } label: {
                     Image(systemName: "pip.enter")
@@ -113,6 +129,7 @@ private struct PlayerStage: View {
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
     var subtitles: SubtitleController?
+    var roomMode = false
 
     @MainActor final class Coordinator {
         let pinch = PinchToFullScreen()
@@ -125,9 +142,10 @@ struct PlayerSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> AVPlayerView {
         let view = PlayerSurfaceView()
         view.player = player
+        view.roomMode = roomMode
         // The default/inline controls add a full-frame dimming scrim on macOS 26.
         // Floating controls keep their own background without darkening the movie.
-        view.controlsStyle = .floating
+        view.controlsStyle = roomMode ? .none : .floating
         view.videoGravity = .resizeAspect
         view.allowsPictureInPicturePlayback = false
         context.coordinator.pinch.attach(to: view)
@@ -135,7 +153,10 @@ struct PlayerSurface: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ nsView: AVPlayerView, context: Context) {}
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        nsView.controlsStyle = roomMode ? .none : .floating
+        (nsView as? PlayerSurfaceView)?.roomMode = roomMode
+    }
 
     /// Between the picture and AVKit's panel, so the panel stays clickable.
     private func addSubtitles(_ subtitles: SubtitleController, to view: AVPlayerView, _ coordinator: Coordinator) {
@@ -158,6 +179,13 @@ struct PlayerSurface: NSViewRepresentable {
 /// SwiftUI leaves the player window without full screen (the green button
 /// only zooms); a video window needs it.
 private final class PlayerSurfaceView: AVPlayerView {
+    var roomMode = false
+    // AVKit keyboard shortcuts must not bypass the routed room controls.
+    override func keyDown(with event: NSEvent) {
+        if roomMode { nextResponder?.keyDown(with: event) }
+        else { super.keyDown(with: event) }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window.map(PinchToFullScreen.allowFullScreen)

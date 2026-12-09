@@ -1,0 +1,286 @@
+import Darwin
+import Foundation
+import Network
+
+/// getifaddrs is deliberately restricted to an UP utun IPv4 in Tailscale's CGNAT range.
+/// A LAN address or a wildcard can never be selected by the production constructor.
+enum TailscaleAddress {
+    static func current() -> String? { all().sorted().first }
+    static func all() -> Set<String> {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(head) }
+        var result = Set<String>()
+        var item: UnsafeMutablePointer<ifaddrs>? = first
+        while let pointer = item {
+            defer { item = pointer.pointee.ifa_next }
+            let entry = pointer.pointee
+            guard String(cString: entry.ifa_name).hasPrefix("utun"), entry.ifa_flags & UInt32(IFF_UP) != 0,
+                  let address = entry.ifa_addr, address.pointee.sa_family == UInt8(AF_INET) else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let value = String(cString: host)
+            if WatchProtocol.isTailscaleHost(value) { result.insert(value) }
+        }
+        return result
+    }
+}
+
+/// A bounded native transport adapter; all mutable state is confined to queue.
+/// The creator uses the exact same WebSocket protocol/client as the remote participant.
+public final class WatchHost: @unchecked Sendable {
+    private final class Socket {
+        let connection: NWConnection
+        var pendingBytes = 0
+        var closing = false
+        var alive = true
+        var closeDeadline: Double?
+        init(_ connection: NWConnection) { self.connection = connection }
+    }
+    private let queue = DispatchQueue(label: "Rezkaload.watch-host")
+    private let clock: () -> Double
+    private let testAddress: String?
+    private let requestedPort: UInt16?
+    private let addresses: () -> Set<String>
+    private let bufferedBytes: (Int) -> Int
+    private let monitorsAddress: Bool
+    // Bounded self-lease lets closed/close frames flush even if the controller releases
+    // its last reference on leave. tick() releases it after sockets drain (1s deadline
+    // plus at most one 250ms maintenance tick).
+    private var drainingLease: WatchHost?
+    private var boundAddress: String?
+    private var listener: NWListener?
+    private var timer: DispatchSourceTimer?
+    private var sockets: [UUID: Socket] = [:]
+    private var room: WatchRoom!
+    private var startCompletion: ((Result<URL, Error>) -> Void)?
+    private var stopped = false
+    private var started = false
+    private var lastHeartbeat = 0.0
+    /// Called on the host serial queue, without payloads, codes or tokens.
+    public var onFailure: ((String) -> Void)?
+
+    public convenience init() { self.init(address: nil, port: nil, addresses: TailscaleAddress.all) }
+    /// Explicit SPI for local integration harnesses, never called by app code.
+    @_spi(Testing) public convenience init(loopbackPort: UInt16 = 0, simulateBackpressure: Bool = false) {
+        self.init(address: "127.0.0.1", port: loopbackPort, addresses: TailscaleAddress.all,
+                  bufferedBytes: { simulateBackpressure ? 65536 : $0 })
+    }
+    init(address: String?, port: UInt16?, addresses: @escaping () -> Set<String>, bufferedBytes: @escaping (Int) -> Int = { $0 }, roomConfiguration: WatchRoom.Configuration = .init(), monitorAddress: Bool? = nil) {
+        precondition(address == nil || address == "127.0.0.1")
+        testAddress = address; requestedPort = port; self.addresses = addresses; self.bufferedBytes = bufferedBytes
+        monitorsAddress = monitorAddress ?? (address == nil)
+        let wall = Date().timeIntervalSince1970 * 1000, mono = ProcessInfo.processInfo.systemUptime
+        clock = { wall + (ProcessInfo.processInfo.systemUptime - mono) * 1000 }
+        room = WatchRoom(now: clock, configuration: roomConfiguration)
+        room.send = { [weak self] id, value in self?.send(id, value) }
+        room.closeSocket = { [weak self] id, code in self?.close(id, code: code) }
+        room.didClose = { [weak self] _ in
+            // Closing a hosted room ends admission immediately, then drains the close frames.
+            guard let self else { return }
+            self.stopOnQueue()
+        }
+    }
+    deinit {
+        timer?.cancel(); listener?.cancel()
+        for socket in sockets.values { socket.connection.cancel() }
+    }
+    public func start() async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                guard !self.started, !self.stopped else { continuation.resume(throwing: WatchFailure("Хост уже остановлен или запущен.")); return }
+                self.started = true
+                guard let address = self.testAddress ?? self.addresses().sorted().first else {
+                    self.stopped = true; continuation.resume(throwing: WatchFailure("Включите Tailscale на этом Mac")); return
+                }
+                // Defense in depth against future address discovery changes.
+                guard address == self.testAddress || (IPv4Address(address) != nil && WatchProtocol.isTailscaleHost(address)) else {
+                    self.stopped = true; continuation.resume(throwing: WatchFailure("Включите Tailscale на этом Mac")); return
+                }
+                self.boundAddress = address
+                self.startCompletion = { continuation.resume(with: $0) }
+                self.listen(port: self.requestedPort ?? 47631)
+            }
+        }
+    }
+    private func listen(port: UInt16) {
+        guard !stopped, let address = boundAddress else { return }
+        do {
+            let websocket = NWProtocolWebSocket.Options()
+            websocket.autoReplyPing = true
+            websocket.maximumMessageSize = WatchProtocol.maximumPayload
+            websocket.setClientRequestHandler(queue) { _, headers in
+                .init(status: headers.contains { $0.name.caseInsensitiveCompare("Origin") == .orderedSame } ? .reject : .accept, subprotocol: nil)
+            }
+            let parameters = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
+            parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port)!)
+            // NW's WebSocket upgrade callback exposes headers, not the request target.
+            // Inspect the bounded HTTP request line below WebSocket before passing bytes on.
+            parameters.defaultProtocolStack.applicationProtocols = [websocket, NWProtocolFramer.Options(definition: WatchUpgradeGuard.definition)]
+            // Specify the port only in requiredLocalEndpoint. Passing a nonzero `on:`
+            // as well makes Network.framework reject the duplicate bind with EINVAL.
+            let listener = try NWListener(using: parameters)
+            self.listener = listener
+            listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self, let listener, self.listener === listener, !self.stopped else { return }
+                switch state {
+                case .ready:
+                    guard let actualPort = listener.port?.rawValue, let url = URL(string: "ws://\(address):\(actualPort)/ws") else {
+                        self.fail("Не удалось определить порт комнаты."); return
+                    }
+                    self.lastHeartbeat = self.clock(); self.startTimer()
+                    let completion = self.startCompletion; self.startCompletion = nil; completion?(.success(url))
+                case .waiting(let error), .failed(let error):
+                    listener.cancel()
+                    if self.startCompletion != nil, self.requestedPort == nil, port < 47640,
+                       case .posix(let code) = error, code == .EADDRINUSE { self.listen(port: port + 1) }
+                    else { self.fail(self.startCompletion != nil ? "Не удалось открыть порт комнаты (47631–47640)." : "Хост комнаты остановлен. Проверьте Tailscale.") }
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+        } catch {
+            if requestedPort == nil, port < 47640,
+               let error = error as? NWError, case .posix(let code) = error, code == .EADDRINUSE { listen(port: port + 1) }
+            else { fail("Не удалось открыть порт комнаты (47631–47640).") }
+        }
+    }
+    private func startTimer() {
+        guard timer == nil else { return }
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        source.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+        source.setEventHandler { [weak self] in self?.tick() }; timer = source; source.resume()
+    }
+    private func tick() {
+        if !stopped, monitorsAddress, let boundAddress, !addresses().contains(boundAddress) {
+            fail("Адрес Tailscale исчез. Комната закрыта. Включите Tailscale на этом Mac."); return
+        }
+        if !stopped { room.tick() }
+        let time = clock()
+        for (id, socket) in sockets where socket.closeDeadline.map({ time >= $0 }) == true { remove(id) }
+        if stopped {
+            if sockets.isEmpty { timer?.cancel(); timer = nil; drainingLease = nil }
+            return
+        }
+        if time - lastHeartbeat >= 15000 {
+            lastHeartbeat = time
+            for (id, socket) in sockets where !socket.closing {
+                guard socket.alive else { remove(id); continue }
+                socket.alive = false
+                let metadata = NWProtocolWebSocket.Metadata(opcode: .ping)
+                metadata.setPongHandler(queue) { [weak self] error in
+                    guard let self else { return }
+                    if error == nil { self.sockets[id]?.alive = true } else { self.remove(id) }
+                }
+                socket.connection.send(content: nil, contentContext: .init(identifier: "heartbeat", metadata: [metadata]), isComplete: true, completion: .contentProcessed { [weak self] error in if error != nil { self?.remove(id) } })
+            }
+        }
+    }
+    private func accept(_ connection: NWConnection) {
+        guard !stopped, sockets.count < 400 else { connection.cancel(); return }
+        let id = UUID(); sockets[id] = Socket(connection)
+        guard room.connected(id) else { remove(id); return }
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready: self.receive(id)
+            case .failed, .cancelled: self.remove(id)
+            default: break
+            }
+        }
+        connection.start(queue: queue)
+    }
+    private func receive(_ id: UUID) {
+        guard let socket = sockets[id], !socket.closing else { return }
+        socket.connection.receiveMessage { [weak self] data, context, complete, error in
+            guard let self, let socket = self.sockets[id], !socket.closing else { return }
+            if error != nil { self.remove(id); return }
+            guard let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata else { self.remove(id); return }
+            switch metadata.opcode {
+            case .close: self.close(id, code: 1000)
+            case .text, .binary:
+                if !complete { self.close(id, code: 1009); return }
+                self.room.receive(id, data: data ?? Data(), binary: metadata.opcode == .binary)
+            case .pong: socket.alive = true
+            case .ping: break // autoReplyPing is enabled in the protocol stack.
+            default: self.close(id, code: 1002)
+            }
+            self.receive(id)
+        }
+    }
+    private func send(_ id: UUID, _ value: [String: Any]) {
+        guard let socket = sockets[id], !socket.closing,
+              let data = try? JSONSerialization.data(withJSONObject: value, options: [.withoutEscapingSlashes]) else { return }
+        guard bufferedBytes(socket.pendingBytes) + data.count <= 65536 else { close(id, code: 1013); return }
+        socket.pendingBytes += data.count
+        socket.connection.send(content: data, contentContext: .init(identifier: "watch", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)]), isComplete: true, completion: .contentProcessed { [weak self, weak socket] error in
+            socket?.pendingBytes -= data.count
+            if error != nil { self?.remove(id) }
+        })
+    }
+    private func close(_ id: UUID, code: UInt16) {
+        guard let socket = sockets[id], !socket.closing else { return }
+        socket.closing = true; socket.closeDeadline = clock() + 1000
+        // Immediately revoke transport readiness, even while a slow close is draining.
+        room.disconnected(id)
+        let metadata = NWProtocolWebSocket.Metadata(opcode: .close)
+        // Network's Defined enum predates registered code 1013. With no status
+        // metadata, provide the RFC 6455 close payload explicitly (big-endian code).
+        metadata.closeCode = code == 1013 ? .protocolCode(.noStatusReceived) : ((try? .init(rawValue: code)) ?? .protocolCode(.normalClosure))
+        let closePayload = code == 1013 ? Data([0x03, 0xf5]) : nil
+        socket.connection.send(content: closePayload, contentContext: .init(identifier: "close", metadata: [metadata]), isComplete: true, completion: .contentProcessed { [weak self] _ in self?.remove(id) })
+    }
+    private func remove(_ id: UUID) {
+        guard let socket = sockets.removeValue(forKey: id) else { return }
+        socket.connection.stateUpdateHandler = nil; socket.connection.cancel(); room.disconnected(id)
+    }
+    private func fail(_ message: String) {
+        let completion = startCompletion; startCompletion = nil
+        completion?(.failure(WatchFailure(message))); onFailure?(message); stopOnQueue()
+    }
+    public func stop() { queue.async { self.stopOnQueue() } }
+    private func stopOnQueue() {
+        guard !stopped else { return }
+        stopped = true; drainingLease = self; listener?.cancel(); listener = nil
+        let completion = startCompletion; startCompletion = nil
+        completion?(.failure(WatchFailure("Хост комнаты остановлен.")))
+        room.shutdown()
+        // Even a malicious peer cannot keep a socket/listener alive after leave/quit.
+        if sockets.isEmpty { timer?.cancel(); timer = nil; drainingLease = nil }
+        else { startTimer() }
+    }
+}
+
+/// A transparent stream framer below WebSocket. It only gates the HTTP upgrade line;
+/// after acceptance both directions pass through without buffering WebSocket frames.
+private final class WatchUpgradeGuard: NWProtocolFramerImplementation {
+    static let label = "Rezkaload watch upgrade guard"
+    static let definition = NWProtocolFramer.Definition(implementation: WatchUpgradeGuard.self)
+    required init(framer: NWProtocolFramer.Instance) {}
+    func start(framer: NWProtocolFramer.Instance) -> NWProtocolFramer.StartResult { framer.passThroughOutput(); return .ready }
+    func handleInput(framer: NWProtocolFramer.Instance) -> Int {
+        var count = 0, valid: Bool?
+        _ = framer.parseInput(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { bytes, complete in
+            guard let bytes else { return 0 }
+            count = bytes.count
+            let data = Data(bytes)
+            if let end = data.range(of: Data("\r\n".utf8)) {
+                valid = String(data: data[..<end.lowerBound], encoding: .utf8) == "GET /ws HTTP/1.1"
+            } else if count >= 16 * 1024 || complete { valid = false }
+            return 0
+        }
+        if let valid {
+            if valid {
+                _ = framer.deliverInputNoCopy(length: count, message: .init(instance: framer), isComplete: false)
+                framer.passThroughInput()
+            } else { framer.markFailed(error: .posix(.EPROTO)) }
+            return 0
+        }
+        return count + 1
+    }
+    func handleOutput(framer: NWProtocolFramer.Instance, message: NWProtocolFramer.Message, messageLength: Int, isComplete: Bool) { try? framer.writeOutputNoCopy(length: messageLength) }
+    func wakeup(framer: NWProtocolFramer.Instance) {}
+    func stop(framer: NWProtocolFramer.Instance) -> Bool { true }
+    func cleanup(framer: NWProtocolFramer.Instance) {}
+}

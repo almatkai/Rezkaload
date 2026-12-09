@@ -1,0 +1,9 @@
+{
+  "name": "rezkaload-watch-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": { "start": "node cli.js", "test": "node --test test/*.test.js", "test:burst": "node test/burst.js" },
+  "dependencies": { "ws": "8.23.1" }
+}

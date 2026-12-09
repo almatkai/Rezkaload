@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		E10000000000000000000004 /* WatchRoom.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000004; };
+		E10000000000000000000005 /* WatchHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000005; };
+		E10000000000000000000001 /* WatchTogether.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000001; };
+		E10000000000000000000002 /* WatchTogetherController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000002; };
+		E10000000000000000000003 /* WatchTogetherView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000003; };
 		D10000000000000000000001 /* DownloadLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000001; };
 		A10000000000000000000010 /* DownloadCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000010; };
 		A10000000000000000000030 /* PosterStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000030; };
@@ -37,6 +42,11 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		E20000000000000000000004 /* WatchRoom.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRoom.swift; sourceTree = "<group>"; };
+		E20000000000000000000005 /* WatchHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchHost.swift; sourceTree = "<group>"; };
+		E20000000000000000000001 /* WatchTogether.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTogether.swift; sourceTree = "<group>"; };
+		E20000000000000000000002 /* WatchTogetherController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTogetherController.swift; sourceTree = "<group>"; };
+		E20000000000000000000003 /* WatchTogetherView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTogetherView.swift; sourceTree = "<group>"; };
 		D20000000000000000000001 /* DownloadLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadLibrary.swift; sourceTree = "<group>"; };
 		A20000000000000000000010 /* DownloadCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadCache.swift; sourceTree = "<group>"; };
 		A20000000000000000000030 /* PosterStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PosterStore.swift; sourceTree = "<group>"; };
@@ -95,6 +105,9 @@
 				A20000000000000000000008 /* MP4Remuxer.swift */,
 				B20000000000000000000002 /* UpdateRestartPlan.swift */,
 				C20000000000000000000001 /* FloatingWindowGeometry.swift */,
+				E20000000000000000000001 /* WatchTogether.swift */,
+				E20000000000000000000004 /* WatchRoom.swift */,
+				E20000000000000000000005 /* WatchHost.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -127,6 +140,8 @@
 				A20000000000000000000009 /* DownloadsListView.swift */,
 				A20000000000000000000012 /* PlayerViewModel.swift */,
 				A20000000000000000000013 /* PlayerView.swift */,
+				E20000000000000000000002 /* WatchTogetherController.swift */,
+				E20000000000000000000003 /* WatchTogetherView.swift */,
 				C20000000000000000000002 /* FloatingPlayer.swift */,
 				5B7100000000000000000002 /* SubtitlePlayback.swift */,
 				A30000000000000000000001 /* Core */,
@@ -249,6 +264,11 @@
 				A10000000000000000000005 /* MediaViewModel.swift in Sources */,
 				A10000000000000000000012 /* PlayerViewModel.swift in Sources */,
 				A10000000000000000000013 /* PlayerView.swift in Sources */,
+				E10000000000000000000001 /* WatchTogether.swift in Sources */,
+				E10000000000000000000004 /* WatchRoom.swift in Sources */,
+				E10000000000000000000005 /* WatchHost.swift in Sources */,
+				E10000000000000000000002 /* WatchTogetherController.swift in Sources */,
+				E10000000000000000000003 /* WatchTogetherView.swift in Sources */,
 				C10000000000000000000002 /* FloatingPlayer.swift in Sources */,
 				5B7100000000000000000001 /* SubtitlePlayback.swift in Sources */,
 				A10000000000000000000009 /* DownloadsListView.swift in Sources */,

@@ -1,0 +1,132 @@
+import { control, drift, timeline } from '../core/watch-protocol.js';
+
+// The only user-intent transport entry point, in both solo and room mode.
+// Media events report readiness, NEVER infer play/pause/seek intent.
+export class WatchTransport {
+  constructor({ video, api, now = Date.now, onError = () => {}, onStatus = () => {}, interval = 200 }) {
+    Object.assign(this, { video, api, now, onError, onStatus, snapshot: { status: 'idle' }, generation: 0, listeners: [], buffering: false, mediaError: false });
+    const listen = (event, fn) => { video.addEventListener(event, fn); this.listeners.push([event, fn]); };
+    for (const event of ['loadedmetadata', 'durationchange', 'canplay', 'seeked']) listen(event, () => {
+      if (event === 'canplay' || event === 'seeked') {
+        this.buffering = false;
+        if (!video.error) this.mediaError = false;
+      }
+      if (event === 'seeked' && this.applyingRemote?.generation === this.generation) this.applyingRemote.seeking = false;
+      this.tick(); this.report();
+    });
+    for (const event of ['waiting', 'stalled']) listen(event, () => {
+      // A remote seek is already behind a server barrier; it is not a fresh stall.
+      if (this.connected && !this.applyingRemote?.seeking && !video.seeking && (!video.paused || this.applyingRemote?.starting)) {
+        this.buffering = true; this.report();
+      }
+    });
+    listen('error', () => this.failed());
+    this.timer = interval ? setInterval(() => this.tick(), interval) : null;
+  }
+  get roomMode() { return ['connecting', 'connected', 'reconnecting'].includes(this.snapshot.status); }
+  get connected() { return this.snapshot.status === 'connected' && this.snapshot.bound && !!this.snapshot.media && !!this.snapshot.state; }
+  update(next) {
+    const old = this.snapshot;
+    if (next.code && next.code === old.code && next.status === 'connected' && old.status === 'connected' &&
+      (next.epoch < old.epoch || next.epoch === old.epoch &&
+        (next.state?.revision < old.state?.revision || next.barrier < old.barrier))) return;
+    const newer = next.code !== old.code || next.epoch !== old.epoch || next.barrier !== old.barrier || next.state?.revision !== old.state?.revision || next.status !== old.status || next.bound !== old.bound;
+    this.snapshot = next;
+    if (newer) {
+      ++this.generation;
+      this.applyingRemote = null;
+      this.correctUntil = 0;
+      this.lastReady = null;
+      // A server buffering barrier must not pretend the local stall recovered.
+      if (next.code !== old.code || next.epoch !== old.epoch) this.buffering = false;
+      // A revision/generation owns all pending seeks, scheduled starts and play promises.
+      if (this.roomMode || old.bound) this.video.pause();
+    }
+    if (!this.roomMode && old.status !== next.status) this.video.playbackRate = this.soloRate ?? 1;
+    const text = next.status === 'reconnecting' ? 'Связь потеряна — видео приостановлено' :
+      this.roomMode && !next.bound ? (next.media?.kind === 'local' ? 'Выберите свою копию файла в «Смотреть вместе»' : 'Это видео не связано с комнатой') :
+      this.connected ? (next.state.paused ? 'Общий просмотр на паузе' : 'Смотрим вместе') : '';
+    this.onStatus(text);
+    this.tick();
+  }
+  async dispatch(value) {
+    const command = control(value);
+    if (this.roomMode) {
+      if (!this.connected) throw Error('Нет готового видео комнаты. Откройте «Смотреть вместе».');
+      // No currentTime on ordinary play/pause: the server owns the anchor.
+      return this.api.watchControl({ ...command, epoch: this.snapshot.epoch, revision: this.snapshot.state.revision });
+    }
+    if (command.action === 'play') return this.video.play();
+    if (command.action === 'pause') return this.video.pause();
+    if (command.action === 'seek') this.video.currentTime = command.position;
+    if (command.action === 'rate') this.video.playbackRate = this.soloRate = command.rate;
+  }
+  toggle() { return this.dispatch({ action: (this.roomMode ? this.snapshot.state?.paused : this.video.paused) ? 'play' : 'pause' }); }
+  failed() { this.mediaError = true; this.report(); }
+  report() {
+    const v = this.video, s = this.snapshot;
+    if (!(Number.isFinite(v.duration) && v.duration > 0)) return;
+    let ready = this.connected && !this.mediaError && !this.buffering && !v.seeking && v.readyState >= 3;
+    if (ready && s.state.paused) ready = Math.abs(timeline(s.state, this.now() + (s.clockOffset ?? 0)).position - v.currentTime) <= .12;
+    if (ready && s.media.kind === 'catalog' && s.peers?.some(p => p.id !== s.participantId && p.duration != null && Math.abs(p.duration - v.duration) > 2)) ready = false;
+    const value = { epoch: s.epoch ?? 0, barrier: s.barrier ?? 0, ready: !!ready, buffering: !!(this.connected && this.buffering), duration: v.duration };
+    const key = JSON.stringify(value);
+    if (this.lastReady === key) return;
+    this.lastReady = key;
+    const generation = this.generation;
+    Promise.resolve(this.api.watchReady(value)).catch(error => {
+      if (generation !== this.generation) return;
+      this.lastReady = null;
+      this.onError(error);
+    });
+  }
+  tag() {
+    const s = this.snapshot;
+    return { generation: this.generation, epoch: s.epoch, revision: s.state.revision, barrier: s.barrier, seeking: false, starting: false };
+  }
+  tick() {
+    if (!this.connected) { this.report(); return; }
+    const v = this.video, s = this.snapshot;
+    if (!Number.isFinite(v.duration) || v.duration <= 0 || v.readyState < 1 || this.mediaError) { v.pause(); this.report(); return; }
+    const serverNow = this.now() + (s.clockOffset ?? 0);
+    const target = timeline(s.state, serverNow);
+    target.position = Math.min(v.duration, target.position);
+    if (!target.shouldPlay) v.pause();
+    if (this.applyingRemote?.seeking && !v.seeking) this.applyingRemote.seeking = false;
+    if (v.seeking || this.applyingRemote?.seeking) { this.report(); return; }
+    const correction = drift(target.position, v.currentTime, !target.shouldPlay, s.state.rate);
+    if (correction.action === 'seek') {
+      this.applyingRemote = { ...this.tag(), seeking: true };
+      v.currentTime = correction.position;
+      v.playbackRate = s.state.rate;
+      this.report();
+      return;
+    }
+    if (correction.action === 'rate' && target.shouldPlay) {
+      if (!this.correctUntil) this.correctUntil = this.now() + 2000;
+      if (this.now() < this.correctUntil) v.playbackRate = correction.rate;
+      else { v.playbackRate = s.state.rate; this.correctUntil = 0; }
+    } else { v.playbackRate = s.state.rate; this.correctUntil = 0; }
+    if (target.shouldPlay && !this.buffering && v.readyState >= 3 && v.paused && !this.applyingRemote?.starting) {
+      const tag = this.applyingRemote = { ...this.tag(), starting: true };
+      Promise.resolve(v.play()).then(() => {
+        if (tag.generation !== this.generation) {
+          if (!this.connected || !timeline(this.snapshot.state, this.now() + (this.snapshot.clockOffset ?? 0)).shouldPlay) v.pause();
+          this.tick(); return;
+        }
+        tag.starting = false;
+        if (!tag.seeking) this.applyingRemote = null;
+      }).catch(error => {
+        if (tag.generation !== this.generation) return;
+        this.applyingRemote = null; this.failed(); this.onError(error);
+      });
+    } else if (this.applyingRemote && !this.applyingRemote.starting && !this.applyingRemote.seeking) this.applyingRemote = null;
+    this.report();
+  }
+  dispose() {
+    ++this.generation;
+    clearInterval(this.timer);
+    for (const [event, fn] of this.listeners) this.video.removeEventListener(event, fn);
+    this.listeners = []; this.applyingRemote = null;
+  }
+}

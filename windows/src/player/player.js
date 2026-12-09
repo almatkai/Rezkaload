@@ -2,6 +2,8 @@ import Hls from "hls.js";
 import { parseSubtitles, preferredSubtitle } from "../core/subtitles.js";
 import { time } from "../renderer/model.js";
 import { createLoader } from "./loader.js";
+import { WatchTransport } from './watch-transport.js';
+import { installWatchDialog } from '../renderer/watch-dialog.js';
 const api = window.rezka,
   $ = (id) => document.getElementById(id),
   video = $("video");
@@ -19,11 +21,17 @@ let config,
   resumePending = false,
   mediaReady = false,
   drag = null,
-  externalId = null;
+  externalId = null,
+  seekTarget = null;
 function error(e) {
   $("error").textContent = e?.message ?? String(e ?? "");
   $("error").hidden = !$("error").textContent;
 }
+const transport = new WatchTransport({ video, api, onError: error, onStatus: value => {
+  $('watch-status').textContent = value;
+  $('watch-status').hidden = !value;
+} });
+installWatchDialog(api, $('watch-open'));
 async function action(fn) {
   try {
     error("");
@@ -175,6 +183,7 @@ function begin(url, position = 0, autoplay = false) {
         return;
       }
       if (data.fatal) {
+        transport.failed();
         error(
           new Error(
             data.error?.message ??
@@ -194,16 +203,15 @@ function begin(url, position = 0, autoplay = false) {
     );
   const loaded = () => {
     mediaReady = true;
-    if (position > 0 && Number.isFinite(video.duration))
+    if (!transport.roomMode && position > 0 && Number.isFinite(video.duration))
       video.currentTime = Math.min(position, Math.max(0, video.duration - 1));
-    if (autoplay) video.play().catch(error);
+    if (autoplay && !transport.roomMode) transport.dispatch({ action: 'play' }).catch(error);
+    transport.tick();
   };
   video.addEventListener("loadedmetadata", loaded, { once: true });
 }
-$("toggle").onclick = () =>
-  action(() => (video.paused ? video.play() : video.pause()));
-video.onclick = () =>
-  action(() => (video.paused ? video.play() : video.pause()));
+$('toggle').onclick = () => action(() => transport.toggle());
+video.onclick = () => action(() => transport.toggle());
 video.ondblclick = () => action(() => api.playerWindow("fullscreen"));
 video.onplay = () => {
   $("toggle").textContent = "Пауза";
@@ -217,26 +225,30 @@ video.onpause = () => {
   save();
 };
 video.ontimeupdate = () => {
-  $("seek").value = String(video.currentTime);
-  $("clock").textContent =
-    `${time(video.currentTime)} / ${time(video.duration)}`;
+  if (seekTarget == null) $('seek').value = String(video.currentTime);
+  $('clock').textContent = `${time(seekTarget ?? video.currentTime)} / ${time(video.duration)}`;
   renderCues();
 };
 video.ondurationchange = () => {
   $("seek").max = String(Number.isFinite(video.duration) ? video.duration : 0);
 };
-video.onerror = () =>
-  error(
-    new Error(
-      config?.local
-        ? "Не удалось декодировать этот файл. Кодеки TS/MKV могут не поддерживаться встроенным плеером. Откройте файл во внешнем плеере."
-        : "Не удалось воспроизвести видео. Попробуйте открыть его повторно.",
-    ),
-  );
-$("seek").oninput = () => {
-  video.currentTime = Number($("seek").value);
+video.onerror = () => {
+  transport.failed();
+  error(new Error(config?.local
+    ? 'Не удалось декодировать этот файл. Кодеки TS/MKV могут не поддерживаться встроенным плеером. Откройте файл во внешнем плеере.'
+    : 'Не удалось воспроизвести видео. Попробуйте открыть его повторно.'));
 };
-$("seek").onchange = save;
+$('seek').oninput = () => {
+  if (transport.roomMode) seekTarget = Number($('seek').value);
+  else action(() => transport.dispatch({ action: 'seek', position: Number($('seek').value) }));
+};
+$('seek').onchange = () => action(async () => {
+  const position = seekTarget ?? Number($('seek').value);
+  seekTarget = null;
+  if (transport.roomMode) await transport.dispatch({ action: 'seek', position });
+  await save();
+});
+$('seek').addEventListener('pointercancel', () => { seekTarget = null; });
 $("volume").oninput = () => {
   video.volume = Number($("volume").value);
   video.muted = false;
@@ -248,11 +260,11 @@ video.onvolumechange = () => {
   $("mute").textContent = video.muted ? "Включить звук" : "Без звука";
   $("volume").value = String(video.volume);
 };
-$("speed").onchange = () => {
-  prefs.speed = Number($("speed").value);
-  video.playbackRate = prefs.speed;
-  save();
-};
+$('speed').onchange = () => action(async () => {
+  const rate = Number($('speed').value);
+  await transport.dispatch({ action: 'rate', rate });
+  if (!transport.roomMode) { prefs.speed = rate; await save(); }
+});
 $("fullscreen").onclick = () =>
   action(async () => {
     $("fullscreen").textContent = (await api.playerWindow("fullscreen"))
@@ -338,20 +350,14 @@ $("download").onclick = async () => {
   }
 };
 $("open-local").onclick = () => action(() => api.openLocal());
-$("resume-yes").onclick = () => {
-  resumePending = false;
-  video.currentTime = resumePosition;
-  $("resume").hidden = true;
-  video.play().catch(error);
-};
-$("resume-no").onclick = () => {
-  resumePending = false;
-  video.currentTime = 0;
-  $("resume").hidden = true;
-  video.play().catch(error);
-};
+for (const [id, position] of [['resume-yes', () => resumePosition], ['resume-no', () => 0]])
+  $(id).onclick = () => action(async () => {
+    resumePending = false; $('resume').hidden = true;
+    await transport.dispatch({ action: 'seek', position: position() });
+    await transport.dispatch({ action: 'play' });
+  });
 document.addEventListener("keydown", (e) => {
-  if (e.target.matches("input,select,textarea,button")) return;
+  if (e.target.matches("input,select,textarea,button") || document.querySelector('dialog[open]')) return;
   const k = e.key.toLowerCase();
   if (
     [
@@ -365,14 +371,12 @@ document.addEventListener("keydown", (e) => {
     ].includes(k)
   )
     e.preventDefault();
-  if (k === " ") action(() => (video.paused ? video.play() : video.pause()));
-  if (k === "arrowleft")
-    video.currentTime = Math.max(0, video.currentTime - 10);
-  if (k === "arrowright")
-    video.currentTime = Math.min(
+  if (k === ' ') action(() => transport.toggle());
+  if (k === 'arrowleft' || k === 'arrowright')
+    action(() => transport.dispatch({ action: 'seek', position: Math.max(0, Math.min(
       Number.isFinite(video.duration) ? video.duration : video.currentTime + 10,
-      video.currentTime + 10,
-    );
+      video.currentTime + (k === 'arrowleft' ? -10 : 10),
+    )) }));
   if (k === "arrowup") video.volume = Math.min(1, video.volume + 0.05);
   if (k === "arrowdown") video.volume = Math.max(0, video.volume - 0.05);
   if (k === "f") action(() => api.playerWindow("fullscreen"));
@@ -381,10 +385,17 @@ document.addEventListener("keydown", (e) => {
 window.addEventListener("beforeunload", () => {
   closing = true;
   clearInterval(saveTimer);
+  transport.dispose();
   save();
   if (hls) hls.destroy();
 });
 api.subscribe((state) => {
+  if (state.watch) {
+    transport.update(state.watch);
+    if (transport.roomMode) { resumePending = false; $('resume').hidden = true; }
+    if (state.watch.bound && state.watch.state) $('speed').value = String(state.watch.state.rate);
+    else if (!transport.roomMode && prefs.speed) $('speed').value = String(prefs.speed);
+  }
   if (state.playerError) error(state.playerError);
   const external = state.items?.find((i) => i.id === externalId);
   if (external?.status === "failed") {
@@ -422,7 +433,8 @@ api
     $("offset").value = String(prefs.subtitleOffset);
     $("language").value = prefs.subtitleLanguage ?? "";
     $("speed").value = String(prefs.speed);
-    video.playbackRate = prefs.speed;
+    video.playbackRate = transport.soloRate = prefs.speed;
+    transport.update(config.watch ?? { status: 'idle' });
     $("external").textContent = config.local
       ? "Открыть во внешнем плеере"
       : "Скачать и открыть во внешнем плеере";
@@ -431,9 +443,9 @@ api
       : "Видео будет скачано и открыто в системном плеере";
     $("download").hidden = !config.canDownload;
     resumePosition = config.position ?? 0;
-    resumePending = resumePosition > 5;
+    resumePending = !transport.roomMode && resumePosition > 5;
     begin(config.url);
-    if (resumePosition > 5) {
+    if (resumePending) {
       $("resume-label").textContent =
         "Продолжить с " + time(resumePosition) + "?";
       $("resume").hidden = false;
