@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
+// A cold Windows runner (Defender scanning a fresh electron.exe) can need well over 30 s.
+const launchTimeout = Number(process.env.REZKALOAD_LAUNCH_TIMEOUT) || 30_000;
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const profile = await mkdtemp(path.join(tmpdir(), "rezkaload-smoke-"));
@@ -15,8 +17,8 @@ try {
     REZKALOAD_SMOKE: "1",
   };
   delete env.ELECTRON_RUN_AS_NODE;
-  app = await electron.launch({ args: [root], env, timeout: 30_000 });
-  const page = await app.firstWindow({ timeout: 30_000 });
+  app = await electron.launch({ args: [root], env, timeout: launchTimeout });
+  const page = await app.firstWindow({ timeout: launchTimeout });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.waitForLoadState("domcontentloaded");

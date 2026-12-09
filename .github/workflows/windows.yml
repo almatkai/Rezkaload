@@ -17,6 +17,9 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      REZKALOAD_LAUNCH_TIMEOUT: '120000'
+      ELECTRON_ENABLE_LOGGING: '1'
     defaults:
       run:
         working-directory: windows
@@ -38,6 +41,8 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm run smoke
+        env:
+          DEBUG: pw:browser*
       - run: npm run test:playback
       - run: npm run test:online
       - name: Build review installer without publishing

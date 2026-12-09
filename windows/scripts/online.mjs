@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import ffmpeg from "ffmpeg-static";
+// A cold Windows runner (Defender scanning a fresh electron.exe) can need well over 30 s.
+const launchTimeout = Number(process.env.REZKALOAD_LAUNCH_TIMEOUT) || 30_000;
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const temp = await mkdtemp(path.join(tmpdir(), "rezkaload-online-"));
@@ -64,7 +66,7 @@ try {
     REZKALOAD_SMOKE: "1",
   };
   delete env.ELECTRON_RUN_AS_NODE;
-  app = await electron.launch({ args: [root], env, timeout: 30_000 });
+  app = await electron.launch({ args: [root], env, timeout: launchTimeout });
   const main = await app.firstWindow();
   await main.getByRole("button", { name: /Настройки/ }).waitFor();
   // Transport injection is confined to this test process. No server listens,

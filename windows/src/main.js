@@ -1365,7 +1365,9 @@ app
   .whenReady()
   .then(start)
   .catch((error) => {
-    dialog.showErrorBox("Rezkaload", error.message);
+    console.error("Rezkaload startup failed:", error);
+    // Automated runs have nobody to dismiss a modal box; fail loudly instead of hanging.
+    if (!process.env.REZKALOAD_SMOKE) dialog.showErrorBox("Rezkaload", error.message);
     app.exit(1);
   });
 app.on("window-all-closed", () => app.quit());
