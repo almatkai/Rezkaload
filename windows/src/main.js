@@ -28,6 +28,10 @@ import { readInvite, InviteError } from "./core/watch-invite.js";
 
 if (process.env.REZKALOAD_DATA_DIR)
   app.setPath("userData", path.resolve(process.env.REZKALOAD_DATA_DIR));
+// Windows promotes <video> to a DirectComposition overlay plane; HTML controls faded over it
+// were then not repainted (invisible but clickable). Compose video normally instead.
+if (process.platform === "win32")
+  app.commandLine.appendSwitch("disable-direct-composition-video-overlays");
 protocol.registerSchemesAsPrivileged([
   {
     scheme: "rezka-media",
