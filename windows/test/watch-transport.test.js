@@ -93,15 +93,49 @@ test('watch stalled fetch with playable data is not a stall; a paused stall reco
   assert.equal(readiness.at(-1).ready, true);
   assert.equal(readiness.at(-1).barrier, 2);
 });
-test('watch soft correction is relative to shared rate and restores after a short correction', async t => {
+test('watch soft correction is proportional, relative to shared rate, and settles inside 10 ms', async t => {
   const { transport, video, clock } = setup(t);
-  video.position = 9.6;
+  video.position = 9.96;
   const s = snapshot({ state: { ...snapshot().state, paused: false, position: 10, rate: 1.5, at: 1000 } });
   transport.update(s); await Promise.resolve();
-  assert.equal(video.playbackRate, 1.545);
-  clock(3000); video.position = 12.6; transport.tick();
-  assert.equal(video.playbackRate, 1.5);
-  video.position = 13; transport.tick(); assert.equal(video.playbackRate, 1.5);
+  transport.tick();
+  assert.equal(video.playbackRate, 1.56, '40 ms behind → +4 % of the shared rate');
+  clock(3000); video.position = 13 - .005;
+  for (let i = 0; i < 4; i++) transport.tick();
+  assert.equal(video.playbackRate, 1.5, 'smoothed error below 10 ms ends the correction');
+  video.position = 13 + .015; transport.tick();
+  assert.equal(video.playbackRate, 1.5, '15 ms is inside the 20 ms dead-band');
+});
+test('watch drift correction seek inside the buffer stays local and never pauses the room', async t => {
+  const { transport, video, clock, readiness } = setup(t);
+  const s = snapshot({ state: { ...snapshot().state, paused: false, position: 0, at: 1000 } });
+  transport.update(s); await Promise.resolve(); transport.tick();
+  const reports = readiness.length;
+  assert.equal(readiness.at(-1).ready, true);
+  clock(11000); video.position = 8.5; transport.tick();
+  assert.equal(video.position, 10, 'a 1.5 s error seeks');
+  assert.equal(readiness.length, reports, 'no ready:false/buffering report while seeking inside the buffer');
+  video.readyState = 2; video.dispatchEvent(new Event('waiting'));
+  assert.equal(readiness.length, reports, 'waiting during a local seek is not a stall');
+  video.finishSeek();
+  assert.equal(readiness.at(-1).ready, true);
+  assert.equal(readiness.at(-1).buffering, false);
+  // Outside the buffer the same correction is a real stall that the room must wait for.
+  video.bufferedEnd = 12; clock(21000); video.position = 17; transport.tick();
+  assert.equal(readiness.at(-1).ready, false);
+});
+test('watch shared start fires on its own timer, early by the measured play latency', async t => {
+  const video = new Video(), timers = [];
+  let now = 1000;
+  const transport = new WatchTransport({ video, interval: 0, now: () => now, api: { watchControl: async () => {}, watchReady: async () => {} },
+    schedule: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, cancel: () => {} });
+  t.after(() => transport.dispose());
+  transport.playLatency = 50;
+  transport.update(snapshot({ state: { ...snapshot().state, paused: false, position: 0, at: 1400 } }));
+  assert.equal(video.paused, true);
+  assert.equal(timers.at(-1).ms, 350, 'fires 50 ms before the shared instant');
+  now = 1350; timers.at(-1).fn(); await Promise.resolve();
+  assert.equal(video.paused, false);
 });
 test('watch disconnect and player unbinding pause locally; a stale play promise cannot restart video', async t => {
   const { transport, video, controls, statuses } = setup(t);
@@ -170,17 +204,17 @@ test('stall readiness waits for ten buffered seconds, not a short canplay burst'
   video.bufferedEnd = 10; transport.tick();
   assert.equal(readiness.at(-1).ready, true);
 });
-test('short buffers become ready only after eight continuous playable seconds', t => {
+test('short buffers become ready after four continuous playable seconds', t => {
   const { transport, video, readiness, clock } = setup(t);
   video.bufferedEnd = 3;
   transport.update(snapshot());
   assert.equal(readiness.at(-1).ready, false);
-  clock(8999); transport.tick(); assert.equal(readiness.at(-1).ready, false);
-  clock(9000); transport.tick(); assert.equal(readiness.at(-1).ready, true);
+  clock(4999); transport.tick(); assert.equal(readiness.at(-1).ready, false);
+  clock(5000); transport.tick(); assert.equal(readiness.at(-1).ready, true);
   transport.update(snapshot({ barrier: 2 }));
   assert.equal(readiness.at(-1).ready, false, 'new barriers reset the fallback clock');
   clock(16000); video.readyState = 2; transport.tick();
   clock(17000); video.readyState = 3; transport.tick();
-  clock(24999); transport.tick(); assert.equal(readiness.at(-1).ready, false);
-  clock(25000); transport.tick(); assert.equal(readiness.at(-1).ready, true);
+  clock(20999); transport.tick(); assert.equal(readiness.at(-1).ready, false);
+  clock(21000); transport.tick(); assert.equal(readiness.at(-1).ready, true);
 });

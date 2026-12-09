@@ -48,7 +48,7 @@ function showStatus(value) {
     if (document.body.classList.contains("idle")) node.classList.add("faded");
   }, 3000);
 }
-const transport = new WatchTransport({ video, api, onError: error, onStatus: showStatus });
+const transport = new WatchTransport({ video, api, onError: error, onStatus: showStatus, log: event => api.watchLog(event).catch(() => {}) });
 const watchDialog = installWatchDialog(api, $('watch-open'));
 async function action(fn) {
   try {

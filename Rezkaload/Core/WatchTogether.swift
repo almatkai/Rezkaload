@@ -139,6 +139,8 @@ struct WatchMedia: Codable, Equatable, Sendable {
 /// Pure readiness latch shared in semantics with the Windows client. `now` is
 /// monotonic milliseconds; media positions and buffered ranges are seconds.
 struct WatchReadiness {
+    /// About one HLS chunk buffered ahead, or a short run of stable playability.
+    static let ahead = 6.0, fallbackMS = 4_000.0
     private(set) var ready = false
     private(set) var playableSince: Double?
     private var latched = false
@@ -155,8 +157,8 @@ struct WatchReadiness {
         for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
             if range.lowerBound <= end + 0.05, range.upperBound >= position { end = max(end, range.upperBound) }
         }
-        let enough = end - position >= 10 || (duration > 0 && end >= duration - 0.25)
-        ready = ready || enough || now - playableSince! >= 8_000
+        let enough = end - position >= Self.ahead || (duration > 0 && end >= duration - 0.25)
+        ready = ready || enough || now - playableSince! >= Self.fallbackMS
         return ready
     }
 }
@@ -176,12 +178,17 @@ struct WatchTimeline: Codable, Equatable, Sendable {
     var isValid: Bool { revision >= 0 && position.isFinite && position >= 0 && rate.isFinite && (0.5...2).contains(rate) && at.isFinite }
 
     enum Correction: Equatable { case none, seek(Double), rate(Double) }
-    func correction(localPosition: Double, serverTime: Double) -> Correction {
+    /// Shared sync controller, identical to `drift()` in windows/src/core/watch-protocol.js.
+    /// Dead-band 20 ms (10 ms once correcting); rate proportional to the error (1 % per 10 ms,
+    /// at most ±6 %, pitch-preserving); seek only for > 1 s while playing or > 0.12 s paused.
+    func correction(localPosition: Double, serverTime: Double, correcting: Bool = false) -> Correction {
         let target = position(at: serverTime)
         let drift = target - localPosition
-        if abs(drift) > 0.8 || (paused && abs(drift) > 0.12) { return .seek(target) }
-        if !paused, serverTime >= at, abs(drift) >= 0.12 { return .rate(rate * (drift > 0 ? 1.03 : 0.97)) }
-        return .none
+        if abs(drift) > (paused ? 0.12 : 1) { return .seek(target) }
+        if paused || abs(drift) < (correcting ? 0.01 : 0.02) { return .none }
+        // floor(x + 0.5) matches JavaScript Math.round, including negative halves.
+        let adjust = (min(0.06, max(-0.06, drift)) * 1000 + 0.5).rounded(.down) / 1000
+        return .rate(rate * (1 + adjust))
     }
 }
 
@@ -203,7 +210,7 @@ struct WatchClock {
     mutating func record(sent: Double, received: Double, server: Double) {
         guard sent.isFinite, received.isFinite, server.isFinite, received >= sent, received - sent < 10_000 else { return }
         samples.append((received - sent, server - (sent + received) / 2))
-        if samples.count > 8 { samples.removeFirst() }
+        if samples.count > 16 { samples.removeFirst() }
     }
     func serverTime(local: Double) -> Double { local + offset }
 }
@@ -231,13 +238,17 @@ struct WatchMessage: Decodable {
 final class RoomAwarePlayer: AVPlayer {
     var roomControl: ((String, Double?) -> Void)? { didSet { configureFallback() } }
     private var jumpObserver: NSObjectProtocol?
+    private var stallObserver: NSObjectProtocol?
     private var statusObserver: NSKeyValueObservation?
+    /// Set when AVFoundation reports a playback stall; cleared by the next remote start/rate/seek.
+    /// With automaticallyWaitsToMinimizeStalling off, a stall drops `rate` to 0 — that is not a user pause.
+    private(set) var stalledAt: TimeInterval?
     private var remoteSeeking = false
     private var expectedRate: Float = 0
     private var referencePosition = 0.0
     private var referenceUptime = ProcessInfo.processInfo.systemUptime
     private var expectedPosition: Double {
-        referencePosition + (ProcessInfo.processInfo.systemUptime - referenceUptime) * Double(expectedRate)
+        referencePosition + max(0, ProcessInfo.processInfo.systemUptime - referenceUptime) * Double(expectedRate)
     }
     private func anchor(_ position: Double? = nil) {
         referencePosition = position ?? currentTime().seconds
@@ -245,9 +256,15 @@ final class RoomAwarePlayer: AVPlayer {
     }
     private func configureFallback() {
         if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
-        statusObserver = nil; jumpObserver = nil
+        if let stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
+        statusObserver = nil; jumpObserver = nil; stallObserver = nil; stalledAt = nil
         guard roomControl != nil else { return }
         anchor(); expectedRate = super.rate
+        stallObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled, object: nil, queue: .main) { [weak self] note in
+            guard let self, let item = note.object as? AVPlayerItem, item === self.currentItem else { return }
+            self.stalledAt = ProcessInfo.processInfo.systemUptime
+            self.interception?("stalled")
+        }
         jumpObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemTimeJumped, object: nil, queue: .main) { [weak self] note in
             guard let self, let item = note.object as? AVPlayerItem, item === self.currentItem,
                   !self.applyingSuper, !self.remoteSeeking, self.roomControl != nil else { return }
@@ -262,6 +279,8 @@ final class RoomAwarePlayer: AVPlayer {
             guard let self, !self.applyingSuper, !self.remoteSeeking, self.roomControl != nil else { return }
             let actual = self.rate
             guard abs(actual - self.expectedRate) > 0.001 else { return }
+            // A stall (empty buffer) stops playback by itself; only the room controller reacts to it.
+            if actual == 0, self.stalledAt != nil || self.currentItem?.isPlaybackBufferEmpty == true { return }
             self.interception?("fallback.timeControlStatus")
             self.roomControl?(actual == 0 ? "pause" : "play", nil)
         }
@@ -269,6 +288,7 @@ final class RoomAwarePlayer: AVPlayer {
     deinit {
         scrub?.cancel(); scrubCompletion?(false)
         if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
+        if let stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
     }
     var interception: ((String) -> Void)?
     private var applyingSuper = false
@@ -286,9 +306,25 @@ final class RoomAwarePlayer: AVPlayer {
         remoteRevision = revision
     }
     func remotePause() { anchor(); expectedRate = 0; applyingSuper = true; defer { applyingSuper = false }; super.pause() }
-    func remoteRate(_ value: Float) { anchor(); expectedRate = value; applyingSuper = true; defer { applyingSuper = false }; super.rate = value }
+    func remoteRate(_ value: Float) {
+        anchor(); expectedRate = value; stalledAt = nil
+        applyingSuper = true; defer { applyingSuper = false }; super.rate = value
+    }
+    /// Frame-accurate shared start: playback begins at `hostTime` on the host clock. Needs
+    /// automaticallyWaitsToMinimizeStalling == false (AVFoundation raises otherwise), so the
+    /// caller falls back to `remoteRate` when waiting is enabled.
+    @discardableResult func remoteStart(rate value: Float, atHostTime hostTime: CMTime) -> Bool {
+        guard !automaticallyWaitsToMinimizeStalling, currentItem?.status == .readyToPlay, hostTime.isValid else { return false }
+        let delay = max(0, CMTimeSubtract(hostTime, CMClockGetTime(CMClockGetHostTimeClock())).seconds)
+        referencePosition = currentTime().seconds
+        referenceUptime = ProcessInfo.processInfo.systemUptime + (delay.isFinite ? delay : 0)
+        expectedRate = value; stalledAt = nil
+        applyingSuper = true; defer { applyingSuper = false }
+        super.setRate(value, time: .invalid, atHostTime: hostTime)
+        return true
+    }
     func remoteSeek(to time: CMTime, completion: @escaping (Bool) -> Void) {
-        applyingSuper = true; remoteSeeking = true; anchor(time.seconds)
+        applyingSuper = true; remoteSeeking = true; anchor(time.seconds); stalledAt = nil
         defer { applyingSuper = false }
         let generation = remoteGeneration, revision = remoteRevision
         super.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] success in
@@ -363,4 +399,56 @@ final class RoomAwarePlayer: AVPlayer {
         guard roomControl != nil else { super.seek(to: date, completionHandler: completionHandler); return }
         seek(to: date); completionHandler(false)
     }
+}
+
+/// Append-only JSON-lines diagnostics for watch-together (~/Library/Logs/Rezkaload/watch.log),
+/// one line per room-affecting decision. Scalars only; never URLs, tokens or file paths.
+final class WatchLog: @unchecked Sendable {
+    static let shared = WatchLog()
+    let file: URL
+    private let queue = DispatchQueue(label: "rezkaload.watch-log", qos: .utility)
+    private let maxBytes: Int
+    private var window = 0, count = 0
+    init(directory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Rezkaload"), maxBytes: Int = 5 * 1024 * 1024) {
+        file = directory.appendingPathComponent("watch.log"); self.maxBytes = maxBytes
+    }
+    func write(_ event: String, _ fields: [String: Any] = [:]) {
+        let time = Date()
+        let second = Int(time.timeIntervalSince1970)
+        queue.async { [self] in
+            if second != window { window = second; count = 0 }
+            count += 1
+            guard count <= 40 else { return }
+            var line: [String: Any] = ["t": ISO8601DateFormatter.watchLog.string(from: time), "src": "mac", "event": event]
+            for (key, value) in fields.prefix(20) {
+                switch value {
+                case let number as Double where number.isFinite: line[key] = (number * 1000).rounded() / 1000
+                case let number as Int: line[key] = number
+                case let flag as Bool: line[key] = flag
+                case let text as String where text.count <= 64 && !text.contains("/") && !text.contains(":"): line[key] = text
+                default: continue
+                }
+            }
+            guard var data = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]) else { return }
+            data.append(0x0A)
+            let manager = FileManager.default
+            try? manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let size = (try? manager.attributesOfItem(atPath: file.path)[.size]) as? Int, size + data.count > maxBytes {
+                let old = file.deletingLastPathComponent().appendingPathComponent("watch.1.log")
+                try? manager.removeItem(at: old); try? manager.moveItem(at: file, to: old)
+            }
+            if let handle = try? FileHandle(forWritingTo: file) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd(); try? handle.write(contentsOf: data)
+            } else { try? data.write(to: file) }
+        }
+    }
+    /// Test hook: wait until queued lines are on disk.
+    func flush() { queue.sync {} }
+}
+
+extension ISO8601DateFormatter {
+    static let watchLog: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return formatter
+    }()
 }

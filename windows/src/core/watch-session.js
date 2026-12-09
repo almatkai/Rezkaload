@@ -78,7 +78,7 @@ export class WatchSession extends EventEmitter {
         if(typeof value.resumeToken!=='string' || !/^[A-Za-z0-9_-]{43}$/.test(value.resumeToken) || typeof value.isHost!=='boolean') throw Error('auth');
         this.identity={participantId:wire.boundedText(value.participantId,128),resumeToken:value.resumeToken,isHost:value.isHost};
         clearTimeout(this.deadline); this.attempt=0; this.status='connected'; this.message=''; this.errorCode='';
-        clearInterval(this.clockTimer); this.pings=new Set(); this.ping(); this.clockTimer=setInterval(()=>this.ping(),2000);
+        this.startClock();
       }
       if(!this.samples.length) this.offset=next.serverTime-this.now();
       this.room=next; this.changed(); return;
@@ -89,7 +89,7 @@ export class WatchSession extends EventEmitter {
       const rtt=receivedAt-value.t0;
       if(rtt<0||rtt>10000) return;
       wire.finite(value.serverTime,0,Number.MAX_SAFE_INTEGER);
-      this.samples.push({rtt,offset:value.serverTime-(value.t0+receivedAt)/2}); this.samples=this.samples.slice(-8);
+      this.samples.push({rtt,offset:value.serverTime-(value.t0+receivedAt)/2}); this.samples=this.samples.slice(-16);
       this.offset=[...this.samples].sort((a,b)=>a.rtt-b.rtt)[0].offset; this.changed(); return;
     }
     if(value.type==='closed') { this.dispose(); this.identity=null; this.status='closed'; this.message='Комната закрыта'; this.errorCode='closed'; this.changed(); return; }
@@ -102,12 +102,20 @@ export class WatchSession extends EventEmitter {
     }
     throw Error('type');
   }
+  // Clock sync: a short burst right after (re)connecting, then 1 Hz. The offset is the sample with
+  // the lowest RTT of the last 16, so queueing delay cannot bias the shared timeline.
+  startClock() {
+    clearInterval(this.clockTimer); clearTimeout(this.burstTimer); this.pings=new Set();
+    const generation=this.generation; let burst=0;
+    const next=()=>{ if(generation!==this.generation) return; this.ping(); if(++burst<5) this.burstTimer=setTimeout(next,200); };
+    next(); this.clockTimer=setInterval(()=>this.ping(),1000);
+  }
   ping() {
-    try { const t0=this.now(); this.pings.add(t0); if(this.pings.size>8) this.pings.delete(this.pings.values().next().value); this.send({v:1,type:'ping',t0}); } catch { /* deadline/close handles transport */ }
+    try { const t0=this.now(); this.pings.add(t0); if(this.pings.size>16) this.pings.delete(this.pings.values().next().value); this.send({v:1,type:'ping',t0}); } catch { /* deadline/close handles transport */ }
   }
   failed(generation) {
     if(generation!==this.generation || this.stopped) return;
-    ++this.generation; clearTimeout(this.deadline); clearInterval(this.clockTimer);
+    ++this.generation; clearTimeout(this.deadline); clearInterval(this.clockTimer); clearTimeout(this.burstTimer);
     this.socket?.close();
     const tailnet = wire.isTailscaleHost(new URL(this.url).hostname);
     if(!this.identity || this.attempt>=5) { this.terminal(tailnet ? wire.TAILSCALE_CONNECTION_ERROR : 'Связь потеряна. Подключитесь заново.', 'unreachable'); return; }
@@ -116,7 +124,7 @@ export class WatchSession extends EventEmitter {
     this.retryTimer=setTimeout(()=>this.open(true),delay);
   }
   terminal(message, code='error') { this.dispose(); this.identity=null; this.status='error'; this.message=message; this.errorCode=code; this.changed(); }
-  dispose() { this.stopped=true; ++this.generation; clearTimeout(this.retryTimer); clearTimeout(this.deadline); clearInterval(this.clockTimer); this.pings?.clear(); this.socket?.close(); this.socket=null; }
+  dispose() { this.stopped=true; ++this.generation; clearTimeout(this.retryTimer); clearTimeout(this.deadline); clearInterval(this.clockTimer); clearTimeout(this.burstTimer); this.pings?.clear(); this.socket?.close(); this.socket=null; }
   requireRoom() { if(this.status!=='connected'||!this.room) throw Error('Нет связи с комнатой'); }
   // v2: null removes the media from the room («Смотреть одному»).
   share(value) { this.requireRoom(); if(!this.identity.isHost) throw Error('Выбор видео доступен создателю'); this.send({v:1,type:'media',descriptor:value===null?null:wire.descriptor(value)}); }

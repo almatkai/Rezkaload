@@ -48,4 +48,41 @@ final class RoomAwarePlayerTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(350))
         XCTAssertTrue(seeks.isEmpty); XCTAssertEqual(completions, [false])
     }
+
+    func testStallNotificationIsTrackedAndClearedByTheNextRemoteStart() async throws {
+        let player = RoomAwarePlayer(playerItem: AVPlayerItem(url: URL(fileURLWithPath: "/dev/null")))
+        var actions: [String] = []
+        player.roomControl = { action, _ in actions.append(action) }
+        NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: player.currentItem)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNotNil(player.stalledAt, "a stall is remembered so a rate drop to 0 is not routed as a user pause")
+        player.remoteRate(1)
+        XCTAssertNil(player.stalledAt)
+        XCTAssertTrue(actions.isEmpty)
+    }
+    func testHostTimeStartBeginsAtTheSharedInstantWithoutEchoingARoomCommand() async throws {
+        let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        guard let ffmpeg else { throw XCTSkip("ffmpeg is not installed") }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ffmpeg)
+        process.arguments = ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-t", "5", "-pix_fmt", "yuv420p", file.path]
+        try process.run(); process.waitUntilExit()
+        let player = RoomAwarePlayer(url: file)
+        player.automaticallyWaitsToMinimizeStalling = false
+        var actions: [String] = []
+        player.roomControl = { action, _ in actions.append(action) }
+        for _ in 0..<50 where player.currentItem?.status != .readyToPlay { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(player.currentItem?.status, .readyToPlay)
+        let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(seconds: 0.4, preferredTimescale: 1_000_000_000))
+        XCTAssertTrue(player.remoteStart(rate: 1, atHostTime: host))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertLessThan(player.currentTime().seconds, 0.05, "does not start before the shared instant")
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(player.currentTime().seconds, 0.4, accuracy: 0.1, "started at the shared instant")
+        XCTAssertTrue(actions.isEmpty, "a remote start is never echoed as a user command")
+        player.automaticallyWaitsToMinimizeStalling = true
+        XCTAssertFalse(player.remoteStart(rate: 1, atHostTime: host), "refuses instead of raising when AVFoundation waiting is on")
+    }
 }

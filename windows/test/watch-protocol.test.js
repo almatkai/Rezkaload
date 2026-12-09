@@ -44,15 +44,17 @@ test('watch shared invitation fixtures split whitespace/newlines, validate Crock
 });
 test('watch shared drift fixtures and strict thresholds; corrections are relative to shared rate', () => {
   for (const f of fixtures.drift) {
-    const actual = wire.drift(f.target, f.actual, f.paused, f.rate);
+    const actual = wire.drift(f.target, f.actual, f.paused, f.rate, !!f.correcting);
     assert.equal(actual.action, f.expectedAction, f.name);
     if ('expectedRate' in f) assert.ok(Math.abs(actual.rate - f.expectedRate) < 1e-10, f.name);
     if ('expectedPosition' in f) assert.equal(actual.position, f.expectedPosition, f.name);
   }
   assert.equal(wire.drift(.12, 0, true, 1).action, 'none');
   assert.equal(wire.drift(.12001, 0, true, 1).action, 'seek');
-  assert.equal(wire.drift(.8, 0, false, 2).action, 'rate');
-  assert.equal(wire.drift(.80001, 0, false, 2).action, 'seek');
+  assert.equal(wire.drift(1, 0, false, 2).action, 'rate');
+  assert.equal(wire.drift(1.0001, 0, false, 2).action, 'seek');
+  assert.equal(wire.drift(.0199, 0, false, 1).action, 'none');
+  assert.equal(wire.drift(.02, 0, false, 1).rate, 1.02);
 });
 test('watch shared descriptors are allow-listed and never carry stream URLs, paths, cookies or posters', () => {
   for (const f of [fixtures.catalogDescriptor, fixtures.localDescriptor]) {

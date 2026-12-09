@@ -193,35 +193,63 @@
   ],
   "drift": [
     {
-      "name": "within tolerance",
+      "name": "within dead-band",
       "target": 10,
-      "actual": 10.05,
+      "actual": 10.015,
       "paused": false,
       "rate": 1,
       "expectedAction": "none"
     },
     {
-      "name": "lagging modestly",
+      "name": "settled while correcting",
       "target": 10,
-      "actual": 9.6,
+      "actual": 10.009,
+      "paused": false,
+      "rate": 1,
+      "correcting": true,
+      "expectedAction": "none"
+    },
+    {
+      "name": "keeps correcting above settle",
+      "target": 10,
+      "actual": 10.015,
+      "paused": false,
+      "rate": 1,
+      "correcting": true,
+      "expectedAction": "rate",
+      "expectedRate": 0.985
+    },
+    {
+      "name": "lagging 40 ms",
+      "target": 10,
+      "actual": 9.96,
       "paused": false,
       "rate": 1,
       "expectedAction": "rate",
-      "expectedRate": 1.03
+      "expectedRate": 1.04
     },
     {
-      "name": "ahead modestly",
+      "name": "ahead 30 ms",
       "target": 10,
-      "actual": 10.4,
+      "actual": 10.03,
       "paused": false,
       "rate": 1,
       "expectedAction": "rate",
       "expectedRate": 0.97
     },
     {
-      "name": "large drift",
+      "name": "clamped to 6 percent",
       "target": 10,
-      "actual": 8,
+      "actual": 9.4,
+      "paused": false,
+      "rate": 1,
+      "expectedAction": "rate",
+      "expectedRate": 1.06
+    },
+    {
+      "name": "large drift seeks",
+      "target": 10,
+      "actual": 8.9,
       "paused": false,
       "rate": 1,
       "expectedAction": "seek",
@@ -230,20 +258,28 @@
     {
       "name": "paused position must match",
       "target": 10,
-      "actual": 9.6,
+      "actual": 9.8,
       "paused": true,
       "rate": 1,
       "expectedAction": "seek",
       "expectedPosition": 10
     },
     {
+      "name": "paused small difference",
+      "target": 10,
+      "actual": 9.95,
+      "paused": true,
+      "rate": 1,
+      "expectedAction": "none"
+    },
+    {
       "name": "correction relative to shared speed",
       "target": 10,
-      "actual": 9.6,
+      "actual": 9.96,
       "paused": false,
       "rate": 1.5,
       "expectedAction": "rate",
-      "expectedRate": 1.545
+      "expectedRate": 1.56
     }
   ],
   "localFingerprint": [

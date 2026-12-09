@@ -32,6 +32,7 @@ const methods = [
   "watchShare",
   "watchControl",
   "watchReady",
+  "watchLog",
   "watchLocal",
   "watchJoin",
   "watchAccept",

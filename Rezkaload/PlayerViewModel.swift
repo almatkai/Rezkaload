@@ -107,6 +107,9 @@ final class PlayerViewModel: ObservableObject {
         watchManaged = enabled
         player.roomControl = enabled ? { [weak self] action, value in self?.watchControl?(action, value) } : nil
         player.remotePause()
+        // The room owns buffering (one chunk ahead) and needs frame-accurate setRate(atHostTime:),
+        // which AVFoundation only allows with its own stall-avoidance wait disabled.
+        player.automaticallyWaitsToMinimizeStalling = enabled ? false : (stream.map { !$0.url.isFileURL } ?? false)
         // Invalidate old bookmark seeks and source refreshes before the room takes ownership.
         beginPlaybackRequest()
         if let media = player.currentItem {
@@ -199,6 +202,7 @@ final class PlayerViewModel: ObservableObject {
         startScope(for: item)
         subtitles.showSidecars(of: file, key: item.id.uuidString)
         let media = AVPlayerItem(url: file)
+        media.audioTimePitchAlgorithm = .timeDomain
         observe(media: media)
         player.replaceCurrentItem(with: media)
         let saved = PlaybackResume.position(saved: item.playbackPosition, duration: item.playbackDuration)
@@ -235,7 +239,7 @@ final class PlayerViewModel: ObservableObject {
         self.stream = stream
         duration = stream.duration
         finishedCurrent = false
-        player.automaticallyWaitsToMinimizeStalling = !stream.url.isFileURL
+        player.automaticallyWaitsToMinimizeStalling = !stream.url.isFileURL && !watchManaged
         if stream.url.isFileURL {
             if stream.url.startAccessingSecurityScopedResource() { localScope = stream.url }
             guard (try? stream.url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
@@ -251,6 +255,7 @@ final class PlayerViewModel: ObservableObject {
         let asset = AVURLAsset(url: stream.url, options: stream.url.isFileURL ? nil : ["AVURLAssetHTTPHeaderFieldsKey": stream.httpHeaders])
         let media = AVPlayerItem(asset: asset)
         if !stream.url.isFileURL { media.preferredForwardBufferDuration = 120 }
+        media.audioTimePitchAlgorithm = .timeDomain
         observe(media: media)
         player.replaceCurrentItem(with: media)
         let recorded = downloadItemID.flatMap { id in downloadVM.downloadHistory.first { $0.id == id }?.playbackPosition }
