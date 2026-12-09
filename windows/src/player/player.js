@@ -375,7 +375,7 @@ function wake() {
     setIdle(true);
   }, IDLE_MS);
 }
-for (const event of ["pointermove", "pointerdown", "wheel"]) document.addEventListener(event, wake, { passive: true });
+for (const event of ["pointermove", "pointerdown", "wheel", "keydown"]) document.addEventListener(event, wake, { passive: true });
 document.addEventListener("pointerleave", () => { if (!video.paused && !shouldStayVisible()) setIdle(true); });
 window.addEventListener("resize", () => renderPosition());
 $("tracks").onchange = () => selectTrack($("tracks").value);

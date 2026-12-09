@@ -97,12 +97,17 @@ button:disabled {
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 14px;
   color: var(--fg);
-  transition: opacity 0.2s ease;
+  transition: opacity 0.2s ease, visibility 0s linear 0s;
+  /* Own compositor layer: on Windows the video can sit in a hardware overlay plane and an
+     opacity-only fade back to 1 was not repainted, leaving invisible but clickable buttons. */
+  will-change: opacity;
   z-index: 2;
 }
 body.idle #controls {
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
+  transition: opacity 0.2s ease, visibility 0s linear 0.2s;
 }
 .bar {
   display: grid;
@@ -324,6 +329,8 @@ input[type="range"] {
 }
 #watch-status.faded {
   opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.2s ease, visibility 0s linear 0.2s;
 }
 #error {
   position: absolute;

@@ -104,6 +104,29 @@ try {
     tracks.subtitles[0].url,
   );
   assert.match(subtitle, /Subtitle playback verification/);
+  // Regression: the panel must come back on every pointer move, not only the first time.
+  const controlsShown = () =>
+    player.waitForFunction(() => {
+      const c = getComputedStyle(document.querySelector("#controls"));
+      return !document.body.classList.contains("idle") && c.visibility === "visible" && Number(c.opacity) > 0.99;
+    }, undefined, { timeout: 2_000 });
+  // The tiny fixture cannot keep decoding for seconds here, so report "playing" to the idle
+  // logic directly; this covers the hide/show cycle and the CSS state, not decoding.
+  await player.locator("video").evaluate((v) =>
+    Object.defineProperty(v, "paused", { configurable: true, get: () => false }),
+  );
+  for (let round = 0; round < 2; round++) {
+    await player.waitForFunction(
+      () => document.body.classList.contains("idle") &&
+        getComputedStyle(document.querySelector("#controls")).visibility === "hidden",
+      undefined,
+      { timeout: 6_000 },
+    );
+    await player.mouse.move(100 + round * 20, 100);
+    await player.mouse.move(120 + round * 20, 110);
+    await controlsShown();
+  }
+  await player.locator("video").evaluate((v) => delete v.paused);
   // The floating panel hides while playing; a pointer move shows it, as for a user.
   await player.mouse.move(40, 40);
   await player.mouse.move(60, 60);
