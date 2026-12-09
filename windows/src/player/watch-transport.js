@@ -6,8 +6,8 @@ export class WatchTransport {
   constructor({ video, api, now = Date.now, onError = () => {}, onStatus = () => {}, interval = 200 }) {
     Object.assign(this, { video, api, now, onError, onStatus, snapshot: { status: 'idle' }, generation: 0, listeners: [], buffering: false, mediaError: false });
     const listen = (event, fn) => { video.addEventListener(event, fn); this.listeners.push([event, fn]); };
-    for (const event of ['loadedmetadata', 'durationchange', 'canplay', 'seeked']) listen(event, () => {
-      if (event === 'canplay' || event === 'seeked') {
+    for (const event of ['loadedmetadata', 'durationchange', 'canplay', 'canplaythrough', 'playing', 'seeked']) listen(event, () => {
+      if (event !== 'loadedmetadata' && event !== 'durationchange') {
         this.buffering = false;
         if (!video.error) this.mediaError = false;
       }
@@ -15,7 +15,9 @@ export class WatchTransport {
       this.tick(); this.report();
     });
     for (const event of ['waiting', 'stalled']) listen(event, () => {
-      // A remote seek is already behind a server barrier; it is not a fresh stall.
+      // A remote seek is already behind a server barrier; it is not a fresh stall. 'stalled' only
+      // means the network fetch is slow: it counts only once playable data has actually run out.
+      if (event === 'stalled' && video.readyState >= 3) return;
       if (this.connected && !this.applyingRemote?.seeking && !video.seeking && (!video.paused || this.applyingRemote?.starting)) {
         this.buffering = true; this.report();
       }
@@ -91,6 +93,9 @@ export class WatchTransport {
   tick() {
     if (!this.connected) { this.report(); return; }
     const v = this.video, s = this.snapshot;
+    // A stall can recover without another canplay event (for example while the room is paused):
+    // once enough data is buffered again, report ready so the shared playback resumes.
+    if (this.buffering && v.readyState >= 3 && !v.seeking) this.buffering = false;
     if (!Number.isFinite(v.duration) || v.duration <= 0 || v.readyState < 1 || this.mediaError) { v.pause(); this.report(); return; }
     const serverNow = this.now() + (s.clockOffset ?? 0);
     const target = timeline(s.state, serverNow);
