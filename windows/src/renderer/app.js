@@ -646,6 +646,9 @@ $("settings-form").onsubmit = async (e) => {
     error(e, "settings-error");
   }
 };
+let updateBannerDismissed = "";
+const updateBannerKey = (u) =>
+  u.status === "downloading" ? "downloading" : u.status + ":" + (u.message ?? "");
 function renderUpdates() {
   const u = state.update ?? {};
   const labels = {
@@ -662,7 +665,42 @@ function renderUpdates() {
     .join(" · ");
   $("update-download").hidden = u.status !== "available";
   $("update-install").hidden = u.status !== "downloaded";
+  // Main-window notice, so an update found by the background check is actually seen.
+  const shown = ["available", "downloading", "downloaded"].includes(u.status);
+  const key = updateBannerKey(u);
+  $("update-banner").hidden = !shown || updateBannerDismissed === key;
+  if (shown) {
+    $("update-banner-title").textContent =
+      u.status === "downloaded"
+        ? "Обновление скачано"
+        : `Доступна новая версия${u.status === "available" && u.message ? " " + u.message : ""}`;
+    $("update-banner-meta").textContent =
+      u.status === "downloading"
+        ? `Скачиваем… ${u.message ?? ""}`.trim()
+        : u.status === "downloaded"
+          ? "Приложение перезапустится; загрузки продолжатся после перезапуска."
+          : "Обновление скачивается из релиза на GitHub и проверяется по контрольной сумме.";
+    $("update-banner-download").hidden = u.status !== "available";
+    $("update-banner-install").hidden = u.status !== "downloaded";
+  }
 }
+$("update-banner-dismiss").onclick = () => {
+  const u = state.update ?? {};
+  updateBannerDismissed = updateBannerKey(u);
+  $("update-banner").hidden = true;
+};
+for (const [button, action] of [
+  ["update-banner-download", "download"],
+  ["update-banner-install", "install"],
+])
+  $(button).onclick = () =>
+    busy($(button), async () => {
+      try {
+        await api.update(action);
+      } catch (e) {
+        error(e);
+      }
+    });
 for (const action of ["check", "download", "install", "releases"])
   $("update-" + action).onclick = () =>
     busy($("update-" + action), async () => {

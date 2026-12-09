@@ -604,8 +604,19 @@ function player(e) {
   if (!p) throw Error("Плеер закрыт");
   return p;
 }
-async function requireSignedUpdater() {
+// Updates come only from the pinned GitHub release feed. electron-updater always checks the
+// installer's SHA-512 from that release's latest.yml. Authenticode is verified as well once a
+// publisher name is configured; until the installer is signed, updates are hash-checked only —
+// the same trust as downloading the .exe from the release page by hand.
+async function checkUpdaterConfig() {
   const config = await autoUpdater.configOnDisk.value;
+  if (
+    config.provider !== "github" ||
+    config.owner !== "almatkai" ||
+    config.repo !== "Rezkaload-updates"
+  )
+    throw Error("Неизвестный источник обновлений. Используйте страницу загрузок.");
+  if (config.publisherName == null) return;
   const names = Array.isArray(config.publisherName)
     ? config.publisherName
     : [config.publisherName];
@@ -614,9 +625,7 @@ async function requireSignedUpdater() {
     names.some((name) => typeof name !== "string" || !name.trim()) ||
     typeof autoUpdater.verifyUpdateCodeSignature !== "function"
   )
-    throw Error(
-      "Издатель цифровой подписи не настроен. Используйте страницу загрузок.",
-    );
+    throw Error("Некорректная настройка подписи обновлений. Используйте страницу загрузок.");
 }
 function installIPC() {
   const roles = ['main', 'player'];
@@ -1168,7 +1177,7 @@ function installIPC() {
       throw Error("Недоступное действие");
     if (!app.isPackaged || process.platform !== "win32")
       throw Error("Обновление доступно в установленной Windows-версии");
-    await requireSignedUpdater();
+    await checkUpdaterConfig();
     if (action === "check") {
       await autoUpdater.checkForUpdates();
       return updateState;
@@ -1353,7 +1362,7 @@ async function start() {
     queue.snapshot().settings.autoUpdates
   ) {
     try {
-      await requireSignedUpdater();
+      await checkUpdaterConfig();
       await autoUpdater.checkForUpdates();
     } catch (error) {
       updateState = { status: "error", message: error.message };
