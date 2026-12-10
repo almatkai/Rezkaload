@@ -29,10 +29,15 @@ import { WatchLog } from "./core/watch-log.js";
 
 if (process.env.REZKALOAD_DATA_DIR)
   app.setPath("userData", path.resolve(process.env.REZKALOAD_DATA_DIR));
-// Windows promotes <video> to a DirectComposition overlay plane; HTML controls faded over it
-// were then not repainted (invisible but clickable). Compose video normally instead.
-if (process.platform === "win32")
+// Windows promotes <video> to a DirectComposition overlay plane. The page under it then stops
+// being presented: the panel stays invisible over the video until a resize forces a redraw,
+// and after a resize the plane keeps its old size and position. Disabling only the video
+// overlays was not enough on every GPU, so DirectComposition is off entirely and the video
+// is composited into the page like any other element (decoding stays hardware-accelerated).
+if (process.platform === "win32") {
+  app.commandLine.appendSwitch("disable-direct-composition");
   app.commandLine.appendSwitch("disable-direct-composition-video-overlays");
+}
 protocol.registerSchemesAsPrivileged([
   {
     scheme: "rezka-media",
