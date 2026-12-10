@@ -284,6 +284,7 @@ private struct DownloadRow: View {
     /// Plays in the app's own window; if the local file is present it plays locally,
     /// otherwise it immediately streams online without showing an error dialog.
     private func watch() {
+        if watchRoom.isShowing(item.spec) { openWindow(id: "player"); NSApp.activate(); return }
         if hasFileOnDisk {
             player.open(item)
             openWindow(id: "player")
@@ -303,6 +304,7 @@ private struct DownloadRow: View {
 
     /// Opens the video for the room and shares it from its bookmark, not from 00:00.
     private func watchTogether() {
+        if watchRoom.isShowing(item.spec) { openWindow(id: "player"); NSApp.activate(); return }
         player.setWatchManaged(true)
         if hasFileOnDisk { player.open(item, watchTogether: true) }
         else { player.streamItem(item, watchTogether: true) }

@@ -267,7 +267,7 @@ test('explicit pause cancels pending buffering and seek autoplay', async t => {
   assert.equal(s.state.paused, true);
 });
 
-test('play needs media and waits for two connected ready participants', async t => {
+test('play needs media and waits for every connected ready participant, not for one who left', async t => {
   const { host, guest, joined } = await pair(t);
   await host.fail('control', { epoch: joined.epoch, revision: joined.state.revision, action: 'play' }, 'not_ready');
   let s = await host.request('media', { descriptor: catalog });
@@ -277,9 +277,7 @@ test('play needs media and waits for two connected ready participants', async t 
   const mark = host.messages.length;
   await guest.request('leave', {}, 'closed');
   s = await host.wait('snapshot', m => m.peers.length === 1, mark);
-  s = await host.ready(s);
-  s = await host.control(s, 'play');
-  assert.equal(s.state.paused, true); assert.equal(s.state.reason, 'waiting');
+  assertScheduled(s, 400); // the remaining (ready) viewer's play intent starts on its own
 });
 
 test('catalog duration mismatch cannot be erased by omitted duration; seek bounded by common duration', async t => {
@@ -389,7 +387,6 @@ test('three viewers: everyone connected must be ready, and one leaving lets the 
   const mark = host.messages.length;
   third.ws.terminate();
   await third.closed;
-  s = await host.wait('snapshot', m => m.state.reason === 'disconnect', mark);
-  s = await host.ready(s); s = await guest.ready(s);
-  assertScheduled(s);
+  s = await host.wait('snapshot', m => m.peers.some(p => !p.connected), mark);
+  assert.equal(s.state.paused, false, 'the two remaining viewers keep watching');
 });

@@ -15,7 +15,7 @@ export class WatchTransport {
   constructor({ video, api, now = Date.now, onError = () => {}, onStatus = () => {}, log = () => {}, interval = 100,
     schedule = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id) }) {
     Object.assign(this, { video, api, now, onError, onStatus, log, schedule, cancel, snapshot: { status: 'idle' }, generation: 0, listeners: [],
-      buffering: false, mediaError: false, playLatency: 0, error: null, correcting: false, lastSample: 0, seekLead: .1, lastLocalSeek: -Infinity });
+      buffering: false, mediaError: false, playLatency: 0, error: null, correcting: false, lastSample: 0, seekLead: .1, lastLocalSeek: -Infinity, catchUpLead: null });
     const listen = (event, fn) => { video.addEventListener(event, fn); this.listeners.push([event, fn]); };
     for (const event of ['loadedmetadata', 'durationchange', 'canplay', 'canplaythrough', 'playing', 'seeked']) listen(event, () => {
       if (event !== 'loadedmetadata' && event !== 'durationchange') {
@@ -74,6 +74,8 @@ export class WatchTransport {
     const newer = next.code !== old.code || next.epoch !== old.epoch || next.barrier !== old.barrier || next.state?.revision !== old.state?.revision || next.status !== old.status || next.bound !== old.bound;
     this.snapshot = next;
     if (next.code !== old.code || next.epoch !== old.epoch || next.barrier !== old.barrier) this.readiness = {};
+    // How far ahead of a running room a (re)joining player waits; grows if the room overtakes it.
+    if (next.code !== old.code || next.epoch !== old.epoch) { this.catchUpLead = null; this.caughtUp = false; }
     if (newer) {
       ++this.generation;
       this.applyingRemote = null; this.localSeek = null;
@@ -94,7 +96,8 @@ export class WatchTransport {
     }
     if (!this.roomMode && (old.status !== next.status || !!old.bound !== !!next.bound)) this.video.playbackRate = this.soloRate ?? 1;
     const others = (next.peers ?? []).filter(p => p.id !== next.participantId), online = others.filter(p => p.connected);
-    const loading = online.find(p => p.buffering), syncing = online.find(p => !p.ready);
+    // Viewers catching up (joining, reconnecting, player closed) never hold the room back.
+    const loading = online.find(p => p.buffering && !p.catchingUp), syncing = online.find(p => !p.ready && !p.catchingUp);
     const names = list => list.map(p => p.name).join(', ');
     const text = !next.bound ? '' : next.status === 'reconnecting' ? 'Связь потеряна — видео приостановлено' :
       this.connected ? (!others.length ? 'Ждём участников' : !online.length ? `${names(others)} не в сети` :
@@ -189,6 +192,15 @@ export class WatchTransport {
     const s = this.snapshot;
     return { generation: this.generation, epoch: s.epoch, revision: s.state.revision, barrier: s.barrier, seeking: false, starting: false };
   }
+  catchUp(target) {
+    const v = this.video, goal = Math.min(v.duration, target.position + this.catchUpLead * this.snapshot.state.rate);
+    this.log({ event: 'catch-up', position: round(goal), leadMs: Math.round(this.catchUpLead * 1000) });
+    this.caughtUp = true;
+    this.applyingRemote = { ...this.tag(), seeking: true };
+    this.error = null; this.correcting = false;
+    v.currentTime = goal;
+    this.report();
+  }
   clearStart() { if (this.startTimer != null) this.cancel(this.startTimer); this.startTimer = null; }
   // The 100 ms tick is only a safety net; the shared start fires on its own timer, early by the
   // measured play() latency, so both screens begin at the room's `at` instant.
@@ -215,6 +227,22 @@ export class WatchTransport {
     if (!startDue) v.pause();
     if (this.applyingRemote?.seeking && !v.seeking) this.applyingRemote.seeking = false;
     if (v.seeking || this.applyingRemote?.seeking || this.inLocalSeek) { this.report(); return; }
+    // Catching up to a running room (joined, reconnected, reopened the player): wait just ahead of
+    // it and start exactly when it reaches this frame; if it already passed, jump ahead again.
+    if (target.shouldPlay && v.paused && !this.applyingRemote?.starting) {
+      this.catchUpLead ??= s.media?.kind === 'local' ? 1 : 4;
+      const ahead = v.currentTime - target.position, early = this.playLatency / 1000 * s.state.rate;
+      if (ahead > .03 + early) {
+        if (ahead > this.catchUpLead + 3) { this.catchUp(target); return; }
+        if (this.updateReadiness()) this.scheduleStart((ahead - early) / s.state.rate * 1000);
+        this.report(); return;
+      }
+      if (-ahead > .5 && !inBuffer(v, target.position)) {
+        // The room overtook an earlier catch-up: aim further ahead this time.
+        if (this.caughtUp) this.catchUpLead = Math.min(15, this.catchUpLead * 1.5);
+        this.catchUp(target); return;
+      }
+    }
     // Smooth currentTime jitter; a fresh start/seek restarts the estimate.
     const playing = target.shouldPlay && !v.paused;
     const raw = target.position - v.currentTime;

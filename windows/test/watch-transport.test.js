@@ -282,3 +282,28 @@ test('in-buffer correction jumps at most once per 3 s and learns the seek time a
   clock(15000); video.position = 13.5; transport.tick(); transport.tick();
   assert.ok(video.position > 14, 'after the cooldown it may jump again');
 });
+test('rejoining a running room lands ahead of it, waits, and starts exactly when the room arrives', async t => {
+  const { transport, video, clock, readiness } = setup(t);
+  video.bufferedEnd = 5; // only the start is loaded, the room is far ahead
+  transport.update(snapshot({ peers: [{ id: 'self', name: 'Me', connected: true, ready: false, catchingUp: true }],
+    state: { ...snapshot().state, paused: false, position: 100, at: 1000, revision: 2, reason: 'play' } }));
+  transport.tick();
+  assert.equal(video.currentTime, 104, 'jumps 4 s ahead of the room instead of chasing it');
+  assert.equal(video.paused, true);
+  video.bufferedEnd = 200; video.finishSeek();
+  clock(2000); transport.tick();
+  assert.equal(video.paused, true, 'waits for the room, frozen on its frame');
+  assert.equal(readiness.at(-1).ready, true, 'reports ready so the room stops counting it as catching up');
+  assert.notEqual(transport.startTimer, null, 'a start is scheduled for the rendezvous');
+  clock(5000); transport.tick(); await Promise.resolve();
+  assert.equal(video.paused, false, 'starts when the room reaches this frame');
+  assert.equal(video.currentTime, 104, 'without any seek');
+});
+test('a catch-up that the room overtakes jumps further ahead next time', async t => {
+  const { transport, video, clock } = setup(t);
+  video.bufferedEnd = 5;
+  transport.update(snapshot({ state: { ...snapshot().state, paused: false, position: 100, at: 1000, revision: 2, reason: 'play' } }));
+  transport.tick(); video.finishSeek();
+  clock(9000); transport.tick(); // still loading while the room went to 108
+  assert.equal(video.currentTime, 108 + 6, 'lead grows 4 → 6 s');
+});

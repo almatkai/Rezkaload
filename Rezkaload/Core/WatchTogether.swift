@@ -200,6 +200,8 @@ struct WatchPeer: Codable, Equatable, Sendable {
     let ready: Bool
     let buffering: Bool
     var duration: Double?
+    /// Joining, rejoining or stepped away: the room does not wait for this viewer.
+    var catchingUp: Bool?
 }
 
 /// Lowest-RTT sample from a bounded window avoids queueing-delay bias.

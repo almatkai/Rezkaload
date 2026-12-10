@@ -64,6 +64,7 @@ struct PlayerView: View {
         .sheet(isPresented: $watch.showsSheet) { WatchTogetherView(watch: watch) }
         .navigationTitle(player.title)
         .onAppear {
+            player.windowOpened()
             player.showWindow = {
                 openWindow(id: "player")
                 NSApp.activate()

@@ -304,6 +304,8 @@ struct ContentView: View {
     }
 
     private func watchStream(together: Bool = false) {
+        // The room is already showing this card: rejoin it where it is.
+        if watch.isShowing(media.spec) { openWindow(id: "player"); NSApp.activate(ignoringOtherApps: true); return }
         guard let stream = media.streamItem else { return }
         var itemID: UUID?
         if let spec = media.spec {

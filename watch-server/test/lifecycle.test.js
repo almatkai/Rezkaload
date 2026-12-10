@@ -22,28 +22,29 @@ async function rejected(url, expected, options = {}) {
   assert.equal(status, expected);
 }
 
-test('disconnect pauses, keeps reservation and resets barrier; resume requires fresh ready and explicit play', async t => {
+test('disconnect keeps the reservation and the others watching; a resumed viewer catches up without stopping anyone', async t => {
   const { host, guest, joined, state, client } = await prepared(t);
   const playing = await host.control(state, 'play');
   const mark = host.messages.length;
   guest.ws.terminate();
   await guest.closed;
-  let s = await host.wait('snapshot', m => m.state.reason === 'disconnect', mark);
-  assert.equal(s.state.paused, true);
-  assert.ok(s.barrier > playing.barrier);
+  let s = await host.wait('snapshot', m => m.peers.some(p => !p.connected), mark);
+  assert.equal(s.state.paused, false, 'the host keeps watching');
+  assert.equal(s.state.revision, playing.state.revision);
+  assert.equal(s.barrier, playing.barrier);
   assert.equal(s.peers.length, 2);
   assert.equal(s.peers.find(p => !p.isHost).connected, false);
-  assert.ok(s.peers.every(p => !p.ready));
   const returned = await client();
   const welcome = await returned.request('resume', resumeFields(joined), 'welcome');
   assert.equal(welcome.participantId, joined.participantId);
   assert.equal(welcome.isHost, false);
-  assert.ok(welcome.barrier > s.barrier);
-  s = await host.ready(welcome);
+  assert.equal(welcome.state.paused, false, 'the room is still running when the viewer returns');
+  assert.equal(welcome.peers.find(p => !p.isHost).catchingUp, true);
+  s = await returned.ready(welcome, { ready: false, buffering: true });
+  assert.equal(s.state.paused, false, 'catching up never stalls the room');
   s = await returned.ready(s);
-  assert.equal(s.state.paused, true, 'reconnect must not automatically resume');
-  s = await returned.control(s, 'play');
-  assertScheduled(s);
+  assert.equal(s.peers.find(p => !p.isHost).catchingUp, false);
+  assert.equal(s.state.revision, playing.state.revision);
 });
 
 test('host rights are never transferred on disconnect; native host can resume using lowercase/dashed code', async t => {
@@ -51,7 +52,7 @@ test('host rights are never transferred on disconnect; native host can resume us
   const mark = guest.messages.length;
   host.ws.terminate();
   await host.closed;
-  const s = await guest.wait('snapshot', m => m.state.reason === 'disconnect', mark);
+  const s = await guest.wait('snapshot', m => m.peers.some(p => !p.connected), mark);
   assert.equal(s.peers.find(p => !p.connected).isHost, true);
   await guest.fail('media', { descriptor: catalog }, 'forbidden');
   await guest.fail('close', {}, 'forbidden');
@@ -68,7 +69,7 @@ test('unknown room, invalid/foreign token or id, and already-connected resume ar
   await extra.fail('join', { code: joined.code, name: 'Third' }, 'full');
   guest.ws.terminate();
   await guest.closed;
-  await host.wait('snapshot', m => m.state.reason === 'disconnect');
+  await host.wait('snapshot', m => m.peers.some(p => !p.connected));
   await extra.fail('resume', resumeFields(joined, { resumeToken: 'A'.repeat(43) }), 'forbidden');
   await extra.fail('resume', resumeFields(joined, { resumeToken: welcome.resumeToken }), 'forbidden');
   await extra.fail('resume', resumeFields(joined, { participantId: '00000000-0000-0000-0000-000000000000' }), 'forbidden');
@@ -82,7 +83,7 @@ test('v2: join with the right code replaces a disconnected guest reservation; co
   const mark = host.messages.length;
   guest.ws.terminate();
   await guest.closed;
-  const gone = await host.wait('snapshot', m => m.state.reason === 'disconnect', mark);
+  const gone = await host.wait('snapshot', m => m.peers.some(p => !p.connected), mark);
   assert.equal(gone.peers.length, 2);
   const returned = await client();
   await returned.fail('join', { code: '0000-0000-0000', name: 'Guest' }, 'not_found');
@@ -111,7 +112,6 @@ test('guest leave removes reservation immediately and invalidates resume token; 
   await guest.closed;
   const left = await host.wait('snapshot', m => m.peers.length === 1, mark);
   assert.equal(left.state.paused, true);
-  assert.ok(left.barrier > joined.barrier);
   const next = await client();
   await next.fail('resume', resumeFields(joined), 'forbidden');
   const welcome = await next.request('join', { code: joined.code.toLowerCase(), name: 'New guest' }, 'welcome');
@@ -232,8 +232,8 @@ test('send backpressure cutoff disconnects only slow consumer and records aggreg
   const mark = guest.messages.length;
   host.send('ping', { t0: 1 });
   assert.equal((await host.closed).code, 1013);
-  const snapshot = await guest.wait('snapshot', m => m.state.reason === 'disconnect', mark);
-  assert.equal(snapshot.state.paused, true);
+  const snapshot = await guest.wait('snapshot', m => m.peers.some(p => !p.connected), mark);
+  assert.equal(snapshot.peers.find(p => p.isHost).connected, false);
   assert.equal(guest.ws.readyState, WebSocket.OPEN);
   assert.ok(app.getMetrics().backpressure_total >= 1);
 });

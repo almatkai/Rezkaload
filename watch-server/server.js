@@ -168,7 +168,7 @@ export function createWatchServer(options = {}) {
     const result = { type, code: room.code, serverTime: now(), epoch: room.epoch, barrier: room.barrier,
       media: room.media, state: { ...room.state }, lastControl: room.lastControl ?? null, peers: room.peers.map(item => ({
         id: item.id, name: item.name, isHost: item.isHost, connected: item.socket !== null,
-        ready: item.ready, buffering: item.buffering, ...(item.duration === undefined ? {} : { duration: item.duration }),
+        ready: item.ready, buffering: item.buffering, catchingUp: !!item.catchingUp, ...(item.duration === undefined ? {} : { duration: item.duration }),
       })) };
     if (peer) Object.assign(result, { participantId: peer.id, resumeToken: peer.token, isHost: peer.isHost });
     return result;
@@ -193,10 +193,11 @@ export function createWatchServer(options = {}) {
     room.barrier++;
     for (const peer of room.peers) peer.ready = false;
   }
-  // Everyone connected is ready (at least two viewers); a disconnected reservation does not hold the others back.
+  // Everyone the room waits for is ready: connected viewers that are not catching up (joining,
+  // rejoining or dropped out of playback — they catch up to the running timeline on their own).
   function allReady(room) {
-    const online = room.peers.filter(peer => peer.socket?.readyState === WebSocket.OPEN);
-    return room.media !== null && online.length >= 2 && online.every(peer => peer.ready && !peer.buffering)
+    const needed = room.peers.filter(peer => peer.socket?.readyState === WebSocket.OPEN && !peer.catchingUp);
+    return room.media !== null && needed.length > 0 && needed.every(peer => peer.ready && !peer.buffering)
       && !durationsMismatch(room);
   }
   function durationsMismatch(room) {
@@ -207,7 +208,7 @@ export function createWatchServer(options = {}) {
     return values.length > 1 && Math.max(...values) - Math.min(...values) > 2;
   }
   function continueIfReady(room) {
-    if (room.desiredPlaying && allReady(room)) update(room, { paused: false, at: now() + config.startDelayMs, reason: 'play' });
+    if (room.state.paused && room.desiredPlaying && allReady(room)) update(room, { paused: false, at: now() + config.startDelayMs, reason: 'play' });
   }
   function closeRoom(room, reason) {
     if (!rooms.delete(room.key)) return;
@@ -238,9 +239,10 @@ export function createWatchServer(options = {}) {
     peer.socket = connection.socket;
     peer.expiresAt = Infinity;
     clearTimeout(connection.authTimer);
-    barrier(room);
-    room.desiredPlaying = false;
-    update(room, { paused: true, reason: room.media ? 'joined' : 'empty' });
+    peer.ready = false; peer.buffering = false;
+    // (Re)joining never stops the others: the newcomer loads, catches up and joins in.
+    if (room.media) peer.catchingUp = true;
+    else { barrier(room); update(room, { paused: true, reason: 'empty' }); }
     send(connection.socket, snapshot(room, 'welcome', peer));
     broadcast(room);
   }
@@ -295,12 +297,17 @@ export function createWatchServer(options = {}) {
       send(socket, snapshot(room)); error(socket, 'stale'); return;
     }
     if (!room.media) { error(socket, 'not_ready'); return; }
-    // A newly reported stall invalidates every in-flight readiness acknowledgement.
-    if (message.buffering && !room.peers.some(item => item.buffering)) {
+    // A newly reported stall invalidates every in-flight readiness acknowledgement. Only a viewer
+    // the room waits for can stall it; a catching-up viewer just keeps loading.
+    const reportsReady = message.ready && !message.buffering;
+    if (message.buffering && !peer.catchingUp && !room.peers.some(item => item.buffering && !item.catchingUp)) {
       barrier(room);
       room.desiredPlaying ||= !room.state.paused;
       update(room, { paused: true, reason: 'buffering' });
     }
+    // A viewer who was ready and drops out catches up instead of stopping everyone.
+    if (peer.ready && !reportsReady && !message.buffering) peer.catchingUp = true;
+    if (reportsReady) peer.catchingUp = false;
     peer.buffering = message.buffering;
     // Omission means "no new measurement", not permission to forget a known mismatch.
     if (message.duration !== undefined) peer.duration = message.duration;
@@ -396,7 +403,8 @@ export function createWatchServer(options = {}) {
         barrier(room);
         room.desiredPlaying = false;
         room.pauseUndo = null;
-        for (const item of room.peers) { item.buffering = false; item.duration = undefined; }
+        // A new video waits for everyone.
+        for (const item of room.peers) { item.buffering = false; item.duration = undefined; item.catchingUp = false; }
         // The host shares where it is (or its bookmark), so the room does not restart from 00:00.
         update(room, { paused: true, position: room.media ? Math.min(message.position ?? 0, room.media.kind === 'local' ? room.media.duration : Infinity) : 0, rate: 1, reason: 'media' });
         broadcast(room);
@@ -410,9 +418,7 @@ export function createWatchServer(options = {}) {
         if (peer.isHost) { closeRoom(room, 'host_left'); return; }
         connection.room = null; connection.peer = null; peer.socket = null;
         room.peers = room.peers.filter(item => item !== peer);
-        room.desiredPlaying ||= !room.state.paused;
-        barrier(room);
-        update(room, { paused: true, reason: 'disconnect' });
+        continueIfReady(room);
         send(socket, { type: 'closed', reason: 'left' });
         closeSocket(socket);
         broadcast(room);
@@ -454,10 +460,9 @@ export function createWatchServer(options = {}) {
       peer.ready = false;
       peer.buffering = false;
       peer.expiresAt = now() + config.reservationMs;
-      // The others resume by themselves once every remaining viewer is ready again.
-      room.desiredPlaying ||= !room.state.paused;
-      barrier(room);
-      update(room, { paused: true, reason: 'disconnect' });
+      peer.catchingUp = true;
+      // Everyone else keeps watching; a returning viewer catches up to the room.
+      continueIfReady(room);
       if (!closing) broadcast(room);
     });
   });

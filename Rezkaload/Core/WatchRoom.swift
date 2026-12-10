@@ -36,6 +36,9 @@ final class WatchRoom {
         var connection: UUID?
         var ready = false
         var buffering = false
+        /// Joining, rejoining or dropped out of playback (player closed, source reloaded): the room
+        /// does not wait for this viewer; they catch up to the running timeline on their own.
+        var catchingUp = false
         var duration: Double?
         var expires = Double.infinity
         init(name: String, isHost: Bool) {
@@ -96,9 +99,9 @@ final class WatchRoom {
     func disconnected(_ id: UUID) {
         guard let connection = connections.removeValue(forKey: id), let peer = connection.peer,
               peer.connection == id, code != nil else { return }
-        peer.connection = nil; peer.ready = false; peer.buffering = false; peer.expires = now() + config.reservationMS
-        // The others resume by themselves once every remaining viewer is ready again.
-        desiredPlaying = desiredPlaying || !state.paused; newBarrier(); update(paused: true, reason: "disconnect"); broadcast()
+        peer.connection = nil; peer.ready = false; peer.buffering = false; peer.catchingUp = true; peer.expires = now() + config.reservationMS
+        // Everyone else keeps watching; a returning viewer catches up to the room.
+        continueIfReady(); broadcast()
     }
     private func emit(_ id: UUID, _ fields: JSON) {
         var value = fields; value["v"] = 1; send(id, value)
@@ -121,7 +124,7 @@ final class WatchRoom {
         case "media":
             guard peer.isHost else { error(id, "forbidden"); return }
             media = message["descriptor"] as? JSON; epoch += 1; newBarrier(); desiredPlaying = false; pauseUndo = nil
-            for item in peers { item.buffering = false; item.duration = nil }
+            for item in peers { item.buffering = false; item.duration = nil; item.catchingUp = false }  // a new video waits for everyone
             // The host shares where it is (or its bookmark), so the room does not restart from 00:00.
             let start = media == nil ? 0 : max(0, Self.number(message["position"]) ?? 0)
             let limit = media?["kind"] as? String == "local" ? (media?["duration"] as? Double ?? .infinity) : .infinity
@@ -132,7 +135,7 @@ final class WatchRoom {
         case "leave":
             if peer.isHost { close(reason: "host_left"); return }
             connection.peer = nil; peer.connection = nil; peers.removeAll { $0 === peer }
-            desiredPlaying = desiredPlaying || !state.paused; newBarrier(); update(paused: true, reason: "disconnect")
+            continueIfReady()
             emit(id, ["type": "closed", "reason": "left"]); closeSocket(id, 1000); broadcast()
         default: break
         }
@@ -178,7 +181,13 @@ final class WatchRoom {
     }
     private func attach(_ connection: Connection, _ peer: Peer) {
         connection.peer = peer; peer.connection = connection.id; peer.expires = .infinity
-        newBarrier(); desiredPlaying = false; update(paused: true, reason: media == nil ? "empty" : "joined")
+        peer.ready = false; peer.buffering = false
+        if media == nil {
+            newBarrier(); update(paused: true, reason: "empty")
+        } else {
+            // (Re)joining never stops the others: the newcomer loads, catches up and joins in.
+            peer.catchingUp = true
+        }
         var welcome = snapshot(); welcome["type"] = "welcome"; welcome["participantId"] = peer.id
         welcome["resumeToken"] = peer.token; welcome["isHost"] = peer.isHost
         emit(connection.id, welcome); broadcast()
@@ -194,9 +203,13 @@ final class WatchRoom {
     }
     /// Everyone connected is ready (at least two viewers). A disconnected viewer keeps a
     /// reservation but does not hold the others back.
+    /// Everyone the room waits for is ready: connected viewers that are not catching up.
     private var allReady: Bool {
-        let online = peers.filter { $0.connection != nil }
-        return media != nil && online.count >= 2 && online.allSatisfy { $0.ready && !$0.buffering } && !mismatch
+        let needed = peers.filter { $0.connection != nil && !$0.catchingUp }
+        return media != nil && !needed.isEmpty && needed.allSatisfy { $0.ready && !$0.buffering } && !mismatch
+    }
+    private func continueIfReady() {
+        if state.paused && desiredPlaying && allReady { update(paused: false, at: now() + config.startDelayMS, reason: "play") }
     }
     private func update(paused: Bool? = nil, position: Double? = nil, rate: Double? = nil, at: Double? = nil, reason: String) {
         state = WatchTimeline(revision: state.revision + 1, paused: paused ?? state.paused,
@@ -206,20 +219,25 @@ final class WatchRoom {
         let id = connection.id, peer = connection.peer!
         guard message["epoch"] as? Int == epoch, message["barrier"] as? Int == barrier else { emit(id, snapshot()); error(id, "stale"); return }
         guard let media else { error(id, "not_ready"); return }
-        let buffering = message["buffering"] as! Bool
-        if buffering && !peers.contains(where: { $0.buffering }) {
+        let buffering = message["buffering"] as! Bool, reportsReady = message["ready"] as! Bool && !buffering
+        // Only a viewer the room waits for can stall it; a catching-up viewer just keeps loading.
+        if buffering && !peer.catchingUp && !peers.contains(where: { $0.buffering && !$0.catchingUp }) {
             newBarrier(); desiredPlaying = desiredPlaying || !state.paused; update(paused: true, reason: "buffering")
         }
+        // A viewer who was ready and drops out (player closed, source reloaded, out-of-buffer
+        // correction) catches up instead of stopping everyone.
+        if peer.ready && !reportsReady && !buffering { peer.catchingUp = true }
+        if reportsReady { peer.catchingUp = false }
         peer.buffering = buffering
         if let duration = message["duration"] as? Double { peer.duration = duration }
-        peer.ready = message["ready"] as! Bool && !buffering
+        peer.ready = reportsReady
         let differs: Bool
         if media["kind"] as? String == "local" { differs = peer.duration == nil || abs(peer.duration! - (media["duration"] as! Double)) > 0.5 }
         else if let a = peer.duration { differs = peers.contains { $0 !== peer && $0.duration.map { abs(a - $0) > 2 } == true } }
         else { differs = false }
         if peer.ready && differs { peer.ready = false; error(id, "mismatch") }
         if !allReady && !state.paused { desiredPlaying = true; update(paused: true, reason: peer.buffering ? "buffering" : "waiting") }
-        else if state.paused && desiredPlaying && allReady { update(paused: false, at: now() + config.startDelayMS, reason: "play") }
+        else { continueIfReady() }
         broadcast()
     }
     private func control(_ connection: Connection, _ message: JSON) {
@@ -264,7 +282,7 @@ final class WatchRoom {
          "media": media as Any? ?? NSNull(), "state": ["revision": state.revision, "paused": state.paused, "position": state.position, "rate": state.rate, "at": state.at, "reason": state.reason],
          "lastControl": lastControl.map { ["by": $0.by, "action": $0.action, "revision": $0.revision] as JSON } ?? NSNull(),
          "peers": peers.map { peer -> JSON in
-             var value: JSON = ["id": peer.id, "name": peer.name, "isHost": peer.isHost, "connected": peer.connection != nil, "ready": peer.ready, "buffering": peer.buffering]
+             var value: JSON = ["id": peer.id, "name": peer.name, "isHost": peer.isHost, "connected": peer.connection != nil, "ready": peer.ready, "buffering": peer.buffering, "catchingUp": peer.catchingUp]
              if let duration = peer.duration { value["duration"] = duration }; return value
          }]
     }
