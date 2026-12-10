@@ -231,8 +231,11 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await capture(guestApp, guestPlayer, 'player-playing.png');
     assert.equal(await guestPlayer.locator('#toggle').getAttribute('aria-label'), 'Пауза');
     await guestPlayer.waitForFunction(() => document.body.classList.contains('idle'), undefined, { timeout: 6000 });
-    await delay(400); // let the 0.2 s fade finish
     await capture(guestApp, guestPlayer, 'player-playing-idle.png');
+    // Hidden means removed, not transparent; a real move brings it back.
+    assert.equal(await guestPlayer.locator('#controls').evaluate(node => getComputedStyle(node).display), 'none');
+    await guestPlayer.mouse.move(340, 240);
+    await guestPlayer.waitForFunction(() => !document.body.classList.contains('idle') && getComputedStyle(document.getElementById('controls')).display !== 'none');
     await wake(guestPlayer);
     await guestPlayer.locator('#toggle').click();
     for (const player of [hostPlayer, guestPlayer]) await player.waitForFunction(() => document.querySelector('video').paused);
