@@ -10,6 +10,8 @@ struct DownloadsList: View {
     @State private var filter: DownloadLibrary.Filter = .all
     @State private var expandedSections: Set<DownloadLibrary.Section> = Set(DownloadLibrary.Section.allCases.filter(\.initiallyExpanded))
     @State private var collapsedSeries: Set<String> = []
+    @EnvironmentObject private var watchRoom: WatchTogetherController
+    @Environment(\.openWindow) private var openWindow
 
     init(downloadVM: DownloadViewModel, player: PlayerViewModel, sidebar: Bool = false, selecting: Bool = false) {
         self.downloadVM = downloadVM
@@ -170,7 +172,41 @@ struct DownloadsList: View {
         .buttonStyle(.borderless)
     }
 
+    /// A live watch-together room stays at the top of the list even when its player is
+    /// closed, so a host who stepped away can see who is still watching and come back.
+    @ViewBuilder private var togetherRow: some View {
+        if let live = watchRoom.liveSession {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.2.fill").foregroundStyle(.tint)
+                    Text("Смотреть вместе").fontWeight(.semibold)
+                    Spacer(minLength: 4)
+                    Text(PlaybackResume.clock(live.position)).monospacedDigit().foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(live.title).font(.callout.weight(.semibold)).lineLimit(2)
+                        Text(live.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Button(watchRoom.away ? "Подключиться" : "Открыть") {
+                        watchRoom.rejoinPlayer()
+                        openWindow(id: "player")
+                        NSApp.activate()
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .accessibilityLabel("Открыть совместный просмотр «\(live.title)»")
+                }
+            }
+            .padding(10)
+            .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.vertical, 6)
+        }
+    }
+
     @ViewBuilder private var rows: some View {
+        togetherRow
         if downloadVM.downloadHistory.isEmpty {
             Text("Здесь появятся загруженные видео.").foregroundStyle(.secondary).font(.callout)
                 .frame(maxWidth: .infinity, minHeight: 60)

@@ -95,7 +95,7 @@ final class WatchTogetherController: ObservableObject {
     /// arrives; grows when the room overtakes it.
     private var catchUpLead = 4.0
     /// The player window is closed: this viewer stepped away, the others keep watching.
-    private var away = false
+    @Published private(set) var away = false
     /// A host-time start is scheduled: until then AVPlayer reports a rate but the frame stands still.
     private var hostStartAt: Double?
     static let maximumPeers = 8
@@ -186,6 +186,43 @@ final class WatchTogetherController: ObservableObject {
         player.setWatchManaged(false); acceptedItem = nil; cancelApply()
         if isHost { send(["type": "media", "descriptor": NSNull()]) }
         else { reportReady(false, buffering: false) }
+    }
+    /// What the library shows while this Mac is in a room. The room outlives the player
+    /// window: a host who stepped away still sees the others watching and can come back.
+    struct LiveSession {
+        let title: String
+        let detail: String
+        let playing: Bool
+        let position: Double
+    }
+    var liveSession: LiveSession? {
+        guard isActive, connected, let media, let timeline else { return nil }
+        let others = peers.filter { $0.id != participantID }
+        let online = others.filter(\.connected)
+        let playing = !timeline.paused
+        let names = online.map(\.name)
+        let detail: String
+        if online.isEmpty {
+            detail = "Собеседник не в сети"
+        } else if let waiting = online.first(where: { $0.catchingUp != true && (!$0.ready || $0.buffering) }) {
+            detail = "Ждём \(waiting.name)"
+        } else if isHost {
+            // The creator sees who keeps watching after this Mac closed the player.
+            detail = "\(playing ? "Смотрит" : "На паузе") \(names.joined(separator: ", "))"
+        } else {
+            detail = "Вместе с \(names.joined(separator: ", "))" + (playing ? "" : " · пауза")
+        }
+        return LiveSession(title: media.title, detail: detail, playing: playing,
+                           position: max(0, timeline.position(at: serverNow)))
+    }
+    /// Back into the player from the library row: reopen the room where it is now.
+    /// A viewer that had stepped away with «Смотреть одному» re-resolves the shared video.
+    func rejoinPlayer() {
+        guard connected, let media else { return }
+        if player.watchManaged, acceptedItem != nil, acceptedItem === player.player.currentItem { return }
+        player.setWatchManaged(true)
+        if media.kind == "local", let matchedLocalURL { verifyLocal(matchedLocalURL, descriptor: media, epoch: epoch) }
+        else { retryMedia() }
     }
     func disable() { defaults.set(false, forKey: "watch.enabled"); leave(closeRoom: true) }
     func forgetPartner() {
