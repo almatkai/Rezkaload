@@ -1,7 +1,7 @@
 import Hls from "hls.js";
 import { parseSubtitles, preferredSubtitle } from "../core/subtitles.js";
 import { time } from "../renderer/model.js";
-import { createLoader } from "./loader.js";
+import { createLoader, Prefetcher } from "./loader.js";
 import { WatchTransport } from './watch-transport.js';
 import { hlsConfig, HlsRecovery, STREAM_FAILURE } from './hls-policy.js';
 import { watchReadiness, bufferedRanges } from './watch-readiness.js';
@@ -13,6 +13,7 @@ const api = window.rezka,
 let config,
   prefs = {},
   hls,
+  prefetch = null,
   recovery,
   sourceGeneration = 0,
   cues = [],
@@ -175,6 +176,7 @@ function pickPreferred() {
 function begin(url, position = 0, autoplay = false) {
   const generation = ++sourceGeneration;
   recovery?.dispose(); recovery = null;
+  prefetch?.reset(); prefetch = null;
   if (hls) {
     hls.destroy();
     hls = null;
@@ -188,7 +190,9 @@ function begin(url, position = 0, autoplay = false) {
     video.src = url;
     video.load();
   } else if (Hls.isSupported()) {
-    hls = new Hls({ ...hlsConfig(Hls.DefaultConfig), loader: createLoader(api) });
+    prefetch = new Prefetcher(api);
+    hls = new Hls({ ...hlsConfig(Hls.DefaultConfig), loader: createLoader(api, prefetch) });
+    prefetch.attach(hls);
     let recoveryReadiness = {}, refreshing = false;
     recovery = new HlsRecovery({
       hls, url,
@@ -577,6 +581,7 @@ window.addEventListener("beforeunload", () => {
   transport.dispose();
   save();
   ++sourceGeneration; recovery?.dispose();
+  prefetch?.reset();
   if (hls) hls.destroy();
 });
 api.subscribe((state) => {
