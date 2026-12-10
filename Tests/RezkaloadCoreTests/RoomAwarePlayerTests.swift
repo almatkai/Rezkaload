@@ -85,4 +85,52 @@ final class RoomAwarePlayerTests: XCTestCase {
         player.automaticallyWaitsToMinimizeStalling = true
         XCTAssertFalse(player.remoteStart(rate: 1, atHostTime: host), "refuses instead of raising when AVFoundation waiting is on")
     }
+    private func testMovie(seconds: Int = 8) throws -> URL {
+        let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        guard let ffmpeg else { throw XCTSkip("ffmpeg is not installed") }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ffmpeg)
+        process.arguments = ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-t", "\(seconds)", "-pix_fmt", "yuv420p", file.path]
+        try process.run(); process.waitUntilExit()
+        return file
+    }
+    func testPrerolledStartShowsTheExactRoomFrameAtTheSharedInstant() async throws {
+        let file = try testMovie(); defer { try? FileManager.default.removeItem(at: file) }
+        let player = RoomAwarePlayer(url: file)
+        player.automaticallyWaitsToMinimizeStalling = false
+        var actions: [String] = []
+        player.roomControl = { action, _ in actions.append(action) }
+        for _ in 0..<50 where player.currentItem?.status != .readyToPlay || player.status != .readyToPlay { try await Task.sleep(for: .milliseconds(50)) }
+        // Paused a little off the room position, as after a pause; the start must still land on 2.0.
+        _ = await withCheckedContinuation { continuation in player.remoteSeek(to: CMTime(seconds: 1.7, preferredTimescale: 600)) { continuation.resume(returning: $0) } }
+        let prerolled = await withCheckedContinuation { continuation in player.remotePreroll(rate: 1) { continuation.resume(returning: $0) } }
+        XCTAssertTrue(prerolled)
+        let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(seconds: 0.3, preferredTimescale: 1_000_000_000))
+        XCTAssertTrue(player.remoteStart(rate: 1, itemTime: 2.0, atHostTime: host))
+        try await Task.sleep(for: .milliseconds(1_300))
+        XCTAssertEqual(player.currentTime().seconds, 3.0, accuracy: 0.08, "starts on the room frame and keeps up without stalling")
+        XCTAssertTrue(actions.isEmpty, "a remote start is never echoed as a user command: \(actions)")
+    }
+    func testAVFoundationTimeJumpsNeverBecomeARoomSeek() async throws {
+        let file = try testMovie(); defer { try? FileManager.default.removeItem(at: file) }
+        let player = RoomAwarePlayer(url: file)
+        player.automaticallyWaitsToMinimizeStalling = false
+        var actions: [(String, Double?)] = []
+        player.roomControl = { action, value in actions.append((action, value)) }
+        for _ in 0..<50 where player.currentItem?.status != .readyToPlay { try await Task.sleep(for: .milliseconds(50)) }
+        player.remoteRate(1)
+        try await Task.sleep(for: .milliseconds(300))
+        // A jump notification around a room operation, and a small drift, are AVFoundation's own.
+        NotificationCenter.default.post(name: .AVPlayerItemTimeJumped, object: player.currentItem)
+        try await Task.sleep(for: .milliseconds(1_700))
+        NotificationCenter.default.post(name: .AVPlayerItemTimeJumped, object: player.currentItem)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(actions.isEmpty, "no room seek for AVFoundation's own jumps: \(actions)")
+        // A real skip (AVKit seeking the item directly) is still shared with the room.
+        await player.currentItem?.seek(to: CMTime(seconds: 6, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(actions.last?.0, "seek")
+        XCTAssertEqual(actions.last?.1 ?? 0, 6, accuracy: 0.2)
+    }
 }

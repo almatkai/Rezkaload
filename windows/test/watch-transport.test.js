@@ -116,7 +116,7 @@ test('watch drift correction seek inside the buffer stays local and never pauses
   const reports = readiness.length;
   assert.equal(readiness.at(-1).ready, true);
   clock(11000); video.position = 8.5; transport.tick();
-  assert.equal(video.position, 10, 'a 1.5 s error seeks');
+  assert.equal(video.position, 10.1, 'a 1.5 s error seeks, aiming 100 ms (initial lead) ahead');
   assert.equal(readiness.length, reports, 'no ready:false/buffering report while seeking inside the buffer');
   video.readyState = 2; video.dispatchEvent(new Event('waiting'));
   assert.equal(readiness.length, reports, 'waiting during a local seek is not a stall');
@@ -266,4 +266,19 @@ test('room status names every viewer', t => {
   assert.equal(statuses.at(-1), 'Ждём Боря: синхронизация');
   transport.update(snapshot({ peers: peers.map(p => ({ ...p, ready: true })), state: { ...snapshot().state, paused: false, revision: 3, reason: 'play' } }));
   assert.equal(statuses.at(-1), 'Вместе с Аня, Боря');
+});
+
+test('in-buffer correction jumps at most once per 3 s and learns the seek time as its lead', async t => {
+  const { transport, video, clock } = setup(t);
+  transport.update(snapshot({ state: { ...snapshot().state, paused: false, position: 0, at: 1000 } }));
+  await Promise.resolve(); transport.tick();
+  clock(11000); video.position = 9.5; transport.tick();
+  assert.equal(video.position, 10.1, 'a 0.5 s error jumps inside the buffer');
+  clock(11200); video.finishSeek();
+  assert.ok(transport.seekLead > .1, 'a 200 ms seek raises the lead');
+  clock(12000); video.position = 10.5; transport.tick();
+  assert.equal(video.position, 10.5, 'no second jump within 3 s');
+  assert.ok(video.playbackRate > 1, 'the rest is rate correction');
+  clock(15000); video.position = 13.5; transport.tick(); transport.tick();
+  assert.ok(video.position > 14, 'after the cooldown it may jump again');
 });

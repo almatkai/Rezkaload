@@ -15,7 +15,7 @@ export class WatchTransport {
   constructor({ video, api, now = Date.now, onError = () => {}, onStatus = () => {}, log = () => {}, interval = 100,
     schedule = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id) }) {
     Object.assign(this, { video, api, now, onError, onStatus, log, schedule, cancel, snapshot: { status: 'idle' }, generation: 0, listeners: [],
-      buffering: false, mediaError: false, playLatency: 0, error: null, correcting: false, lastSample: 0 });
+      buffering: false, mediaError: false, playLatency: 0, error: null, correcting: false, lastSample: 0, seekLead: .1, lastLocalSeek: -Infinity });
     const listen = (event, fn) => { video.addEventListener(event, fn); this.listeners.push([event, fn]); };
     for (const event of ['loadedmetadata', 'durationchange', 'canplay', 'canplaythrough', 'playing', 'seeked']) listen(event, () => {
       if (event !== 'loadedmetadata' && event !== 'durationchange') {
@@ -23,7 +23,12 @@ export class WatchTransport {
       }
       if (event === 'seeked') {
         if (this.applyingRemote?.generation === this.generation) this.applyingRemote.seeking = false;
-        if (this.localSeek) { this.localSeek = null; this.error = null; }
+        if (this.localSeek) {
+          // Measured in-buffer seek time is the lead for the next one (playback runs meanwhile).
+          const took = (this.now() - this.localSeek.startedAt) / 1000;
+          if (Number.isFinite(took)) this.seekLead = Math.min(.5, Math.max(.03, this.seekLead * .6 + took * .4));
+          this.localSeek = null; this.error = null;
+        }
       }
       if (event === 'playing' && this.playCalledAt != null) {
         // Measured play() → first frame latency lets the scheduled start fire early by that much.
@@ -216,15 +221,19 @@ export class WatchTransport {
     this.error = playing && this.error != null && Math.abs(raw - this.error) < .5 ? this.error * .6 + raw * .4 : raw;
     let correction = drift(target.position, target.position - this.error, !target.shouldPlay, s.state.rate, this.correcting);
     // A crossed pause/play or a late start leaves a few hundred ms: jump inside the buffer.
-    if (playing && correction.action === 'rate' && Math.abs(this.error) > LOCAL_SEEK_THRESHOLD && inBuffer(v, target.position))
+    // One jump at most every 3 s, the rest is rate correction: back-to-back seeks only fall further behind.
+    if (playing && correction.action === 'rate' && Math.abs(this.error) > LOCAL_SEEK_THRESHOLD &&
+      this.now() - this.lastLocalSeek > 3000 && inBuffer(v, target.position))
       correction = { action: 'seek', position: target.position };
     if (correction.action === 'seek' && (!startDue || target.shouldPlay)) {
       const local = target.shouldPlay && inBuffer(v, correction.position);
-      this.log({ event: 'correct-seek', errorMs: Math.round(raw * 1000), local, position: round(correction.position) });
-      if (local) this.localSeek = { until: this.now() + LOCAL_SEEK_TIMEOUT };
+      // While playing, aim where the room will be when the seek lands.
+      const goal = local ? Math.min(v.duration, correction.position + this.seekLead * s.state.rate) : correction.position;
+      this.log({ event: 'correct-seek', errorMs: Math.round(raw * 1000), local, position: round(goal), ...(local ? { leadMs: Math.round(this.seekLead * 1000) } : {}) });
+      if (local) { this.localSeek = { until: this.now() + LOCAL_SEEK_TIMEOUT, startedAt: this.now() }; this.lastLocalSeek = this.now(); }
       else this.applyingRemote = { ...this.tag(), seeking: true };
       this.error = null; this.correcting = false;
-      v.currentTime = correction.position;
+      v.currentTime = goal;
       v.playbackRate = s.state.rate;
       this.report();
       return;

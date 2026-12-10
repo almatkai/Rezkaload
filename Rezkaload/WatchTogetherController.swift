@@ -86,6 +86,11 @@ final class WatchTogetherController: ObservableObject {
     /// A revision that continues playback already running here (no pause before its start).
     private var continuingRevision: Int?
     private var pendingCatalogResolving = false
+    /// A preroll in flight for this running revision, and when it began.
+    private var prerolling: (revision: Int, at: Double)?
+    /// In-buffer correction seeks: when the last one ran (cooldown) and how long they take (lead).
+    private var lastLocalSeekAt = -Double.infinity
+    private var seekLead = 0.15
     static let maximumPeers = 8
     static let pendingControlTimeoutMS = 1_500.0
     private var localPanel: NSOpenPanel?
@@ -540,6 +545,10 @@ final class WatchTogetherController: ObservableObject {
         guard timeline.paused || clock.hasSample else {
             av.remotePause(); status = "Синхронизация часов…"; return
         }
+        if let pending = prerolling, pending.revision == timeline.revision, av.rate == 0 {
+            if now - pending.at < 600 { return }
+            prerolling = nil   // preroll is taking too long: start the ordinary way below
+        }
         if !timeline.paused, time < timeline.at {
             if continuingRevision == timeline.revision, av.rate > 0 { return }
             scheduleStart(at: timeline.at); return
@@ -553,9 +562,12 @@ final class WatchTogetherController: ObservableObject {
         let correction = timeline.correction(localPosition: target - syncError!, serverTime: time, correcting: correcting)
         // A crossed pause/play or a late start leaves a few hundred ms: jump inside the buffer
         // rather than spending seconds on a rate correction.
-        if shouldRun, playing, abs(syncError!) > Self.localSeekThreshold, case .rate = correction, inBuffer(item, target) {
+        // One jump at most every 3 s, the rest is rate correction: back-to-back seeks only fall further behind.
+        if shouldRun, playing, abs(syncError!) > Self.localSeekThreshold, case .rate = correction,
+           now - lastLocalSeekAt > 3_000, inBuffer(item, target) {
             localSeek(to: target, error: raw); return
         }
+        if playing { av.reanchor() }
         if case .seek(let goal) = correction {
             if shouldRun, inBuffer(item, goal) { localSeek(to: goal, error: raw) }
             else {
@@ -600,12 +612,15 @@ final class WatchTogetherController: ObservableObject {
     }
     /// Drift correction inside the buffer: seek while playing, without pausing or touching the room.
     private func localSeek(to target: Double, error raw: Double) {
-        WatchLog.shared.write("correct-seek", ["errorMs": raw * 1000, "local": true, "position": target])
-        localSeekUntil = now + 3_000; syncError = nil; correcting = false
-        let id = applyID
-        player.player.remoteSeek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] _ in
+        // Playback continues while the seek runs, so aim where the room will be when it lands.
+        let goal = target + seekLead * (timeline?.rate ?? 1)
+        WatchLog.shared.write("correct-seek", ["errorMs": raw * 1000, "local": true, "position": goal, "leadMs": seekLead * 1000])
+        localSeekUntil = now + 3_000; syncError = nil; correcting = false; lastLocalSeekAt = now
+        let id = applyID, began = now
+        player.player.remoteSeek(to: CMTime(seconds: goal, preferredTimescale: 600)) { [weak self] success in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.applyID == id else { return }
+                if success { self.seekLead = min(0.5, max(0.05, self.seekLead * 0.6 + (self.now - began) / 1000 * 0.4)) }
                 self.localSeekUntil = nil; self.syncError = nil
             }
         }
@@ -638,15 +653,44 @@ final class WatchTogetherController: ObservableObject {
     /// Shared start on the host clock: AVPlayer begins at the room's `at` instant (frame-accurate)
     /// instead of when a timer happens to fire. Falls back to a timer if AVFoundation can't.
     private func scheduleStart(at serverTime: Double) {
-        guard !applyingRemote, let timeline, startedRevision != timeline.revision else { return }
-        let delay = (serverTime - serverNow) / 1000
-        let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(seconds: max(0, delay), preferredTimescale: 1_000_000_000))
-        if player.player.remoteStart(rate: Float(timeline.rate), atHostTime: host) {
-            startedRevision = timeline.revision; syncError = nil; correcting = false
-            progressPosition = position; progressAt = now + delay * 1000
-            WatchLog.shared.write("start", ["inMs": delay * 1000, "position": position, "mode": "hostTime"])
+        guard !applyingRemote, let timeline, startedRevision != timeline.revision, prerolling?.revision != timeline.revision else { return }
+        let av = player.player
+        if !av.automaticallyWaitsToMinimizeStalling, av.rate == 0 {
+            // Decode ahead first, then show the exact room frame at the room instant: without the
+            // preroll AVPlayer started on time but stalled ~0.5 s behind the room right after.
+            let revision = timeline.revision
+            prerolling = (revision, now)
+            av.remotePreroll(rate: Float(timeline.rate)) { [weak self] finished in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.startPrerolled(revision: revision, prerolled: finished) }
+                }
+            }
             return
         }
+        startWithTimer(at: serverTime)
+    }
+
+    private func startPrerolled(revision: Int, prerolled: Bool) {
+        guard let pending = prerolling, pending.revision == revision else { return }
+        prerolling = nil
+        let av = player.player
+        guard let timeline, timeline.revision == revision, !timeline.paused, av.rate == 0, player.watchManaged else { return }
+        // A late preroll starts a moment from now — still on the frame the room is at then.
+        let at = max(timeline.at, serverNow + 30)
+        let delay = (at - serverNow) / 1000
+        let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(seconds: max(0, delay), preferredTimescale: 1_000_000_000))
+        let frame = timeline.position(at: at)
+        if av.remoteStart(rate: Float(timeline.rate), itemTime: frame, atHostTime: host) {
+            startedRevision = revision; syncError = nil; correcting = false
+            progressPosition = frame; progressAt = now + delay * 1000
+            WatchLog.shared.write("start", ["inMs": delay * 1000, "position": frame, "mode": "hostTime",
+                                            "prerolled": prerolled, "prerollMs": now - pending.at])
+        } else { startWithTimer(at: at) }
+    }
+
+    private func startWithTimer(at serverTime: Double) {
+        guard let timeline else { return }
+        let delay = (serverTime - serverNow) / 1000
         player.player.remotePause()
         applyingRemote = true; scheduledStart = true
         let id = applyID, currentEpoch = epoch, currentBarrier = barrier, revision = timeline.revision
@@ -663,7 +707,7 @@ final class WatchTogetherController: ObservableObject {
     }
 
     private func cancelApply() {
-        applyID = UUID(); applyTask?.cancel(); applyTask = nil; applyingRemote = false; scheduledStart = false
+        applyID = UUID(); applyTask?.cancel(); applyTask = nil; applyingRemote = false; scheduledStart = false; prerolling = nil
         localSeekUntil = nil
         player.player.currentItem?.cancelPendingSeeks()
     }
@@ -937,6 +981,7 @@ final class WatchTogetherController: ObservableObject {
         pendingControl = nil; continuingRevision = nil
         epoch = -1; barrier = -1; alignedBarrier = -1; lastReadiness = nil; lastEndRevision = nil; clock = WatchClock()
         syncError = nil; correcting = false; localSeekUntil = nil; handledStall = nil; stalledLocally = false; startedRevision = nil
+        prerolling = nil; lastLocalSeekAt = -Double.infinity
         status = message ?? "Вы вышли из комнаты"
         error = message
     }
