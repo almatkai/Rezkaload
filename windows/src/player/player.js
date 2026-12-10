@@ -383,12 +383,13 @@ document.addEventListener("pointerdown", (e) => {
 // Mouse clicks must not leave focus on panel buttons: Space stays play/pause.
 for (const node of document.querySelectorAll("#controls .bar button"))
   node.addEventListener("mousedown", (e) => e.preventDefault());
-// Auto-hide: while playing, the panel and the cursor are removed after 3 s without real input.
+// Auto-hide: the panel and the cursor are removed after 3 s without real input, playing or
+// paused (a paused room used to pin the panel on screen forever).
 // Chromium sends synthetic pointermove events when the layout under a still cursor changes
 // (the panel disappearing, subtitles moving, fullscreen, the window moving), so a move counts
-// only when the cursor changed position both inside the window and on the screen.
+// only when the cursor changed position inside the window.
 function shouldStayVisible() {
-  return !transport.intendsToPlay || !$("menu").hidden || drag || seekTarget != null ||
+  return !$("menu").hidden || drag || seekTarget != null ||
     document.querySelector("dialog[open]") ||
     $("controls").contains(document.activeElement) && document.activeElement !== document.body && document.activeElement.matches(":focus-visible");
 }
