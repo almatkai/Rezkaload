@@ -251,8 +251,18 @@ export class HLSDownloader {
         1,
         16,
       );
-    const report = async () => {
-      await writer.sync();
+    // Flushing the growing partial after every 2-second segment is what made Windows downloads
+    // crawl: NTFS FlushFileBuffers costs milliseconds each and the append loop is serial. The
+    // checkpoint itself can still be logical (the file is written before it is reported); if a
+    // power loss leaves fewer bytes than the checkpoint, resume detects that and starts over.
+    // Sync every few seconds, and once more before returning.
+    const SYNC_INTERVAL_MS = 4000;
+    let syncedAt = performance.now();
+    const report = async (force = false) => {
+      if (force || performance.now() - syncedAt >= SYNC_INTERVAL_MS) {
+        await writer.sync();
+        syncedAt = performance.now();
+      }
       await onProgress({
         segmentsDone: appended,
         segmentCount: playlist.segments.length,
@@ -334,6 +344,7 @@ export class HLSDownloader {
         launch();
       }
       checkAbort(combined);
+      await writer.sync();
       return { ...playlist, actualStart: first.start, bytesDone };
     } finally {
       controller.abort();
