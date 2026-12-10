@@ -269,6 +269,7 @@ private struct DownloadRow: View {
     let grouped: Bool
     let requestDeletion: (_ removeRecord: Bool) -> Void
     @Environment(\.openWindow) private var openWindow
+    @EnvironmentObject private var watchRoom: WatchTogetherController
 
     private var hasFileOnDisk: Bool {
         guard let file = item.filePath else { return false }
@@ -292,6 +293,22 @@ private struct DownloadRow: View {
             openWindow(id: "player")
             NSApp.activate()
         }
+    }
+
+    /// Offered while this Mac hosts the watch-together room and the video has a card to share.
+    private var canWatchTogether: Bool {
+        watchRoom.hostsRoom && item.spec != nil && item.displayState != .unavailable
+            && (item.status == .completed || item.status == .streamed)
+    }
+
+    /// Opens the video for the room and shares it from its bookmark, not from 00:00.
+    private func watchTogether() {
+        player.setWatchManaged(true)
+        if hasFileOnDisk { player.open(item, watchTogether: true) }
+        else { player.streamItem(item, watchTogether: true) }
+        watchRoom.shareCurrentWhenConnected()
+        openWindow(id: "player")
+        NSApp.activate()
     }
 
     var body: some View {
@@ -361,12 +378,18 @@ private struct DownloadRow: View {
                     Text("Удаляем…").foregroundStyle(.secondary)
                 }
             } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) { primaryActions; secondaryControls }
-                        .fixedSize()
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) { primaryActions }.fixedSize()
-                        HStack(spacing: 6) { secondaryControls }.fixedSize()
+                VStack(alignment: .leading, spacing: 6) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) { primaryActions; secondaryControls }
+                            .fixedSize()
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) { primaryActions }.fixedSize()
+                            HStack(spacing: 6) { secondaryControls }.fixedSize()
+                        }
+                    }
+                    if canWatchTogether {
+                        Button { watchTogether() } label: { Label("Смотреть вместе", systemImage: "person.2") }
+                            .help(resumePosition.map { "Показать участникам комнаты с \(PlaybackResume.clock($0))" } ?? "Показать участникам комнаты")
                     }
                 }
             }
@@ -483,6 +506,9 @@ private struct DownloadRow: View {
     }
 
     @ViewBuilder private var actions: some View {
+        if canWatchTogether {
+            Button("Смотреть вместе") { watchTogether() }
+        }
         if hasFileOnDisk {
             Button("Смотреть") { watch() }
             Button("Открыть во внешнем плеере") { downloadVM.openExternal(item) }

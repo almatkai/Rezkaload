@@ -45,12 +45,12 @@ export class Client {
     this.send('ping', { t0: serial });
     await this.wait('pong', m => m.t0 === serial, mark);
     mark = this.messages.length;
-    const revision = this.messages.findLast(m => m.state)?.state.revision ?? -1;
     this.send(type, fields);
     return this.wait(responseType, message => {
+      // Every accepted control is acknowledged by the snapshot's lastControl, even a no-op.
       if (responseType === 'snapshot' && type === 'control'
-        && (message.state.revision <= revision ||
-          message.state.reason !== fields.action && !(fields.action === 'play' && message.state.reason === 'waiting'))) return false;
+        && !(message.lastControl?.by === this.participantId && message.lastControl.action === fields.action
+          && message.lastControl.revision === fields.revision)) return false;
       if (responseType === 'snapshot' && type === 'ready') {
         const peer = message.peers.find(p => p.id === this.participantId);
         if (!peer || peer.buffering !== fields.buffering || peer.ready !== (fields.ready && !fields.buffering)) return false;

@@ -104,8 +104,9 @@ private struct LocalVideoCommands: Commands {
             }
             .keyboardShortcut("o", modifiers: .command)
             Button("Смотреть вместе…") {
-                openWindow(id: "player")
-                watch.showsSheet = true
+                // The panel opens where you are: over the player, or in the main window.
+                if NSApp.keyWindow?.identifier?.rawValue.hasPrefix("player") == true { watch.showsSheet = true }
+                else { watch.showsMainSheet = true }
                 NSApp.activate()
             }
             .keyboardShortcut("w", modifiers: [.command, .shift])

@@ -29,7 +29,7 @@ export class WatchSession extends EventEmitter {
   }
   // Explicit allow-list: the resume credential never crosses IPC.
   snapshot() {
-    return structuredClone({status:this.status,error:this.message??'',errorCode:this.errorCode??'',code:this.room?.code??null,participantId:this.identity?.participantId??null,isHost:this.identity?.isHost??false,epoch:this.room?.epoch??0,barrier:this.room?.barrier??0,media:this.room?.media??null,state:this.room?.state??null,peers:this.room?.peers??[],clockOffset:this.offset});
+    return structuredClone({status:this.status,error:this.message??'',errorCode:this.errorCode??'',code:this.room?.code??null,participantId:this.identity?.participantId??null,isHost:this.identity?.isHost??false,epoch:this.room?.epoch??0,barrier:this.room?.barrier??0,media:this.room?.media??null,state:this.room?.state??null,peers:this.room?.peers??[],lastControl:this.room?.lastControl??null,clockOffset:this.offset});
   }
   changed() { this.emit('change',this.snapshot()); }
   connect({endpoint,name,code} = {}) {
@@ -95,7 +95,7 @@ export class WatchSession extends EventEmitter {
     if(value.type==='closed') { this.dispose(); this.identity=null; this.status='closed'; this.message='Комната закрыта'; this.errorCode='closed'; this.changed(); return; }
     if(value.type==='error') {
       this.errorCode=['bad_message','not_found','full','forbidden','stale','not_ready','rate_limited','capacity','mismatch'].includes(value.code)?value.code:'error';
-      this.message=({not_found:'Комната не найдена. Создайте новую.',full:'В комнате уже два участника',forbidden:'Действие недоступно',mismatch:'Длительности видео не совпадают',not_ready:'Ожидаем готовности обоих участников',stale:'Состояние обновилось. Повторите действие.',rate_limited:'Слишком много команд'})[value.code]??'Сервер отклонил действие';
+      this.message=({not_found:'Комната не найдена. Создайте новую.',full:'Комната заполнена',forbidden:'Действие недоступно',mismatch:'Длительности видео не совпадают',not_ready:'Ожидаем готовности обоих участников',stale:'Состояние обновилось. Повторите действие.',rate_limited:'Слишком много команд'})[value.code]??'Сервер отклонил действие';
       if(['not_found','full','forbidden','capacity','bad_message'].includes(value.code) && this.status!=='connected') this.terminal(this.message, this.errorCode);
       else this.changed();
       return;
@@ -128,7 +128,12 @@ export class WatchSession extends EventEmitter {
   requireRoom() { if(this.status!=='connected'||!this.room) throw Error('Нет связи с комнатой'); }
   // v2: null removes the media from the room («Смотреть одному»).
   share(value) { this.requireRoom(); if(!this.identity.isHost) throw Error('Выбор видео доступен создателю'); this.send({v:1,type:'media',descriptor:value===null?null:wire.descriptor(value)}); }
-  control(value) { this.requireRoom(); this.send({v:1,type:'control',epoch:this.room.epoch,revision:this.room.state.revision,...wire.control(value)}); }
+  // `revision` is the last state the player had shown: a play sent before it saw a peer's pause undoes that pause.
+  control(value) {
+    this.requireRoom();
+    const seen = Number.isSafeInteger(value?.revision) && value.revision >= 0 && value.revision <= this.room.state.revision ? value.revision : this.room.state.revision;
+    this.send({v:1,type:'control',epoch:this.room.epoch,revision:seen,...wire.control(value)});
+  }
   ready(value) { this.requireRoom(); const r=wire.ready(value); if(r.epoch!==this.room.epoch||r.barrier!==this.room.barrier) return; this.send({v:1,type:'ready',...r}); }
   leave() { try { this.send({v:1,type:'leave'}); } catch {} this.dispose(); this.room=null; this.identity=null; this.status='idle'; this.message=''; this.errorCode=''; this.changed(); }
   close() { this.requireRoom(); if(!this.identity.isHost) throw Error('Только создатель может закрыть комнату'); this.send({v:1,type:'close'}); this.dispose(); this.identity=null; this.status='closed'; this.changed(); }

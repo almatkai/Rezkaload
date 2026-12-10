@@ -77,11 +77,7 @@ struct ContentView: View {
                 } label: { Image(systemName: "folder") }
                     .help("Открыть видео с компьютера… (⌘O)")
                     .accessibilityLabel("Открыть видео с компьютера")
-                Button {
-                    openWindow(id: "player")
-                    watch.showsSheet = true
-                    NSApp.activate()
-                } label: { Image(systemName: "person.2") }
+                Button { watch.showsMainSheet = true } label: { Image(systemName: "person.2") }
                     .help("Смотреть вместе… (⇧⌘W)").accessibilityLabel("Смотреть вместе")
                 Button { openSettings() } label: { Image(systemName: "gearshape") }
                     .help("Настройки загрузок").accessibilityLabel("Настройки загрузок")
@@ -127,6 +123,8 @@ struct ContentView: View {
         .alert(downloadVM.alertTitle, isPresented: $downloadVM.showAlert) {
             Button("OK", role: .cancel) {}
         } message: { Text(downloadVM.alertMessage) }
+        .sheet(isPresented: $watch.showsMainSheet) { WatchTogetherView(watch: watch) }
+        .environmentObject(watch)
         .sheet(isPresented: $showEpisodes) {
             EpisodeBatchSheet(episodes: media.episodes, voices: media.allVoiceTitles,
                               heights: media.source?.qualities.map(\.height) ?? [],
@@ -296,7 +294,7 @@ struct ContentView: View {
                         .disabled(media.streamItem == nil)
                         .help("Смотреть в плеере приложения без скачивания на диск")
                     Button {
-                        guard watch.partnerName != nil else { openWindow(id: "player"); watch.showsSheet = true; return }
+                        guard watch.partnerName != nil else { watch.showsMainSheet = true; return }
                         watchStream(together: true)
                     } label: { Label("Смотреть вместе", systemImage: "person.2") }
                         .disabled(media.streamItem == nil)

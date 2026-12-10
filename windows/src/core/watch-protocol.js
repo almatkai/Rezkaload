@@ -106,15 +106,19 @@ export function ready(value) {
   if (value.duration != null) out.duration = finite(value.duration,.001,604800);
   return out;
 }
+export const MAX_PEERS = 8;
 export function snapshot(value) {
   if (!value || value.v !== 1 || !['snapshot','welcome'].includes(value.type)) fail();
   const s = value.state;
   if (!s || typeof s.paused !== 'boolean') fail();
   const state = {revision:integer(s.revision),paused:s.paused,position:finite(s.position),rate:finite(s.rate,.5,2),at:finite(s.at,0,Number.MAX_SAFE_INTEGER),reason:boundedText(s.reason,40)};
-  if (!Array.isArray(value.peers) || value.peers.length > 2) fail();
+  if (!Array.isArray(value.peers) || value.peers.length > MAX_PEERS) fail();
   const peers = value.peers.map(p => {
     for (const key of ['isHost','connected','ready','buffering']) if (typeof p[key] !== 'boolean') fail();
     return {id:boundedText(p.id,128),name:boundedText(p.name,80),isHost:p.isHost,connected:p.connected,ready:p.ready,buffering:p.buffering,...(p.duration == null ? {} : {duration:finite(p.duration,.001)})};
   });
-  return {code:roomCode(value.code),serverTime:finite(value.serverTime,0,Number.MAX_SAFE_INTEGER),epoch:integer(value.epoch),barrier:integer(value.barrier),media:value.media == null?null:descriptor(value.media),state,peers};
+  // The last accepted control: its sender skips intermediate states until it sees it (last action wins).
+  const c = value.lastControl;
+  const lastControl = c == null ? null : {by:boundedText(c.by,128),action:['play','pause','seek','rate'].includes(c.action)?c.action:fail(),revision:integer(c.revision)};
+  return {code:roomCode(value.code),serverTime:finite(value.serverTime,0,Number.MAX_SAFE_INTEGER),epoch:integer(value.epoch),barrier:integer(value.barrier),media:value.media == null?null:descriptor(value.media),state,peers,lastControl};
 }

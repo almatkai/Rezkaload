@@ -10,6 +10,8 @@ final class WatchTogetherController: ObservableObject {
     @Published var server: String
     @Published var name: String
     @Published var showsSheet = false
+    /// The same room panel in the main window, so it never needs an empty player window.
+    @Published var showsMainSheet = false
     @Published private(set) var partnerName: String?
     private var startupTask: Task<Void, Never>?
     @Published private(set) var code: String?
@@ -78,6 +80,14 @@ final class WatchTogetherController: ObservableObject {
     private var startedRevision: Int?
     private var lastSample = 0.0
     private var playAfterRate: Double?
+    /// The control this client sent and has not yet seen acknowledged: until then, other
+    /// participants' intermediate states are skipped, so the last action wins without flicker.
+    private var pendingControl: (action: String, revision: Int, at: Double)?
+    /// A revision that continues playback already running here (no pause before its start).
+    private var continuingRevision: Int?
+    private var pendingCatalogResolving = false
+    static let maximumPeers = 8
+    static let pendingControlTimeoutMS = 1_500.0
     private var localPanel: NSOpenPanel?
     private var sleepObservation: AnyCancellable?
     // A stable local Unix clock based on monotonic elapsed, unaffected by NTP adjustments.
@@ -139,11 +149,16 @@ final class WatchTogetherController: ObservableObject {
     }
     var commonDuration: Double { peers.compactMap(\.duration).filter { $0.isFinite && $0 > 0 }.min() ?? player.duration ?? 0 }
 
+    private var others: [WatchPeer] { peers.filter { $0.id != participantID } }
     var partnerStatus: String {
         guard let partnerName else { return "Собеседник ещё не подключился" }
-        guard let peer = peers.first(where: { $0.id != participantID }) else { return "\(partnerName) не в сети" }
-        return peer.connected ? (media != nil && !peer.ready ? "Ждём \(partnerName)" : "Вместе с \(partnerName)") : "\(partnerName) не в сети"
+        let online = others.filter(\.connected)
+        guard !online.isEmpty else { return "\(partnerName) не в сети" }
+        if media != nil, let waiting = online.first(where: { !$0.ready }) { return "Ждём \(waiting.name)" }
+        let offline = others.filter { !$0.connected }.map(\.name)
+        return "Вместе с \(online.map(\.name).joined(separator: ", "))" + (offline.isEmpty ? "" : " · не в сети: \(offline.joined(separator: ", "))")
     }
+    var hostsRoom: Bool { roomHost != nil || startingHost || (isActive && isHost) }
     var currentIsShared: Bool { media != nil && player.watchManaged }
     func watchAlone() {
         guard connected, media != nil else { return }
@@ -285,7 +300,7 @@ final class WatchTogetherController: ObservableObject {
         switch message.type {
         case "welcome", "snapshot":
             guard let nextEpoch = message.epoch, nextEpoch >= 0, let nextBarrier = message.barrier, nextBarrier >= 0,
-                  let state = message.state, state.isValid, let peers = message.peers, peers.count <= 2,
+                  let state = message.state, state.isValid, let peers = message.peers, peers.count <= Self.maximumPeers,
                   let room = message.code else { throw WatchFailure("Некорректное состояние комнаты.") }
             let normalizedRoom = try WatchProtocol.roomCode(room)
             try message.media?.validate()
@@ -301,12 +316,23 @@ final class WatchTogetherController: ObservableObject {
                 startPing()
             }
             guard nextEpoch >= epoch else { return }
+            // Last action wins: while our own control is in flight, skip other participants'
+            // intermediate states (e.g. a pause that crossed our play) instead of applying them.
+            if let pending = pendingControl, nextEpoch == epoch, message.type == "snapshot" {
+                if let ack = message.lastControl, ack.by == participantID, ack.action == pending.action, ack.revision >= pending.revision {
+                    pendingControl = nil
+                } else if now - pending.at < Self.pendingControlTimeoutMS {
+                    WatchLog.shared.write("skip", ["revision": state.revision, "reason": state.reason, "pending": pending.action])
+                    self.peers = peers; return
+                } else { pendingControl = nil }
+            }
             if nextEpoch == epoch, let timeline, state.revision < timeline.revision { return }
             if nextEpoch == epoch, nextBarrier < barrier || message.media != media { throw WatchFailure("Нарушен порядок обновления видео.") }
             let newMedia = nextEpoch != epoch
             let newBarrier = newMedia || nextBarrier != barrier
             let newRevision = newMedia || state.revision != timeline?.revision
             if newMedia {
+                pendingControl = nil
                 playerGeneration = UUID()
                 player.player.tagRemote(generation: playerGeneration, revision: state.revision)
                 sourceTask?.cancel(); sourceTask = nil
@@ -318,14 +344,20 @@ final class WatchTogetherController: ObservableObject {
                 if let descriptor = message.media {
                     if isHost, descriptor == pendingCatalogMedia, let item = pendingCatalogItem, item === player.player.currentItem {
                         acceptedItem = item; pendingCatalogItem = nil; pendingCatalogMedia = nil
+                    } else if isHost, descriptor == pendingCatalogMedia, pendingCatalogResolving, player.isRefreshingSource {
+                        // The player is resolving this same card itself (history item); tick() accepts it.
+                        pendingCatalogMedia = nil
                     } else { load(descriptor) }
+                    pendingCatalogResolving = false
                 }
             }
             self.peers = peers; timeline = state
             player.player.tagRemote(generation: playerGeneration, revision: state.revision)
             if newMedia { player.setWatchManaged(message.media != nil) }
-            if let partner = peers.first(where: { $0.id != participantID }) {
-                partnerName = partner.name; defaults.set(partner.name, forKey: "watch.partner")
+            let names = peers.filter { $0.id != participantID }.map(\.name)
+            if !names.isEmpty {
+                let joined = names.joined(separator: ", ")
+                partnerName = joined; defaults.set(joined, forKey: "watch.partner")
             }
             if newBarrier || newRevision {
                 WatchLog.shared.write("state", ["revision": state.revision, "barrier": nextBarrier, "paused": state.paused, "reason": state.reason,
@@ -337,11 +369,17 @@ final class WatchTogetherController: ObservableObject {
                 readiness = WatchReadiness(); stallStartedAt = nil
                 cancelApply(); if player.watchManaged { player.player.remotePause() }
             } else if newRevision { cancelApply() }
-            let partner = peers.first { $0.id != participantID }
-            status = peers.count < 2 || partner == nil ? "Ожидаем второго участника"
+            // Playback already running here continues into a new running revision (a crossed
+            // pause that was undone, a rate change) instead of pausing until its start instant.
+            if newRevision, !newBarrier, !state.paused, player.watchManaged, player.player.rate > 0 { continuingRevision = state.revision }
+            else if newRevision || newBarrier { continuingRevision = nil }
+            let online = peers.filter { $0.id != participantID && $0.connected }
+            let loading = online.first { $0.buffering }
+            let syncing = online.first { !$0.ready }
+            status = online.isEmpty ? "Ожидаем участников"
                 : !state.paused ? "Смотрим вместе"
-                : partner!.buffering ? "Ждём \(partner!.name): загрузка видео"
-                : !partner!.ready && ["waiting", "buffering", "seek", "joined"].contains(state.reason) ? "Ждём \(partner!.name): синхронизация"
+                : loading != nil ? "Ждём \(loading!.name): загрузка видео"
+                : syncing != nil && ["waiting", "buffering", "seek", "joined", "disconnect"].contains(state.reason) ? "Ждём \(syncing!.name): синхронизация"
                 : "Общая пауза"
             if let rate = playAfterRate, abs(state.rate - rate) < 0.001 {
                 playAfterRate = nil
@@ -360,6 +398,7 @@ final class WatchTogetherController: ObservableObject {
             finish(message: "Комната закрыта. Можно создать новую.")
         case "error":
             let code = message.code ?? "bad_message"
+            if ["stale", "not_ready", "bad_message"].contains(code) { pendingControl = nil }
             if ["not_found", "forbidden", "full", "capacity", "bad_message"].contains(code) {
                 finish(message: code == "not_found" ? "Комната не найдена. Создайте новую." : "Подключение отклонено (\(code)).")
             } else if code != "stale" {
@@ -490,12 +529,21 @@ final class WatchTogetherController: ObservableObject {
             }
         }
         reportReady(ready, buffering: buffering, duration: duration, reason: ready ? "ok" : (stalledLocally ? "stall" : "buffer-ahead"), ahead: bufferedAhead(item))
-        guard ready, peers.count == 2, peers.allSatisfy({ $0.connected && $0.ready && !$0.buffering }) else { av.remotePause(); return }
+        let online = peers.filter(\.connected)
+        guard ready, online.count >= 2, online.allSatisfy({ $0.ready && !$0.buffering }) else { av.remotePause(); return }
         guard !applyingRemote else { return }
+        // Our own pause/seek is in flight: hold still until the room acknowledges it.
+        if let pending = pendingControl {
+            if now - pending.at >= Self.pendingControlTimeoutMS { pendingControl = nil }
+            else if ["pause", "seek"].contains(pending.action) { av.remotePause(); return }
+        }
         guard timeline.paused || clock.hasSample else {
             av.remotePause(); status = "Синхронизация часов…"; return
         }
-        if !timeline.paused, time < timeline.at { scheduleStart(at: timeline.at); return }
+        if !timeline.paused, time < timeline.at {
+            if continuingRevision == timeline.revision, av.rate > 0 { return }
+            scheduleStart(at: timeline.at); return
+        }
         if timeline.paused { av.remotePause() }
         // Smooth currentTime jitter; a fresh start/seek restarts the estimate.
         let target = timeline.position(at: time)
@@ -503,6 +551,11 @@ final class WatchTogetherController: ObservableObject {
         let playing = shouldRun && av.rate > 0
         if playing, let previous = syncError, abs(raw - previous) < 0.5 { syncError = previous * 0.6 + raw * 0.4 } else { syncError = raw }
         let correction = timeline.correction(localPosition: target - syncError!, serverTime: time, correcting: correcting)
+        // A crossed pause/play or a late start leaves a few hundred ms: jump inside the buffer
+        // rather than spending seconds on a rate correction.
+        if shouldRun, playing, abs(syncError!) > Self.localSeekThreshold, case .rate = correction, inBuffer(item, target) {
+            localSeek(to: target, error: raw); return
+        }
         if case .seek(let goal) = correction {
             if shouldRun, inBuffer(item, goal) { localSeek(to: goal, error: raw) }
             else {
@@ -526,6 +579,7 @@ final class WatchTogetherController: ObservableObject {
         }
     }
 
+    static let localSeekThreshold = 0.3
     private func loadedRanges(_ item: AVPlayerItem) -> [ClosedRange<Double>] {
         item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
             let range = value.timeRangeValue
@@ -635,7 +689,10 @@ final class WatchTogetherController: ObservableObject {
             else { playAfterRate = rate; control("rate", value: rate) }
             return
         }
-        let intendsToPlay = !timeline.paused || ["waiting", "buffering"].contains(timeline.reason)
+        // A toggle follows our own in-flight intent first, so a quick double press undoes itself.
+        if let pending = pendingControl, now - pending.at >= Self.pendingControlTimeoutMS { pendingControl = nil }
+        let intendsToPlay = pendingControl.flatMap { ["play", "pause"].contains($0.action) ? $0.action == "play" : nil }
+            ?? (!timeline.paused || ["waiting", "buffering"].contains(timeline.reason))
         let action = action == "toggle" ? (intendsToPlay ? "pause" : "play") : action
         guard ["play", "pause", "seek", "rate"].contains(action) else { return }
         guard action == "pause" || canControl else { player.player.remotePause(); return }
@@ -648,6 +705,8 @@ final class WatchTogetherController: ObservableObject {
             fields["rate"] = min(2, max(0.5, value))
         }
         if action == "pause" || action == "seek" { playAfterRate = nil; player.player.remotePause() }
+        pendingControl = (action, timeline.revision, now)
+        WatchLog.shared.write("control", ["action": action, "revision": timeline.revision])
         send(fields)
     }
 
@@ -695,11 +754,15 @@ final class WatchTogetherController: ObservableObject {
                 if descriptor.kind == "catalog" {
                     // A partial download has a different time origin; resolve the full
                     // catalog stream on the host too before joining the common timeline.
-                    self.pendingCatalogItem = self.player.localVideoURL != nil && (self.player.watchSpec?.startTime ?? 0) > 0 ? nil : sharedItem
+                    let partial = self.player.localVideoURL != nil && (self.player.watchSpec?.startTime ?? 0) > 0
+                    self.pendingCatalogItem = partial ? nil : sharedItem
+                    self.pendingCatalogResolving = !partial && sharedItem == nil && self.player.isRefreshingSource
                     self.pendingCatalogMedia = descriptor
                 }
+                let start = self.player.watchStartPosition
                 self.player.setWatchManaged(true)
-                self.send(["type": "media", "descriptor": json])
+                WatchLog.shared.write("share", ["kind": descriptor.kind, "position": start])
+                self.send(["type": "media", "descriptor": json, "position": start])
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
@@ -870,7 +933,8 @@ final class WatchTogetherController: ObservableObject {
         connected = false; isActive = false; isHost = false
         code = nil; participantID = nil; resumeToken = nil; peers = []; media = nil; timeline = nil
         acceptedItem = nil; pendingLocalURL = nil; matchedLocalURL = nil
-        pendingCatalogItem = nil; pendingCatalogMedia = nil; playAfterRate = nil
+        pendingCatalogItem = nil; pendingCatalogMedia = nil; playAfterRate = nil; pendingCatalogResolving = false
+        pendingControl = nil; continuingRevision = nil
         epoch = -1; barrier = -1; alignedBarrier = -1; lastReadiness = nil; lastEndRevision = nil; clock = WatchClock()
         syncError = nil; correcting = false; localSeekUntil = nil; handledStall = nil; stalledLocally = false; startedRevision = nil
         status = message ?? "Вы вышли из комнаты"

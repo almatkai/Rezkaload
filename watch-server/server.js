@@ -60,7 +60,8 @@ function validMessage(message) {
       && typeof message.resumeToken === 'string' && /^[A-Za-z0-9_-]{43}$/u.test(message.resumeToken);
     case 'ping': return keys('t0') && number(message.t0) && message.t0 >= 0;
     // v2: a null descriptor removes the media from the room ("watch alone").
-    case 'media': return keys('descriptor') && (message.descriptor === null || validateDescriptor(message.descriptor));
+    case 'media': return keys('descriptor', 'position') && (message.descriptor === null || validateDescriptor(message.descriptor))
+      && (message.position === undefined || number(message.position) && message.position >= 0 && message.position <= 604800);
     case 'ready': return keys('epoch', 'barrier', 'ready', 'buffering', 'duration') && integer(message.epoch) && integer(message.barrier)
       && typeof message.ready === 'boolean' && typeof message.buffering === 'boolean'
       && (message.duration === undefined || duration(message.duration));
@@ -99,6 +100,9 @@ export function createWatchServer(options = {}) {
     playingSnapshotMs: positive(options.playingSnapshotMs, 1000, 'playingSnapshotMs'),
     pausedSnapshotMs: positive(options.pausedSnapshotMs, 5000, 'pausedSnapshotMs'),
     startDelayMs: positive(options.startDelayMs, 400, 'startDelayMs', true),
+    maxPeers: positive(options.maxPeers, 8, 'maxPeers'),
+    // A play sent before its sender saw a peer's pause cancels that pause within this window.
+    pauseUndoMs: positive(options.pauseUndoMs, 3000, 'pauseUndoMs'),
     shutdownTimeoutMs: positive(options.shutdownTimeoutMs, 1000, 'shutdownTimeoutMs'),
   };
   const allowedOrigins = new Set(options.allowedOrigins ?? []);
@@ -162,7 +166,7 @@ export function createWatchServer(options = {}) {
   }
   function snapshot(room, type = 'snapshot', peer = null) {
     const result = { type, code: room.code, serverTime: now(), epoch: room.epoch, barrier: room.barrier,
-      media: room.media, state: { ...room.state }, peers: room.peers.map(item => ({
+      media: room.media, state: { ...room.state }, lastControl: room.lastControl ?? null, peers: room.peers.map(item => ({
         id: item.id, name: item.name, isHost: item.isHost, connected: item.socket !== null,
         ready: item.ready, buffering: item.buffering, ...(item.duration === undefined ? {} : { duration: item.duration }),
       })) };
@@ -189,9 +193,10 @@ export function createWatchServer(options = {}) {
     room.barrier++;
     for (const peer of room.peers) peer.ready = false;
   }
+  // Everyone connected is ready (at least two viewers); a disconnected reservation does not hold the others back.
   function allReady(room) {
-    return room.media !== null && room.peers.length === 2
-      && room.peers.every(peer => peer.socket?.readyState === WebSocket.OPEN && peer.ready && !peer.buffering)
+    const online = room.peers.filter(peer => peer.socket?.readyState === WebSocket.OPEN);
+    return room.media !== null && online.length >= 2 && online.every(peer => peer.ready && !peer.buffering)
       && !durationsMismatch(room);
   }
   function durationsMismatch(room) {
@@ -199,7 +204,7 @@ export function createWatchServer(options = {}) {
       return room.peers.some(peer => !duration(peer.duration) || Math.abs(peer.duration - room.media.duration) > 0.5);
     }
     const values = room.peers.map(peer => peer.duration).filter(duration);
-    return values.length === 2 && Math.abs(values[0] - values[1]) > 2;
+    return values.length > 1 && Math.max(...values) - Math.min(...values) > 2;
   }
   function continueIfReady(room) {
     if (room.desiredPlaying && allReady(room)) update(room, { paused: false, at: now() + config.startDelayMs, reason: 'play' });
@@ -263,7 +268,9 @@ export function createWatchServer(options = {}) {
     const room = rooms.get(normalizeCode(message.code));
     if (!room || expireRoom(room, now())) { error(connection.socket, 'not_found'); return; }
     if (message.type === 'join') {
-      if (room.peers.length >= 2) {
+      // A returning viewer (same name, disconnected) replaces their own old reservation.
+      room.peers = room.peers.filter(item => item.isHost || item.socket || item.name !== message.name.trim());
+      if (room.peers.length >= config.maxPeers) {
         // v2: a returning guest with the right code replaces its own disconnected reservation
         // (the old participantId/resumeToken become invalid). A connected guest still means full.
         const stale = room.peers.find(item => !item.isHost && !item.socket);
@@ -298,10 +305,9 @@ export function createWatchServer(options = {}) {
     // Omission means "no new measurement", not permission to forget a known mismatch.
     if (message.duration !== undefined) peer.duration = message.duration;
     peer.ready = message.ready && !message.buffering;
-    const other = room.peers.find(item => item !== peer);
     const mismatch = peer.ready && (room.media.kind === 'local'
       ? !duration(peer.duration) || Math.abs(peer.duration - room.media.duration) > 0.5
-      : duration(peer.duration) && duration(other?.duration) && Math.abs(peer.duration - other.duration) > 2);
+      : duration(peer.duration) && room.peers.some(other => other !== peer && duration(other.duration) && Math.abs(peer.duration - other.duration) > 2));
     if (mismatch) { peer.ready = false; error(socket, 'mismatch'); }
     if (!allReady(room) && !room.state.paused) {
       room.desiredPlaying = true;
@@ -312,27 +318,42 @@ export function createWatchServer(options = {}) {
     broadcast(room);
   }
   function control(connection, message) {
-    const { room, socket } = connection;
+    const { room, socket, peer } = connection;
     if (message.epoch !== room.epoch) {
       send(socket, snapshot(room)); error(socket, 'stale'); return;
     }
     if (!room.media) { error(socket, 'not_ready'); return; }
+    // `revision` is the last state the sender had seen. Controls are last-writer-wins; every
+    // snapshot echoes the last control so its sender can skip intermediate states.
+    const seen = message.revision;
+    room.lastControl = { by: peer.id, action: message.action, revision: seen };
     switch (message.action) {
       case 'pause':
+        if (!room.state.paused) room.pauseUndo = { revision: room.state.revision + 1, by: peer.id, running: { ...room.state }, at: now() };
+        if (room.state.paused && !room.desiredPlaying) break;
         room.desiredPlaying = false;
         update(room, { paused: true, reason: 'pause' });
         break;
-      case 'play':
-        if (!allReady(room)) {
-          const changed = !room.desiredPlaying || !room.state.paused || room.state.reason !== 'waiting';
+      case 'play': {
+        const undo = room.pauseUndo;
+        if (undo && undo.revision === room.state.revision && seen < undo.revision && undo.by !== peer.id
+          && now() - undo.at <= config.pauseUndoMs && allReady(room)) {
+          // Pause and play crossed on the wire: the play wins and the pause never happened.
           room.desiredPlaying = true;
-          if (!changed) return;
-          update(room, { paused: true, reason: 'waiting' });
+          const running = undo.running;
+          const position = Math.min(commonDuration(room), running.position + Math.max(0, now() - running.at) / 1000 * running.rate);
+          update(room, { paused: false, position, rate: running.rate, at: now(), reason: 'play' });
+        } else if (!room.state.paused) {
+          room.desiredPlaying = true;
+        } else if (!allReady(room)) {
+          room.desiredPlaying = true;
+          if (room.state.reason !== 'waiting') update(room, { paused: true, reason: 'waiting' });
         } else {
           room.desiredPlaying = true;
           update(room, { paused: false, at: now() + config.startDelayMs, reason: 'play' });
         }
         break;
+      }
       case 'seek':
         if (message.position > commonDuration(room)) { error(socket, 'bad_message'); return; }
         room.desiredPlaying ||= !room.state.paused;
@@ -343,6 +364,7 @@ export function createWatchServer(options = {}) {
         update(room, { rate: message.rate, at: now() + (room.state.paused ? 0 : config.startDelayMs), reason: 'rate' });
         break;
     }
+    // Always broadcast, even without a state change: it carries the sender's acknowledgement.
     broadcast(room);
   }
   function receive(connection, data, isBinary) {
@@ -373,8 +395,10 @@ export function createWatchServer(options = {}) {
         room.epoch++;
         barrier(room);
         room.desiredPlaying = false;
+        room.pauseUndo = null;
         for (const item of room.peers) { item.buffering = false; item.duration = undefined; }
-        update(room, { paused: true, position: 0, rate: 1, reason: 'media' });
+        // The host shares where it is (or its bookmark), so the room does not restart from 00:00.
+        update(room, { paused: true, position: room.media ? Math.min(message.position ?? 0, room.media.kind === 'local' ? room.media.duration : Infinity) : 0, rate: 1, reason: 'media' });
         broadcast(room);
         break;
       case 'ready': ready(connection, message); break;
@@ -386,7 +410,7 @@ export function createWatchServer(options = {}) {
         if (peer.isHost) { closeRoom(room, 'host_left'); return; }
         connection.room = null; connection.peer = null; peer.socket = null;
         room.peers = room.peers.filter(item => item !== peer);
-        room.desiredPlaying = false;
+        room.desiredPlaying ||= !room.state.paused;
         barrier(room);
         update(room, { paused: true, reason: 'disconnect' });
         send(socket, { type: 'closed', reason: 'left' });
@@ -430,7 +454,8 @@ export function createWatchServer(options = {}) {
       peer.ready = false;
       peer.buffering = false;
       peer.expiresAt = now() + config.reservationMs;
-      room.desiredPlaying = false;
+      // The others resume by themselves once every remaining viewer is ready again.
+      room.desiredPlaying ||= !room.state.paused;
       barrier(room);
       update(room, { paused: true, reason: 'disconnect' });
       if (!closing) broadcast(room);
