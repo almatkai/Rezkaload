@@ -1208,7 +1208,9 @@ function installIPC() {
     await queue.shutdown();
     await persistPrefs();
     quitting = true;
-    autoUpdater.quitAndInstall(false, true);
+    // Silent install: an update must replace the installed copy and restart, not open the
+    // NSIS wizard (language, install directory, shortcuts) like a first-time setup.
+    autoUpdater.quitAndInstall(true, true);
   });
 }
 async function start() {
