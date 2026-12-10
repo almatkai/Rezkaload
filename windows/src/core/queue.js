@@ -718,13 +718,19 @@ export class DownloadQueue extends EventEmitter {
                         item.speed,
                     )
                   : null;
-              // Downloader fsyncs the partial before this atomic checkpoint.
-              await this.save();
+              // The downloader flushes the partial before handing over a durable checkpoint.
+              // Rewriting the queue file (write + flush + rename) for every 2-second segment is
+              // pure overhead on Windows, so persist it a few times a minute.
+              const now = performance.now();
               if (
-                !this.lastUsageCheck ||
-                performance.now() - this.lastUsageCheck >= 1000
+                !this.lastProgressSave ||
+                now - this.lastProgressSave >= 2500
               ) {
-                this.lastUsageCheck = performance.now();
+                this.lastProgressSave = now;
+                await this.save();
+              }
+              if (!this.lastUsageCheck || now - this.lastUsageCheck >= 10000) {
+                this.lastUsageCheck = now;
                 await this.refreshUsage();
               }
               this.changed();

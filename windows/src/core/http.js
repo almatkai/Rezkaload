@@ -64,6 +64,7 @@ export class HTTPClient {
       timeout = this.documentTimeout,
       limit = this.documentLimit,
       destination,
+      durable = true,
     } = {},
   ) {
     url = webURL(url);
@@ -162,7 +163,7 @@ export class HTTPClient {
           expected !== bytes)
       )
         throw new CoreError("Файл получен не полностью.");
-      if (handle) await handle.sync();
+      if (handle && durable) await handle.sync();
       checkAbort(combined);
       const data = handle ? undefined : Buffer.concat(chunks, bytes);
       return { data, text: data?.toString("utf8"), url: finalURL, bytes };
@@ -189,6 +190,9 @@ export class HTTPClient {
           signal,
           timeout: this.segmentTimeout,
           limit: this.segmentLimit,
+          // Scratch segments are re-downloadable and are read back at once. Flushing each
+          // one costs milliseconds on NTFS and used to throttle the whole download.
+          durable: false,
         });
       } catch (error) {
         await rm(destination, { force: true });
