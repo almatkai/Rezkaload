@@ -31,7 +31,7 @@ let config,
   watchState = { status: "idle" },
   statusTimer = null,
   idleTimer = null;
-const IDLE_MS = 2500;
+const IDLE_MS = 3000;
 function error(e) {
   $("error").textContent = e ? humanMessage(e) : "";
   $("error").hidden = !$("error").textContent;
@@ -257,11 +257,17 @@ function setLabel(id, label, hint = label) {
   $(id).setAttribute("aria-label", label);
   $(id).title = hint;
 }
-function renderPlaying(show = true) {
+// Playback state never reveals a hidden panel by itself (sync corrections and remote play are not
+// user input); a pause does, because the paused player always shows its controls.
+let shownPlaying = null;
+function renderPlaying() {
   const playing = transport.intendsToPlay;
   $("toggle").classList.toggle("playing", playing);
   setLabel("toggle", playing ? "Пауза" : "Воспроизвести", (playing ? "Пауза" : "Воспроизвести") + " (пробел)");
-  if (show) wake();
+  if (playing === shownPlaying) return;
+  shownPlaying = playing;
+  if (playing) scheduleHide();
+  else wake();
 }
 function renderClock() {
   $("current").textContent = time(seekTarget ?? video.currentTime);
@@ -370,10 +376,13 @@ document.addEventListener("pointerdown", (e) => {
 // Mouse clicks must not leave focus on panel buttons: Space stays play/pause.
 for (const node of document.querySelectorAll("#controls .bar button"))
   node.addEventListener("mousedown", (e) => e.preventDefault());
-// Auto-hide: while playing, the panel and the cursor disappear after 2.5 s without movement.
+// Auto-hide: while playing, the panel and the cursor are removed after 3 s without real input.
+// Chromium sends synthetic pointermove events when the layout under a still cursor changes
+// (the panel disappearing, subtitles moving, fullscreen, the window moving), so a move counts
+// only when the cursor changed position both inside the window and on the screen.
 function shouldStayVisible() {
-  return video.paused || !$("menu").hidden || drag || seekTarget != null ||
-    document.querySelector("dialog[open]") || $("controls").matches(":hover") ||
+  return !transport.intendsToPlay || !$("menu").hidden || drag || seekTarget != null ||
+    document.querySelector("dialog[open]") ||
     $("controls").contains(document.activeElement) && document.activeElement !== document.body && document.activeElement.matches(":focus-visible");
 }
 function setIdle(idle) {
@@ -382,16 +391,27 @@ function setIdle(idle) {
   $("watch-status").classList.toggle("faded", idle);
   renderPosition();
 }
-function wake() {
-  setIdle(false);
+// (Re)starts the 3 s countdown without revealing a hidden panel.
+function scheduleHide() {
   clearTimeout(idleTimer);
   idleTimer = setTimeout(function hide() {
     if (shouldStayVisible()) { idleTimer = setTimeout(hide, IDLE_MS); return; }
     setIdle(true);
   }, IDLE_MS);
 }
-for (const event of ["pointermove", "pointerdown", "wheel", "keydown"]) document.addEventListener(event, wake, { passive: true });
-document.addEventListener("pointerleave", () => { if (!video.paused && !shouldStayVisible()) setIdle(true); });
+function wake() {
+  setIdle(false);
+  scheduleHide();
+}
+let lastPointer = null;
+document.addEventListener("pointermove", (e) => {
+  const last = lastPointer;
+  lastPointer = { x: e.clientX, y: e.clientY, sx: e.screenX, sy: e.screenY };
+  if (last && (last.x === e.clientX && last.y === e.clientY || last.sx === e.screenX && last.sy === e.screenY)) return;
+  wake();
+}, { passive: true });
+for (const event of ["pointerdown", "wheel", "keydown"]) document.addEventListener(event, wake, { passive: true });
+document.documentElement.addEventListener("mouseleave", () => { lastPointer = null; if (!shouldStayVisible()) setIdle(true); });
 window.addEventListener("resize", () => renderPosition());
 $("tracks").onchange = () => selectTrack($("tracks").value);
 $("subtitle-file").onclick = () =>
@@ -522,7 +542,7 @@ api.subscribe((state) => {
     const wasBound = watchState.bound;
     watchState = state.watch;
     transport.update(state.watch);
-    renderPlaying(false);
+    renderPlaying();
     renderWatchMenu(state.watch);
     if (wasBound && !state.watch.bound) showStatus("Совместный просмотр завершён");
     if (transport.roomMode) { resumePending = false; $('resume').hidden = true; }

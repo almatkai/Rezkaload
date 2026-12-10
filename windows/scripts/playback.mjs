@@ -108,7 +108,7 @@ try {
   const controlsShown = () =>
     player.waitForFunction(() => {
       const c = getComputedStyle(document.querySelector("#controls"));
-      return !document.body.classList.contains("idle") && c.visibility === "visible" && Number(c.opacity) > 0.99;
+      return !document.body.classList.contains("idle") && c.display !== "none" && c.visibility === "visible" && Number(c.opacity) > 0.99;
     }, undefined, { timeout: 2_000 });
   // The tiny fixture cannot keep decoding for seconds here, so report "playing" to the idle
   // logic directly; this covers the hide/show cycle and the CSS state, not decoding.
@@ -118,7 +118,7 @@ try {
   for (let round = 0; round < 2; round++) {
     await player.waitForFunction(
       () => document.body.classList.contains("idle") &&
-        getComputedStyle(document.querySelector("#controls")).visibility === "hidden",
+        getComputedStyle(document.querySelector("#controls")).display === "none",
       undefined,
       { timeout: 6_000 },
     );

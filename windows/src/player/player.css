@@ -104,10 +104,7 @@ button:disabled {
   z-index: 2;
 }
 body.idle #controls {
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transition: opacity 0.2s ease, visibility 0s linear 0.2s;
+  display: none;
 }
 .bar {
   display: grid;
