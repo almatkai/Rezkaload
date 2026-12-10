@@ -115,12 +115,12 @@ final class WatchRoomTests: XCTestCase {
         h.control(h.host, "play"); XCTAssertEqual(h.room.state.reason, "waiting")
         h.ready(third, duration: 125); XCTAssertEqual(h.error(third), "mismatch"); XCTAssertTrue(h.room.state.paused)
         h.ready(third, duration: 120.5); XCTAssertFalse(h.room.state.paused)
-        h.time += 2000; h.room.disconnected(third)
-        XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "disconnect")
-        h.ready(h.host); h.ready(h.guest); XCTAssertFalse(h.room.state.paused, "the two remaining viewers continue")
-        // The same person coming back replaces their own reservation.
+        h.time += 2000; let revision = h.room.state.revision; h.room.disconnected(third)
+        XCTAssertFalse(h.room.state.paused, "the others keep watching"); XCTAssertEqual(h.room.state.revision, revision)
+        // The same person coming back replaces their own reservation and catches up without stopping anyone.
         let back = UUID(); h.room.connected(back); h.send(back, "join", ["name": "Third", "code": h.room.code!])
-        XCTAssertEqual(h.peers.count, 3)
+        XCTAssertEqual(h.peers.count, 3); XCTAssertFalse(h.room.state.paused); XCTAssertEqual(h.room.state.revision, revision)
+        XCTAssertEqual(h.peers.last?["catchingUp"] as? Bool, true)
     }
     func testPersistentHostIsReservedBeforeAdmission() {
         var config = WatchRoom.Configuration(); config.persistentCode = "0123456789AB"
@@ -254,8 +254,9 @@ final class WatchRoomTests: XCTestCase {
         h.messages[h.host] = []
         h.send(h.host, "media", ["descriptor": Self.catalog]); h.ready(h.host); h.control(h.host, "play")
         XCTAssertNil(h.error(h.host)); XCTAssertEqual(h.room.state.reason, "waiting")
-        h.ready(h.guest); h.room.disconnected(h.guest); h.ready(h.host); h.control(h.host, "play")
-        XCTAssertNil(h.error(h.host)); XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "waiting")
+        // A viewer who left is not waited for: the one still here can watch.
+        h.room.disconnected(h.guest); h.ready(h.host); h.control(h.host, "play")
+        XCTAssertNil(h.error(h.host)); XCTAssertFalse(h.room.state.paused)
     }
     func testCatalogMismatchPersistsOnOmissionAndBoundsSeek() {
         let h = Harness(); h.pair(); h.send(h.host, "media", ["descriptor": Self.catalog]); h.ready(h.host)
@@ -272,13 +273,24 @@ final class WatchRoomTests: XCTestCase {
         h.ready(h.host, duration: 120.5); h.ready(h.guest, duration: 119.49); XCTAssertEqual(h.error(h.guest), "mismatch")
         h.ready(h.guest, duration: 119.5); h.control(h.host, "play"); XCTAssertFalse(h.room.state.paused)
     }
-    func testDisconnectResumeRequiresNewReadinessAndExplicitPlay() {
-        let h = Harness(); h.prepare(); h.control(h.host, "play"); let barrier = h.room.barrier
-        h.room.disconnected(h.guest); XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.barrier, barrier + 1)
+    func testLeavingAndRejoiningNeverStopTheOthers() {
+        let h = Harness(); h.prepare(); h.control(h.host, "play")
+        let barrier = h.room.barrier, revision = h.room.state.revision
+        h.time += 5000; h.room.disconnected(h.guest)
+        XCTAssertFalse(h.room.state.paused); XCTAssertEqual(h.room.state.revision, revision); XCTAssertEqual(h.room.barrier, barrier)
         XCTAssertFalse(h.peers[1]["connected"] as! Bool)
         let resumed = UUID(); h.resume(resumed, h.joined)
-        XCTAssertEqual(h.room.barrier, barrier + 2); h.ready(h.host); h.ready(resumed); XCTAssertTrue(h.room.state.paused)
-        h.control(resumed, "play"); XCTAssertFalse(h.room.state.paused)
+        XCTAssertFalse(h.room.state.paused, "the rejoining viewer catches up to the running room")
+        XCTAssertEqual(h.room.state.revision, revision); XCTAssertEqual(h.peers[1]["catchingUp"] as? Bool, true)
+        h.ready(resumed, ready: false, buffering: true)
+        XCTAssertFalse(h.room.state.paused, "a catching-up viewer's loading never stalls the room")
+        h.ready(resumed); XCTAssertEqual(h.peers[1]["catchingUp"] as? Bool, false); XCTAssertFalse(h.room.state.paused)
+        // Closing the player (ready → not ready) is a dropout, not a stall: the others continue.
+        h.ready(resumed, ready: false); XCTAssertFalse(h.room.state.paused); XCTAssertEqual(h.peers[1]["catchingUp"] as? Bool, true)
+        // A dropped-out viewer does not block a later start either.
+        h.control(h.host, "pause"); h.control(h.host, "play"); XCTAssertFalse(h.room.state.paused)
+        // A real stall of a viewer the room waits for still pauses everyone.
+        h.ready(h.host, ready: false, buffering: true); XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "buffering")
     }
     func testHostRightsNeverTransferAndTokensAreChecked() {
         let h = Harness(); h.pair(); h.room.disconnected(h.host)

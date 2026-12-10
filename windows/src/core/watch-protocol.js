@@ -115,7 +115,7 @@ export function snapshot(value) {
   if (!Array.isArray(value.peers) || value.peers.length > MAX_PEERS) fail();
   const peers = value.peers.map(p => {
     for (const key of ['isHost','connected','ready','buffering']) if (typeof p[key] !== 'boolean') fail();
-    return {id:boundedText(p.id,128),name:boundedText(p.name,80),isHost:p.isHost,connected:p.connected,ready:p.ready,buffering:p.buffering,...(p.duration == null ? {} : {duration:finite(p.duration,.001)})};
+    return {id:boundedText(p.id,128),name:boundedText(p.name,80),isHost:p.isHost,connected:p.connected,ready:p.ready,buffering:p.buffering,catchingUp:p.catchingUp===true,...(p.duration == null ? {} : {duration:finite(p.duration,.001)})};
   });
   // The last accepted control: its sender skips intermediate states until it sees it (last action wins).
   const c = value.lastControl;

@@ -200,6 +200,8 @@ struct WatchPeer: Codable, Equatable, Sendable {
     let ready: Bool
     let buffering: Bool
     var duration: Double?
+    /// Joining, rejoining or stepped away: the room does not wait for this viewer.
+    var catchingUp: Bool?
 }
 
 /// Lowest-RTT sample from a bounded window avoids queueing-delay bias.
@@ -252,6 +254,9 @@ final class RoomAwarePlayer: AVPlayer {
     /// With automaticallyWaitsToMinimizeStalling off, a stall drops `rate` to 0 — that is not a user pause.
     private(set) var stalledAt: TimeInterval?
     private var remoteSeeking = false
+    /// Uptime of the last start/seek/rate the room applied. AVFoundation posts time jumps around
+    /// those itself, so a jump right after one is never mistaken for the viewer's own seek.
+    private var lastRemoteAt = 0.0
     private var expectedRate: Float = 0
     private var referencePosition = 0.0
     private var referenceUptime = ProcessInfo.processInfo.systemUptime
@@ -262,6 +267,10 @@ final class RoomAwarePlayer: AVPlayer {
         referencePosition = position ?? currentTime().seconds
         referenceUptime = ProcessInfo.processInfo.systemUptime
     }
+    /// Re-anchor on the observed playhead while room playback runs normally, so a slow start or
+    /// a short freeze never accumulates into a phantom "jump".
+    func reanchor() { guard !remoteSeeking, !applyingSuper else { return }; anchor() }
+    private func markRemote() { lastRemoteAt = ProcessInfo.processInfo.systemUptime }
     private func configureFallback() {
         if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
         if let stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
@@ -277,7 +286,11 @@ final class RoomAwarePlayer: AVPlayer {
             guard let self, let item = note.object as? AVPlayerItem, item === self.currentItem,
                   !self.applyingSuper, !self.remoteSeeking, self.roomControl != nil else { return }
             let position = self.currentTime().seconds
-            guard position.isFinite, abs(position - self.expectedPosition) > 0.005 else { return }
+            // Only a real skip is the viewer's: at least a second away from where playback should be,
+            // not right after a room operation, not during a stall. Small jumps are AVFoundation's
+            // own (rate/time-base changes, seek completion) and must never become a room seek.
+            guard position.isFinite, abs(position - self.expectedPosition) > 1,
+                  ProcessInfo.processInfo.systemUptime - self.lastRemoteAt > 1.5, self.stalledAt == nil else { self.anchor(); return }
             let authoritative = self.expectedPosition
             self.interception?("fallback.timeJumped")
             _ = self.scrub(to: CMTime(seconds: position, preferredTimescale: 600))
@@ -315,29 +328,37 @@ final class RoomAwarePlayer: AVPlayer {
     }
     func remotePause() { anchor(); expectedRate = 0; applyingSuper = true; defer { applyingSuper = false }; super.pause() }
     func remoteRate(_ value: Float) {
-        anchor(); expectedRate = value; stalledAt = nil
+        anchor(); expectedRate = value; stalledAt = nil; markRemote()
         applyingSuper = true; defer { applyingSuper = false }; super.rate = value
     }
     /// Frame-accurate shared start: playback begins at `hostTime` on the host clock. Needs
     /// automaticallyWaitsToMinimizeStalling == false (AVFoundation raises otherwise), so the
     /// caller falls back to `remoteRate` when waiting is enabled.
-    @discardableResult func remoteStart(rate value: Float, atHostTime hostTime: CMTime) -> Bool {
+    /// With `itemTime`, that exact frame is shown at `hostTime` (no drift from where the paused
+    /// player happened to stop).
+    @discardableResult func remoteStart(rate value: Float, itemTime: Double? = nil, atHostTime hostTime: CMTime) -> Bool {
         guard !automaticallyWaitsToMinimizeStalling, currentItem?.status == .readyToPlay, hostTime.isValid else { return false }
         let delay = max(0, CMTimeSubtract(hostTime, CMClockGetTime(CMClockGetHostTimeClock())).seconds)
-        referencePosition = currentTime().seconds
+        referencePosition = itemTime ?? currentTime().seconds
         referenceUptime = ProcessInfo.processInfo.systemUptime + (delay.isFinite ? delay : 0)
-        expectedRate = value; stalledAt = nil
+        expectedRate = value; stalledAt = nil; lastRemoteAt = ProcessInfo.processInfo.systemUptime + (delay.isFinite ? delay : 0)
         applyingSuper = true; defer { applyingSuper = false }
-        super.setRate(value, time: .invalid, atHostTime: hostTime)
+        let time = itemTime.map { CMTime(seconds: max(0, $0), preferredTimescale: 600_000) } ?? .invalid
+        super.setRate(value, time: time, atHostTime: hostTime)
         return true
     }
+    /// Decode ahead so a scheduled start shows frames at once instead of stuttering behind the room.
+    func remotePreroll(rate value: Float, completion: @escaping (Bool) -> Void) {
+        guard status == .readyToPlay, currentItem?.status == .readyToPlay, super.rate == 0 else { completion(false); return }
+        super.preroll(atRate: value, completionHandler: completion)
+    }
     func remoteSeek(to time: CMTime, completion: @escaping (Bool) -> Void) {
-        applyingSuper = true; remoteSeeking = true; anchor(time.seconds); stalledAt = nil
+        applyingSuper = true; remoteSeeking = true; anchor(time.seconds); stalledAt = nil; markRemote()
         defer { applyingSuper = false }
         let generation = remoteGeneration, revision = remoteRevision
         super.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] success in
             if let self, self.remoteGeneration == generation, self.remoteRevision == revision {
-                self.anchor(); self.remoteSeeking = false
+                self.anchor(); self.remoteSeeking = false; self.markRemote()
             }
             completion(success)
         }

@@ -272,6 +272,38 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     console.log(`watch sync gap ms: median ${gaps[gaps.length >> 1]?.toFixed(1)} max ${gaps.at(-1)?.toFixed(1)} (${gaps.length} samples)`);
     assert.ok(gaps.length >= 4, 'both players kept playing while sampled');
     assert.ok(gaps[gaps.length >> 1] < 50, `median sync gap ${gaps[gaps.length >> 1]} ms`);
+    // Rejoin: the guest closes its player mid-film; the host keeps watching; reopening catches up to
+    // the running room (lands ahead, waits, starts on the room's frame) without stopping the host.
+    await wake(hostPlayer);
+    await hostPlayer.locator('#gear').click();
+    await hostPlayer.locator('#speed').selectOption('1');
+    await hostPlayer.keyboard.press('Escape');
+    await hostPlayer.locator('#seek').evaluate(input => { input.value = '1'; input.dispatchEvent(new Event('change')); });
+    for (const player of [hostPlayer, guestPlayer]) await player.waitForFunction(() => { const v = document.querySelector('video'); return !v.paused && v.playbackRate > .9 && v.playbackRate < 1.1 && v.currentTime > 1.3; }, undefined, { timeout: 15000 });
+    await guestPlayer.close();
+    await delay(1500);
+    const hostRunning = await hostPlayer.evaluate(() => { const v = document.querySelector('video'); return { paused: v.paused, time: v.currentTime }; });
+    assert.equal(hostRunning.paused, false, 'the host keeps watching while the guest is away');
+    await guestMain.locator('#offer-accept').waitFor();
+    const rejoined = guestApp.waitForEvent('window');
+    await guestMain.locator('#offer-accept').click();
+    guestPlayer = await rejoined;
+    await ready(guestPlayer); await muted(guestPlayer);
+    await guestPlayer.waitForFunction(() => !document.querySelector('video').paused, undefined, { timeout: 20000 });
+    assert.equal(await hostPlayer.evaluate(() => document.querySelector('video').paused), false, 'the rejoin never paused the host');
+    await delay(1500);
+    const rejoinGaps = [];
+    for (let i = 0; i < 6; i++) {
+      const [a, b] = await Promise.all([playhead(hostPlayer), playhead(guestPlayer)]);
+      if (a.paused || b.paused) break;
+      const at = Math.max(a.at, b.at);
+      rejoinGaps.push(Math.abs((a.position + (at - a.at) / 1000 * a.rate) - (b.position + (at - b.at) / 1000 * b.rate)) * 1000);
+      await delay(250);
+    }
+    rejoinGaps.sort((x, y) => x - y);
+    console.log(`watch rejoin gap ms: median ${rejoinGaps[rejoinGaps.length >> 1]?.toFixed(1)} max ${rejoinGaps.at(-1)?.toFixed(1)} (${rejoinGaps.length} samples)`);
+    assert.ok(rejoinGaps.length >= 3, 'both players kept playing after the rejoin');
+    assert.ok(rejoinGaps[rejoinGaps.length >> 1] < 50, `median rejoin gap ${rejoinGaps[rejoinGaps.length >> 1]} ms`);
     // The test muted the video: M unmutes, M again mutes (local only, never sent to the room).
     // volumechange is dispatched asynchronously, so wait for the label instead of reading it at once.
     const muteLabel = label => guestPlayer.waitForFunction(value => document.querySelector('#mute').getAttribute('aria-label') === value, label, { timeout: 5000 });
@@ -279,7 +311,8 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await muteLabel('Выключить звук');
     await guestPlayer.keyboard.press('KeyM');
     await muteLabel('Включить звук');
-    // Opening another player unbinds AND pauses the old one; the replacement plays solo.
+    // Opening another player unbinds and pauses the old one; the replacement plays solo, and the
+    // guest keeps watching the room's video (a viewer who steps away never stops the others).
     const replaced = hostApp.waitForEvent('window');
     await hostMain.evaluate(spec => window.rezka.play(spec), spec);
     const replacement = await replaced;
@@ -287,8 +320,10 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await hostPlayer.waitForFunction(() => document.querySelector('video').paused);
     assert.equal((await hostPlayer.evaluate(() => window.rezka.watchState())).bound, false);
     assert.equal((await replacement.evaluate(() => window.rezka.watchState())).bound, false);
-    await guestPlayer.waitForFunction(() => document.querySelector('video').paused);
-    await hostMain.waitForFunction(() => window.__watch?.state.paused && window.__watch.peers.some(p => !p.ready));
+    await hostMain.waitForFunction(() => window.__watch?.state && !window.__watch.state.paused && window.__watch.peers.some(p => p.catchingUp));
+    const guestState = await guestPlayer.evaluate(() => { const v = document.querySelector('video'); return { paused: v.paused, time: v.currentTime, duration: v.duration }; });
+    assert.equal(guestState.paused, false);
+    await guestPlayer.locator('video').evaluate(v => v.pause());
     await muted(replacement);
     await replacement.locator('video').evaluate(async v => { await v.play(); });
     await replacement.waitForFunction(() => document.querySelector('video').currentTime > .3);
@@ -400,7 +435,8 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     const mark = await hostMain.evaluate(() => window.__watch.state.revision);
     guestApp.process().kill('SIGKILL');
     apps.delete(guestApp);
-    await hostMain.waitForFunction(mark => window.__watch.state.revision > mark && window.__watch.peers.some(p => !p.isHost && !p.connected), mark);
+    // A crash only marks the viewer offline; the room state itself does not change for the host.
+    await hostMain.waitForFunction(mark => window.__watch.state.revision === mark && window.__watch.peers.some(p => !p.isHost && !p.connected), mark);
     ({ app: guestApp, main: guestMain } = await launch('profile1'));
     await guestMain.waitForFunction(() => window.__watch?.partner?.online, undefined, { timeout: 15000 });
     await hostMain.waitForFunction(() => window.__watch.peers.length === 2 && window.__watch.peers.every(p => p.connected));

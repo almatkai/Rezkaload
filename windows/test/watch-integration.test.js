@@ -71,13 +71,13 @@ test('watch two real main sessions create/join/share/ready/play/seek/pause/rate/
   const participantId = guest.snapshot().participantId;
   guest.socket.close(); // Transport loss, deliberately NOT leave: keep the reservation.
   await until(guest, s => s.status === 'reconnecting', 'lost connection');
-  await until(host, s => s.state.paused && s.peers.some(p => !p.connected), 'disconnect pauses host');
+  await until(host, s => !s.state.paused && s.peers.some(p => !p.connected), 'the host keeps watching');
   await both(host, guest, s => s.status === 'connected' && s.peers.every(p => p.connected), 'resume');
   assert.equal(guest.snapshot().participantId, participantId);
-  ready(host); ready(guest); await both(host, guest, allReady, 'resume ready');
-  assert.equal(host.snapshot().state.paused, true, 'disconnect cancels automatic resume');
-  guest.control({ action: 'play' });
-  await both(host, guest, s => !s.state.paused, 'explicit play after resume');
+  assert.equal(guest.snapshot().state.paused, false, 'the returning viewer joins the running room');
+  assert.equal(guest.snapshot().peers.find(p => p.id === participantId).catchingUp, true);
+  ready(guest); await both(host, guest, s => s.peers.every(p => p.ready && !p.catchingUp), 'caught up');
+  assert.equal(host.snapshot().state.paused, false);
   host.control({ action: 'pause' });
   await both(host, guest, s => s.state.paused && s.state.reason === 'pause', 'final shared pause');
   for (const client of [host, guest]) assert.ok(!JSON.stringify(client.snapshot()).includes('resumeToken'));

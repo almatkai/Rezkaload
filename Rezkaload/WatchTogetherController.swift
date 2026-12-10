@@ -86,6 +86,18 @@ final class WatchTogetherController: ObservableObject {
     /// A revision that continues playback already running here (no pause before its start).
     private var continuingRevision: Int?
     private var pendingCatalogResolving = false
+    /// A preroll in flight for this running revision, and when it began.
+    private var prerolling: (revision: Int, at: Double, target: Double)?
+    /// In-buffer correction seeks: when the last one ran (cooldown) and how long they take (lead).
+    private var lastLocalSeekAt = -Double.infinity
+    private var seekLead = 0.15
+    /// How far ahead of a running room a (re)joining player waits, so it is loaded when the room
+    /// arrives; grows when the room overtakes it.
+    private var catchUpLead = 4.0
+    /// The player window is closed: this viewer stepped away, the others keep watching.
+    private var away = false
+    /// A host-time start is scheduled: until then AVPlayer reports a rate but the frame stands still.
+    private var hostStartAt: Double?
     static let maximumPeers = 8
     static let pendingControlTimeoutMS = 1_500.0
     private var localPanel: NSOpenPanel?
@@ -104,6 +116,7 @@ final class WatchTogetherController: ObservableObject {
         partnerName = defaults.string(forKey: "watch.partner")
         player.onSoloPlayback = { [weak self] in self?.watchAlone() }
         player.watchControl = { [weak self] action, value in self?.control(action, value: value) }
+        player.watchAway = { [weak self] away in self?.setAway(away) }
         startupTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -160,6 +173,14 @@ final class WatchTogetherController: ObservableObject {
     }
     var hostsRoom: Bool { roomHost != nil || startingHost || (isActive && isHost) }
     var currentIsShared: Bool { media != nil && player.watchManaged }
+    /// The room is showing this card right now: opening it again rejoins the room where it is,
+    /// instead of starting it alone (or re-sharing it from an old bookmark).
+    func isShowing(_ spec: DownloadSpec?) -> Bool {
+        guard let spec, let media, media.kind == "catalog", currentIsShared,
+              let page = try? WatchProtocol.pageURL(spec.pageURL) else { return false }
+        return media.pageURL == page && (media.folderTitles ?? []) == spec.folderTitles
+            && (media.voiceTitle ?? "") == (spec.voiceTitle ?? "") && media.qualityHeight == spec.qualityHeight
+    }
     func watchAlone() {
         guard connected, media != nil else { return }
         player.setWatchManaged(false); acceptedItem = nil; cancelApply()
@@ -332,7 +353,7 @@ final class WatchTogetherController: ObservableObject {
             let newBarrier = newMedia || nextBarrier != barrier
             let newRevision = newMedia || state.revision != timeline?.revision
             if newMedia {
-                pendingControl = nil
+                pendingControl = nil; catchUpLead = message.media?.kind == "local" ? 1 : 4
                 playerGeneration = UUID()
                 player.player.tagRemote(generation: playerGeneration, revision: state.revision)
                 sourceTask?.cancel(); sourceTask = nil
@@ -489,8 +510,11 @@ final class WatchTogetherController: ObservableObject {
             }
             return
         }
+        // Stepped away (player window closed): hold still; the room keeps going without us.
+        if away { av.remotePause(); reportReady(false, buffering: false, duration: duration, reason: "away"); return }
         if alignedBarrier != barrier {
-            align(to: timeline.position(at: serverNow), barrier: barrier)
+            // Into a running room: land ahead of it and start when it arrives (see below).
+            align(to: catchUpTarget(timeline), barrier: barrier)
             return
         }
         // A local correction seek inside the buffer keeps the last report: it never pauses the room.
@@ -529,8 +553,9 @@ final class WatchTogetherController: ObservableObject {
             }
         }
         reportReady(ready, buffering: buffering, duration: duration, reason: ready ? "ok" : (stalledLocally ? "stall" : "buffer-ahead"), ahead: bufferedAhead(item))
-        let online = peers.filter(\.connected)
-        guard ready, online.count >= 2, online.allSatisfy({ $0.ready && !$0.buffering }) else { av.remotePause(); return }
+        // The room waits only for connected viewers that are not catching up; we use our own readiness.
+        let needed = peers.filter { $0.connected && $0.catchingUp != true && $0.id != participantID }
+        guard ready, needed.allSatisfy({ $0.ready && !$0.buffering }) else { av.remotePause(); return }
         guard !applyingRemote else { return }
         // Our own pause/seek is in flight: hold still until the room acknowledges it.
         if let pending = pendingControl {
@@ -540,9 +565,31 @@ final class WatchTogetherController: ObservableObject {
         guard timeline.paused || clock.hasSample else {
             av.remotePause(); status = "Синхронизация часов…"; return
         }
+        if let pending = prerolling, pending.revision == timeline.revision, av.rate == 0 {
+            if now - pending.at < 600 { return }
+            prerolling = nil   // preroll is taking too long: start the ordinary way below
+        }
         if !timeline.paused, time < timeline.at {
             if continuingRevision == timeline.revision, av.rate > 0 { return }
             scheduleStart(at: timeline.at); return
+        }
+        // A scheduled start (e.g. a catch-up rendezvous) has not begun yet: nothing to correct.
+        if let start = hostStartAt {
+            if av.rate > 0, !timeline.paused, now < start + 100 { return }
+            hostStartAt = nil
+        }
+        // Catching up to a running room (joined, reconnected, reopened the player): wait just ahead
+        // of it and start exactly when it reaches this frame; if it already passed, jump ahead again.
+        if !timeline.paused, av.rate == 0 {
+            let ahead = position - timeline.position(at: time)
+            if ahead > 0.03 {
+                if ahead > catchUpLead + 3 { catchUp(timeline); return }
+                prerollStart(at: time + ahead / timeline.rate * 1000)
+                return
+            }
+            if -ahead > 0.5, !inBuffer(item, timeline.position(at: time)) {
+                catchUpLead = min(15, catchUpLead * 1.5); catchUp(timeline); return
+            }
         }
         if timeline.paused { av.remotePause() }
         // Smooth currentTime jitter; a fresh start/seek restarts the estimate.
@@ -553,14 +600,17 @@ final class WatchTogetherController: ObservableObject {
         let correction = timeline.correction(localPosition: target - syncError!, serverTime: time, correcting: correcting)
         // A crossed pause/play or a late start leaves a few hundred ms: jump inside the buffer
         // rather than spending seconds on a rate correction.
-        if shouldRun, playing, abs(syncError!) > Self.localSeekThreshold, case .rate = correction, inBuffer(item, target) {
+        // One jump at most every 3 s, the rest is rate correction: back-to-back seeks only fall further behind.
+        if shouldRun, playing, abs(syncError!) > Self.localSeekThreshold, case .rate = correction,
+           now - lastLocalSeekAt > 3_000, inBuffer(item, target) {
             localSeek(to: target, error: raw); return
         }
+        if playing { av.reanchor() }
         if case .seek(let goal) = correction {
             if shouldRun, inBuffer(item, goal) { localSeek(to: goal, error: raw) }
             else {
                 WatchLog.shared.write("correct-seek", ["errorMs": raw * 1000, "local": false, "position": goal])
-                align(to: goal, barrier: barrier)
+                if shouldRun { catchUp(timeline) } else { align(to: goal, barrier: barrier) }
             }
             return
         }
@@ -600,12 +650,15 @@ final class WatchTogetherController: ObservableObject {
     }
     /// Drift correction inside the buffer: seek while playing, without pausing or touching the room.
     private func localSeek(to target: Double, error raw: Double) {
-        WatchLog.shared.write("correct-seek", ["errorMs": raw * 1000, "local": true, "position": target])
-        localSeekUntil = now + 3_000; syncError = nil; correcting = false
-        let id = applyID
-        player.player.remoteSeek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] _ in
+        // Playback continues while the seek runs, so aim where the room will be when it lands.
+        let goal = target + seekLead * (timeline?.rate ?? 1)
+        WatchLog.shared.write("correct-seek", ["errorMs": raw * 1000, "local": true, "position": goal, "leadMs": seekLead * 1000])
+        localSeekUntil = now + 3_000; syncError = nil; correcting = false; lastLocalSeekAt = now
+        let id = applyID, began = now
+        player.player.remoteSeek(to: CMTime(seconds: goal, preferredTimescale: 600)) { [weak self] success in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.applyID == id else { return }
+                if success { self.seekLead = min(0.5, max(0.05, self.seekLead * 0.6 + (self.now - began) / 1000 * 0.4)) }
                 self.localSeekUntil = nil; self.syncError = nil
             }
         }
@@ -638,15 +691,68 @@ final class WatchTogetherController: ObservableObject {
     /// Shared start on the host clock: AVPlayer begins at the room's `at` instant (frame-accurate)
     /// instead of when a timer happens to fire. Falls back to a timer if AVFoundation can't.
     private func scheduleStart(at serverTime: Double) {
-        guard !applyingRemote, let timeline, startedRevision != timeline.revision else { return }
-        let delay = (serverTime - serverNow) / 1000
-        let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(seconds: max(0, delay), preferredTimescale: 1_000_000_000))
-        if player.player.remoteStart(rate: Float(timeline.rate), atHostTime: host) {
-            startedRevision = timeline.revision; syncError = nil; correcting = false
-            progressPosition = position; progressAt = now + delay * 1000
-            WatchLog.shared.write("start", ["inMs": delay * 1000, "position": position, "mode": "hostTime"])
-            return
+        guard !applyingRemote, let timeline, startedRevision != timeline.revision, prerolling?.revision != timeline.revision else { return }
+        let av = player.player
+        if !av.automaticallyWaitsToMinimizeStalling, av.rate == 0 { prerollStart(at: serverTime); return }
+        startWithTimer(at: serverTime)
+    }
+
+    /// Decode ahead first, then show the exact room frame at `serverTime`: without the preroll
+    /// AVPlayer started on time but stalled ~0.5 s behind the room right after.
+    private func prerollStart(at serverTime: Double) {
+        guard let timeline, prerolling == nil else { return }
+        let av = player.player
+        guard !av.automaticallyWaitsToMinimizeStalling else { startWithTimer(at: serverTime); return }
+        let revision = timeline.revision
+        prerolling = (revision, now, serverTime)
+        av.remotePreroll(rate: Float(timeline.rate)) { [weak self] finished in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.startPrerolled(revision: revision, prerolled: finished) }
+            }
         }
+    }
+
+    /// Lands ahead of the running room; tick() starts playback when the room reaches it.
+    private func catchUp(_ timeline: WatchTimeline) {
+        let target = catchUpTarget(timeline)
+        WatchLog.shared.write("catch-up", ["position": target, "leadMs": catchUpLead * 1000])
+        align(to: target, barrier: barrier)
+    }
+    private func catchUpTarget(_ timeline: WatchTimeline) -> Double {
+        timeline.paused ? timeline.position(at: serverNow) : timeline.position(at: serverNow + catchUpLead * 1000)
+    }
+
+    private func setAway(_ value: Bool) {
+        guard away != value else { return }
+        away = value
+        WatchLog.shared.write(value ? "away" : "back", ["position": position])
+        cancelApply()
+        if value { player.player.remotePause() }
+        else { alignedBarrier = -1; readiness = WatchReadiness(); lastReadiness = nil }
+        tick()
+    }
+
+    private func startPrerolled(revision: Int, prerolled: Bool) {
+        guard let pending = prerolling, pending.revision == revision else { return }
+        prerolling = nil
+        let av = player.player
+        guard let timeline, timeline.revision == revision, !timeline.paused, av.rate == 0, player.watchManaged else { return }
+        // A late preroll starts a moment from now — still on the frame the room is at then.
+        let at = max(pending.target, serverNow + 30)
+        let delay = (at - serverNow) / 1000
+        let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(seconds: max(0, delay), preferredTimescale: 1_000_000_000))
+        let frame = timeline.position(at: at)
+        if av.remoteStart(rate: Float(timeline.rate), itemTime: frame, atHostTime: host) {
+            startedRevision = revision; syncError = nil; correcting = false
+            progressPosition = frame; progressAt = now + delay * 1000; hostStartAt = now + delay * 1000
+            WatchLog.shared.write("start", ["inMs": delay * 1000, "position": frame, "mode": "hostTime",
+                                            "prerolled": prerolled, "prerollMs": now - pending.at])
+        } else { startWithTimer(at: at) }
+    }
+
+    private func startWithTimer(at serverTime: Double) {
+        guard let timeline else { return }
+        let delay = (serverTime - serverNow) / 1000
         player.player.remotePause()
         applyingRemote = true; scheduledStart = true
         let id = applyID, currentEpoch = epoch, currentBarrier = barrier, revision = timeline.revision
@@ -663,7 +769,7 @@ final class WatchTogetherController: ObservableObject {
     }
 
     private func cancelApply() {
-        applyID = UUID(); applyTask?.cancel(); applyTask = nil; applyingRemote = false; scheduledStart = false
+        applyID = UUID(); applyTask?.cancel(); applyTask = nil; applyingRemote = false; scheduledStart = false; prerolling = nil; hostStartAt = nil
         localSeekUntil = nil
         player.player.currentItem?.cancelPendingSeeks()
     }
@@ -937,6 +1043,7 @@ final class WatchTogetherController: ObservableObject {
         pendingControl = nil; continuingRevision = nil
         epoch = -1; barrier = -1; alignedBarrier = -1; lastReadiness = nil; lastEndRevision = nil; clock = WatchClock()
         syncError = nil; correcting = false; localSeekUntil = nil; handledStall = nil; stalledLocally = false; startedRevision = nil
+        prerolling = nil; lastLocalSeekAt = -Double.infinity; away = false; catchUpLead = 4
         status = message ?? "Вы вышли из комнаты"
         error = message
     }

@@ -20,6 +20,8 @@ final class PlayerViewModel: ObservableObject {
     /// Room transport is explicit; AVKit rate changes are not user-intent signals.
     var onSoloPlayback: (() -> Void)?
     var watchControl: ((String, Double?) -> Void)?
+    /// The shared video's window closed (true) or opened again (false): stepping away from the room.
+    var watchAway: ((Bool) -> Void)?
 
     /// Brings the player window to the front; the window sets it when it appears.
     var showWindow: (() -> Void)?
@@ -416,7 +418,10 @@ final class PlayerViewModel: ObservableObject {
     /// The player window closed: the bookmark is saved, the video stays loaded
     /// so that reopening continues from the same place instantly.
     func windowClosed() {
-        if watchManaged { watchControl?("pause", nil) }
+        if watchManaged {
+            // Stepping away from a shared video: the others keep watching; reopening catches up.
+            watchAway?(true); leaveFloating(); persist(); return
+        }
         leaveFloating()
         persist()
         sourceTask?.cancel()
@@ -436,6 +441,9 @@ final class PlayerViewModel: ObservableObject {
         isFloating = true
     }
 
+    /// The player window is shown again: rejoin the room where it is now.
+    func windowOpened() { if watchManaged { watchAway?(false) } }
+
     /// Back into the player window, playing on.
     func returnFromFloating() {
         leaveFloating()
@@ -444,7 +452,7 @@ final class PlayerViewModel: ObservableObject {
 
     /// The mini player's close button pauses, like the system PIP.
     private func closeFloating() {
-        if watchManaged { watchControl?("pause", nil) }
+        if watchManaged { watchAway?(true); persist(); leaveFloating(); return }
         player.pause()
         persist()
         leaveFloating()
