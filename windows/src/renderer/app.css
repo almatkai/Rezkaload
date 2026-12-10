@@ -98,6 +98,31 @@ main {
   min-width: 0;
   flex: 1;
 }
+#watch-session {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+#watch-session[hidden] {
+  display: none;
+}
+.session-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
 #detail {
   min-width: 0;
   background: var(--panel);

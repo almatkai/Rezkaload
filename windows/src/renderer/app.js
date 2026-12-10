@@ -752,6 +752,20 @@ function renderOffer(watch) {
   accept.title = media.kind === 'local' ? 'Сам файл не передаётся. Нужна копия с тем же содержимым.' : '';
   accept.disabled = offerBusy || offer.opening;
 }
+// The room's film stays at the top of the library while its player is open.
+function renderSession(watch) {
+  const session = watch?.session;
+  $('watch-session').hidden = !session;
+  if (!session) return;
+  $('session-title').textContent = session.title;
+  const people = session.others.length ? `Вместе с ${session.others.join(', ')}` : 'В комнате';
+  $('session-meta').textContent = session.paused ? `${people} · на паузе` : people;
+  $('session-time').textContent = time(session.position);
+}
+$('session-open').onclick = async () => {
+  try { error(''); await api.watchAccept(); }
+  catch (e) { error(humanMessage(e)); }
+};
 let lastWatch = null;
 $('offer-accept').onclick = async () => {
   offerBusy = true; renderOffer(lastWatch);
@@ -760,9 +774,9 @@ $('offer-accept').onclick = async () => {
   finally { offerBusy = false; renderOffer(lastWatch); }
 };
 $('offer-dismiss').onclick = () => api.watchDismiss().catch((e) => error(humanMessage(e)));
-api.watchState().then((w) => { lastWatch = w; renderOffer(w); }).catch(() => {});
+api.watchState().then((w) => { lastWatch = w; renderOffer(w); renderSession(w); }).catch(() => {});
 api.subscribe((next) => {
-  if (next.watch) { lastWatch = next.watch; renderOffer(next.watch); }
+  if (next.watch) { lastWatch = next.watch; renderOffer(next.watch); renderSession(next.watch); }
   // Watch updates are partial; they must not erase queue/settings state.
   if (!next.items) return;
   state = { ...state, ...next };

@@ -91,10 +91,22 @@ function offerView() {
   return { key: watchMediaKey, media: s.media, isHost: s.isHost,
     hostName: host?.name ?? partnerLink.partner?.hostName ?? '', opening: offerOpening, error: watchSourceError };
 }
+// A film that a room is showing belongs in the library even while its player is open:
+// the row says who is watching with you and reopens the window instead of streaming twice.
+function sessionView() {
+  const s = watch.snapshot();
+  if (s.status !== 'connected' || !s.media) return null;
+  if (watchPlayer === null || !players.has(watchPlayer)) return null;
+  const state = s.state, now = Date.now() + (s.clockOffset || 0);
+  const position = state ? state.position + (state.paused ? 0 : Math.max(0, now - state.at) / 1000 * state.rate) : 0;
+  const others = s.peers.filter(p => p.id !== s.participantId && p.connected).map(p => p.name);
+  return { title: s.media.title, kind: s.media.kind, isHost: s.isHost, others,
+    paused: state ? state.paused : true, position };
+}
 function watchView(owner) {
   return { ...watch.snapshot(), bound: owner === watchPlayer && watchPlayer !== null,
     sourceError: watchSourceError, currentTitle: players.get(activePlayer)?.title ?? '',
-    partner: partnerView(), offer: offerView(),
+    partner: partnerView(), offer: offerView(), session: sessionView(),
     preferences: { endpoint: prefs.watch?.endpoint ?? '', name: prefs.watch?.name ?? '' } };
 }
 function broadcastWatch() {
