@@ -86,7 +86,7 @@ test('watch two real main sessions create/join/share/ready/play/seek/pause/rate/
 });
 
 test('watch real session sees full/not_found as terminal without credential leakage', { timeout: 8000 }, async t => {
-  const instance = createWatchServer({ host: '127.0.0.1', port: 0 });
+  const instance = createWatchServer({ host: '127.0.0.1', port: 0, maxPeers: 2 });
   const address = await instance.listen(), endpoint = `ws://127.0.0.1:${address.port}/ws`;
   const clients = Array.from({ length: 4 }, () => new WatchSession());
   t.after(async () => { clients.forEach(c => c.leave()); await instance.close(); });
@@ -94,7 +94,7 @@ test('watch real session sees full/not_found as terminal without credential leak
   host.connect({ endpoint, name: 'Host' }); await until(host, s => s.status === 'connected', 'create');
   guest.connect({ endpoint, name: 'Guest', code: host.snapshot().code }); await until(guest, s => s.status === 'connected', 'join');
   extra.connect({ endpoint, name: 'Extra', code: host.snapshot().code }); await until(extra, s => s.status === 'error', 'full');
-  assert.match(extra.snapshot().error, /два участника/);
+  assert.match(extra.snapshot().error, /заполнена/);
   missing.connect({ endpoint, name: 'Missing', code: 'ZZZZZZZZZZZZ' }); await until(missing, s => s.status === 'error', 'not_found');
   assert.match(missing.snapshot().error, /Комната не найдена/);
 });

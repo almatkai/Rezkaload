@@ -97,6 +97,18 @@ final class PlayerViewModel: ObservableObject {
         return downloadVM.downloadHistory.first { $0.id == activeItemID }?.spec
     }
 
+    /// Where a shared video starts for everyone: the current spot when this video is already
+    /// playing here, otherwise its bookmark — on the whole-video timeline, like the stream.
+    var watchStartPosition: Double {
+        let current = player.currentTime().seconds
+        if player.currentItem != nil, current.isFinite, current > PlaybackResume.startThreshold { return current + fileStart }
+        if isRefreshingSource, let pendingResume { return pendingResume }
+        if let activeItemID, let record = downloadVM.downloadHistory.first(where: { $0.id == activeItemID }),
+           let saved = PlaybackResume.position(saved: record.playbackPosition, duration: record.playbackDuration) { return saved }
+        if let stream, let saved = StreamResumeStore.position(for: stream.id, duration: stream.duration) { return saved }
+        return 0
+    }
+
     var localVideoURL: URL? {
         guard let url = (player.currentItem?.asset as? AVURLAsset)?.url, url.isFileURL else { return nil }
         return url
@@ -130,9 +142,15 @@ final class PlayerViewModel: ObservableObject {
         let source = try await provider.source(catalog: catalog, voice: spec.voice(in: catalog))
         guard let quality = source.quality(closestTo: spec.qualityHeight) else { throw WatchFailure("Нет доступного качества видео.") }
         try Task.checkCancellation()
+        // The same card in this Mac's history keeps its bookmark («Продолжить») while watching together.
+        let record = downloadVM.downloadHistory.first { item in
+            guard let saved = item.spec else { return false }
+            return saved.pageURL == spec.pageURL && saved.folderTitles == spec.folderTitles
+                && (saved.voiceTitle ?? "") == (spec.voiceTitle ?? "") && saved.qualityHeight == spec.qualityHeight
+        }
         stream(StreamItem(id: "watch:" + UUID().uuidString, title: descriptor.title,
                           url: quality.url, referer: source.referer, duration: source.duration,
-                          qualityHeight: quality.height, subtitles: source.subtitles), watchTogether: true)
+                          qualityHeight: quality.height, subtitles: source.subtitles), downloadItemID: record?.id, watchTogether: true)
     }
 
     func chooseLocalVideo(onOpen: @escaping () -> Void) {
@@ -175,9 +193,9 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// Local files stay instant. A failed item must be rebuilt, not merely played again.
-    func open(_ item: DownloadItem, forceReload: Bool = false) {
-        if !forceReload { prepareSoloPlayback() }
-        guard let file = downloadVM.playableFile(item) else { streamItem(item); return }
+    func open(_ item: DownloadItem, forceReload: Bool = false, watchTogether: Bool = false) {
+        if !forceReload && !watchTogether { prepareSoloPlayback() }
+        guard let file = downloadVM.playableFile(item) else { streamItem(item, watchTogether: watchTogether); return }
         persist()
         beginPlaybackRequest()
         leaveFloating()
@@ -266,9 +284,9 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// A CDN URL is disposable. History playback resolves the durable HTML page again.
-    func streamItem(_ item: DownloadItem) {
-        prepareSoloPlayback()
-        if downloadVM.playableFile(item) != nil { open(item); return }
+    func streamItem(_ item: DownloadItem, watchTogether: Bool = false) {
+        if !watchTogether { prepareSoloPlayback() }
+        if downloadVM.playableFile(item) != nil { open(item, watchTogether: watchTogether); return }
         let current = downloadVM.downloadHistory.first { $0.id == item.id } ?? item
         let identity = activeItemID == current.id ? stream?.id : nil
         let saved = resumePosition(for: current)

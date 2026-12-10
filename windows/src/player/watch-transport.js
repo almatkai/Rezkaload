@@ -3,6 +3,11 @@ import { watchReadiness, bufferedRanges } from './watch-readiness.js';
 
 const LOCAL_SEEK_TIMEOUT = 3000;
 const SAMPLE_EVERY = 5000;
+// Our control in flight: other participants' intermediate states are skipped until the room
+// acknowledges it (last action wins), at most this long.
+export const PENDING_TIMEOUT = 1500;
+// Errors above this jump inside the buffer instead of a seconds-long rate correction.
+export const LOCAL_SEEK_THRESHOLD = .3;
 
 // The only user-intent transport entry point, in both solo and room mode.
 // Media events report readiness, NEVER infer play/pause/seek intent.
@@ -50,6 +55,17 @@ export class WatchTransport {
     if (next.code && next.code === old.code && next.status === 'connected' && old.status === 'connected' &&
       (next.epoch < old.epoch || next.epoch === old.epoch &&
         (next.state?.revision < old.state?.revision || next.barrier < old.barrier))) return;
+    const sameRoom = next.code && next.code === old.code && next.status === 'connected' && old.status === 'connected' &&
+      next.epoch === old.epoch && !!next.bound === !!old.bound;
+    if (this.pending && sameRoom) {
+      const ack = next.lastControl, pending = this.pending;
+      if (ack && ack.by === next.participantId && ack.action === pending.action && ack.revision >= pending.revision) this.pending = null;
+      else if (this.now() - pending.at < PENDING_TIMEOUT) {
+        if (next.state?.revision !== old.state?.revision)
+          this.log({ event: 'skip', revision: next.state?.revision, reason: next.state?.reason, pending: pending.action });
+        return;
+      } else this.pending = null;
+    } else if (!sameRoom) this.pending = null;
     const newer = next.code !== old.code || next.epoch !== old.epoch || next.barrier !== old.barrier || next.state?.revision !== old.state?.revision || next.status !== old.status || next.bound !== old.bound;
     this.snapshot = next;
     if (next.code !== old.code || next.epoch !== old.epoch || next.barrier !== old.barrier) this.readiness = {};
@@ -61,20 +77,26 @@ export class WatchTransport {
       this.lastReady = null;
       // A server buffering barrier must not pretend the local stall recovered.
       if (next.code !== old.code || next.epoch !== old.epoch) this.buffering = false;
-      // A revision/generation owns all pending seeks, scheduled starts and play promises.
-      if (this.roomMode || old.bound) this.video.pause();
+      // A revision/generation owns all pending seeks, scheduled starts and play promises. Playback
+      // already running continues into a new running revision (a crossed pause that was undone,
+      // a rate change) instead of pausing until its start instant.
+      const continuing = sameRoom && this.roomMode && next.barrier === old.barrier && next.state && !next.state.paused && !this.video.paused;
+      this.continuing = continuing ? next.state.revision : null;
+      if (!continuing && (this.roomMode || old.bound)) this.video.pause();
       if (next.state && (next.state.revision !== old.state?.revision || next.barrier !== old.barrier))
         this.log({ event: 'state', revision: next.state.revision, barrier: next.barrier, paused: next.state.paused, reason: next.state.reason,
           position: round(next.state.position), startsInMs: Math.round(next.state.at - this.serverNow(next)) });
     }
     if (!this.roomMode && (old.status !== next.status || !!old.bound !== !!next.bound)) this.video.playbackRate = this.soloRate ?? 1;
-    const other = next.peers?.find(p => p.id !== next.participantId);
+    const others = (next.peers ?? []).filter(p => p.id !== next.participantId), online = others.filter(p => p.connected);
+    const loading = online.find(p => p.buffering), syncing = online.find(p => !p.ready);
+    const names = list => list.map(p => p.name).join(', ');
     const text = !next.bound ? '' : next.status === 'reconnecting' ? 'Связь потеряна — видео приостановлено' :
-      this.connected ? (!other ? 'Ждём собеседника' : !other.connected ? `${other.name} не в сети` :
-        next.state.paused && other.buffering ? `Ждём ${other.name}: загрузка видео` :
-        next.state.paused && !other.ready ? `Ждём ${other.name}: синхронизация` :
+      this.connected ? (!others.length ? 'Ждём участников' : !online.length ? `${names(others)} не в сети` :
+        next.state.paused && loading ? `Ждём ${loading.name}: загрузка видео` :
+        next.state.paused && syncing ? `Ждём ${syncing.name}: синхронизация` :
         next.state.paused && (this.buffering || this.recovering) ? 'Загружаем видео…' :
-        next.state.paused ? 'Общий просмотр на паузе' : `Вместе с ${other.name}`) : '';
+        next.state.paused ? 'Общий просмотр на паузе' : `Вместе с ${names(online)}`) : '';
     this.onStatus(text);
     this.tick();
   }
@@ -83,8 +105,13 @@ export class WatchTransport {
     const command = control(value);
     if (this.roomMode) {
       if (!this.connected) throw Error('Нет готового видео комнаты. Откройте «Смотреть вместе».');
-      // No currentTime on ordinary play/pause: the server owns the anchor.
-      return this.api.watchControl({ ...command, epoch: this.snapshot.epoch, revision: this.snapshot.state.revision });
+      // No currentTime on ordinary play/pause: the server owns the anchor. `revision` is the last
+      // state shown here; until the room acknowledges this action, other states are skipped.
+      const revision = this.snapshot.state.revision;
+      this.pending = { action: command.action, revision, at: this.now() };
+      this.log({ event: 'control', action: command.action, revision });
+      try { return await this.api.watchControl({ ...command, epoch: this.snapshot.epoch, revision }); }
+      catch (error) { this.pending = null; throw error; }
     }
     if (command.action === 'play') return this.video.play();
     if (command.action === 'pause') return this.video.pause();
@@ -92,8 +119,11 @@ export class WatchTransport {
     if (command.action === 'rate') this.video.playbackRate = this.soloRate = command.rate;
   }
   get intendsToPlay() {
-    const state = this.snapshot.state;
-    return this.roomMode ? !!state && (!state.paused || ['waiting', 'buffering'].includes(state.reason)) : !this.video.paused;
+    const state = this.snapshot.state, pending = this.pending;
+    if (!this.roomMode) return !this.video.paused;
+    // Our own in-flight play/pause first, so a quick double press undoes itself.
+    if (pending && ['play', 'pause'].includes(pending.action) && this.now() - pending.at < PENDING_TIMEOUT) return pending.action === 'play';
+    return !!state && (!state.paused || ['waiting', 'buffering'].includes(state.reason));
   }
   toggle() { return this.dispatch({ action: this.intendsToPlay ? 'pause' : 'play' }); }
   failed() { this.mediaError = true; this.readiness = {}; this.report(); }
@@ -171,7 +201,11 @@ export class WatchTransport {
     const serverNow = this.serverNow();
     const target = timeline(s.state, serverNow);
     target.position = Math.min(v.duration, target.position);
+    // Our own pause/seek is in flight: hold still until the room acknowledges it.
+    if (this.pending && ['pause', 'seek'].includes(this.pending.action) && this.now() - this.pending.at < PENDING_TIMEOUT) { v.pause(); this.report(); return; }
     const startDue = !s.state.paused && serverNow >= s.state.at - this.playLatency;
+    const continuing = this.continuing === s.state.revision && !v.paused;
+    if (!startDue && continuing) { this.report(); return; }
     if (!s.state.paused && !startDue) this.scheduleStart(s.state.at - this.playLatency - serverNow);
     if (!startDue) v.pause();
     if (this.applyingRemote?.seeking && !v.seeking) this.applyingRemote.seeking = false;
@@ -180,7 +214,10 @@ export class WatchTransport {
     const playing = target.shouldPlay && !v.paused;
     const raw = target.position - v.currentTime;
     this.error = playing && this.error != null && Math.abs(raw - this.error) < .5 ? this.error * .6 + raw * .4 : raw;
-    const correction = drift(target.position, target.position - this.error, !target.shouldPlay, s.state.rate, this.correcting);
+    let correction = drift(target.position, target.position - this.error, !target.shouldPlay, s.state.rate, this.correcting);
+    // A crossed pause/play or a late start leaves a few hundred ms: jump inside the buffer.
+    if (playing && correction.action === 'rate' && Math.abs(this.error) > LOCAL_SEEK_THRESHOLD && inBuffer(v, target.position))
+      correction = { action: 'seek', position: target.position };
     if (correction.action === 'seek' && (!startDue || target.shouldPlay)) {
       const local = target.shouldPlay && inBuffer(v, correction.position);
       this.log({ event: 'correct-seek', errorMs: Math.round(raw * 1000), local, position: round(correction.position) });

@@ -10,9 +10,10 @@ final class WatchRoomTests: XCTestCase {
         var room: WatchRoom!
         let host = UUID(), guest = UUID()
         var welcome: [String: Any] = [:], joined: [String: Any] = [:]
-        init(configuration: WatchRoom.Configuration? = nil) {
+        init(configuration: WatchRoom.Configuration? = nil, maxPeers: Int? = nil) {
             var config = configuration ?? WatchRoom.Configuration()
             if configuration == nil { config.burst = 10000 }
+            if let maxPeers { config.maxPeers = maxPeers }
             room = WatchRoom(now: { [unowned self] in self.time }, configuration: config)
             room.send = { [unowned self] id, value in self.messages[id, default: []].append(value) }
             room.closeSocket = { [unowned self] id, code in self.closes.append((id, code)) }
@@ -60,7 +61,7 @@ final class WatchRoomTests: XCTestCase {
         XCTAssertTrue(h.peers.allSatisfy { $0["ready"] as? Bool == false })
     }
     func testJoinReplacesDisconnectedGuestAndRevokesOldReservation() {
-        let h = Harness(); h.pair(); h.room.disconnected(h.guest)
+        let h = Harness(maxPeers: 2); h.pair(); h.room.disconnected(h.guest)
         let replacement = UUID(); h.room.connected(replacement)
         h.send(replacement, "join", ["code": h.room.code!, "name": "Replacement"])
         XCTAssertEqual(h.peers.count, 2)
@@ -70,6 +71,56 @@ final class WatchRoomTests: XCTestCase {
         let extra = UUID(); h.room.connected(extra)
         h.send(extra, "join", ["code": h.room.code!, "name": "Third"])
         XCTAssertEqual(h.error(extra), "full")
+    }
+    func testCrossedPauseAndUnseenPlayContinueTheRunningTimeline() throws {
+        let h = Harness(); h.prepare()
+        h.control(h.host, "play"); let playing = h.room.state.revision
+        h.time += 10_400                                    // 10 s into playback
+        h.control(h.host, "pause"); XCTAssertTrue(h.room.state.paused)
+        XCTAssertEqual(h.room.state.position, 10, accuracy: 0.001)
+        h.time += 300
+        h.control(h.guest, "play", revision: playing)      // sent before the guest saw the pause
+        XCTAssertFalse(h.room.state.paused); XCTAssertEqual(h.room.state.at, h.time)
+        XCTAssertEqual(h.room.state.position, 10.3, accuracy: 0.001, "as if the pause never happened")
+        let snapshot = try XCTUnwrap(h.messages[h.guest]?.last { $0["type"] as? String == "snapshot" })
+        let ack = try XCTUnwrap(snapshot["lastControl"] as? [String: Any])
+        XCTAssertEqual(ack["by"] as? String, h.joined["participantId"] as? String)
+        XCTAssertEqual(ack["action"] as? String, "play"); XCTAssertEqual(ack["revision"] as? Int, playing)
+        // A play that had seen the pause is an ordinary scheduled start from the paused spot.
+        h.time += 1000; h.control(h.host, "pause"); let paused = h.room.state.position
+        h.control(h.guest, "play"); XCTAssertEqual(h.room.state.position, paused); XCTAssertEqual(h.room.state.at, h.time + 400)
+    }
+    func testOwnPauseIsNotUndoneAndOldUndoExpires() {
+        let h = Harness(); h.prepare()
+        h.control(h.host, "play"); let playing = h.room.state.revision
+        h.time += 5000; h.control(h.host, "pause"); let paused = h.room.state.position
+        h.control(h.host, "play", revision: playing)
+        XCTAssertEqual(h.room.state.position, paused); XCTAssertEqual(h.room.state.at, h.time + 400)
+        h.time += 1000; h.control(h.guest, "pause"); let again = h.room.state.position
+        h.time += 4000; h.control(h.host, "play", revision: playing)
+        XCTAssertEqual(h.room.state.position, again, "a pause older than the undo window stays")
+    }
+    func testMediaStartsAtSharedPosition() {
+        let h = Harness(); h.pair()
+        h.send(h.host, "media", ["descriptor": Self.catalog, "position": 3327.5])
+        XCTAssertNil(h.error(h.host)); XCTAssertEqual(h.room.state.position, 3327.5); XCTAssertTrue(h.room.state.paused)
+        h.send(h.host, "media", ["descriptor": Self.local, "position": 1e5]); XCTAssertEqual(h.room.state.position, 120)
+        h.send(h.host, "media", ["descriptor": Self.catalog, "position": -1]); XCTAssertEqual(h.error(h.host), "bad_message")
+    }
+    func testThreeViewersAllReadyAndOneLeavingLetsTheOthersContinue() {
+        let h = Harness(); h.pair()
+        let third = UUID(); h.room.connected(third); h.send(third, "join", ["name": "Third", "code": h.room.code!])
+        XCTAssertEqual(h.peers.count, 3)
+        h.send(h.host, "media", ["descriptor": Self.catalog]); h.ready(h.host); h.ready(h.guest)
+        h.control(h.host, "play"); XCTAssertEqual(h.room.state.reason, "waiting")
+        h.ready(third, duration: 125); XCTAssertEqual(h.error(third), "mismatch"); XCTAssertTrue(h.room.state.paused)
+        h.ready(third, duration: 120.5); XCTAssertFalse(h.room.state.paused)
+        h.time += 2000; h.room.disconnected(third)
+        XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "disconnect")
+        h.ready(h.host); h.ready(h.guest); XCTAssertFalse(h.room.state.paused, "the two remaining viewers continue")
+        // The same person coming back replaces their own reservation.
+        let back = UUID(); h.room.connected(back); h.send(back, "join", ["name": "Third", "code": h.room.code!])
+        XCTAssertEqual(h.peers.count, 3)
     }
     func testPersistentHostIsReservedBeforeAdmission() {
         var config = WatchRoom.Configuration(); config.persistentCode = "0123456789AB"
@@ -91,7 +142,7 @@ final class WatchRoomTests: XCTestCase {
     }
 
     func testCreateJoinPrivateTokensAndSingleRoomCapacity() throws {
-        let h = Harness(); h.pair()
+        let h = Harness(maxPeers: 2); h.pair()
         XCTAssertEqual(h.room.barrier, 2); XCTAssertTrue(h.room.state.paused); XCTAssertNil(h.room.media)
         XCTAssertEqual((h.joined["peers"] as? [Any])?.count, 2)
         let token = try XCTUnwrap(h.welcome["resumeToken"] as? String)
@@ -165,7 +216,9 @@ final class WatchRoomTests: XCTestCase {
         XCTAssertNil(h.error(h.host)); XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "waiting")
         let revision = h.room.state.revision, count = h.messages[h.host]!.count
         h.control(h.guest, "play", revision: 0)
-        XCTAssertEqual(h.room.state.revision, revision); XCTAssertEqual(h.messages[h.host]!.count, count)
+        // No new revision, only the acknowledgement broadcast.
+        XCTAssertEqual(h.room.state.revision, revision); XCTAssertEqual(h.messages[h.host]!.count, count + 1)
+        XCTAssertEqual(h.room.lastControl?.action, "play")
         h.ready(h.host); XCTAssertTrue(h.room.state.paused)
         h.ready(h.guest); XCTAssertFalse(h.room.state.paused); XCTAssertEqual(h.room.state.at, h.time + 400)
     }
@@ -175,7 +228,7 @@ final class WatchRoomTests: XCTestCase {
         XCTAssertEqual(h.room.state.reason, "pause"); XCTAssertTrue(h.room.state.paused)
         let revision = h.room.state.revision, count = h.messages[h.host]!.count
         h.control(h.host, "pause", revision: 0)
-        XCTAssertEqual(h.room.state.revision, revision + 1); XCTAssertEqual(h.messages[h.host]!.count, count + 1)
+        XCTAssertEqual(h.room.state.revision, revision); XCTAssertEqual(h.messages[h.host]!.count, count + 1)
         h.ready(h.host); h.ready(h.guest)
         XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.reason, "pause")
     }

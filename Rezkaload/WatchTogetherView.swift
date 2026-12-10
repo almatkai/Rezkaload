@@ -13,7 +13,7 @@ struct WatchTogetherView: View {
                 Button("Готово") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if let partner = watch.partnerName {
-                Text("Собеседник: \(partner)").font(.headline)
+                Text((partner.contains(",") ? "Участники: " : "Собеседник: ") + partner).font(.headline)
                 Text(watch.partnerStatus).foregroundStyle(.secondary)
                 Text(watch.media?.title ?? "Видео ещё не выбрано")
             } else {
@@ -32,7 +32,7 @@ struct WatchTogetherView: View {
                 }
             }
             Text(watch.status).font(.callout).foregroundStyle(.secondary)
-            Text("Включите Tailscale на обоих компьютерах и используйте одну сеть.")
+            Text("Пригласить можно нескольких человек (до 7): отправьте им это приглашение. Tailscale должен быть включён у всех, в одной сети.")
                 .font(.caption).foregroundStyle(.secondary)
             if watch.localChoiceNeeded { Button("Выбрать свою копию файла…") { watch.chooseMatchingFile() } }
             if watch.partnerName != nil { Button("Забыть собеседника", role: .destructive) { watch.forgetPartner() } }

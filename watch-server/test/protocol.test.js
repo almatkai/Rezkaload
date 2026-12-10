@@ -165,7 +165,11 @@ test('playing seek holds target until both acknowledge newest barrier; old ready
 test('old revision controls are last-writer-wins; stale epoch always rejected', async t => {
   const { host, guest, state } = await prepared(t);
   let s = await host.control(state, 'play');
-  for (const action of ['play', 'seek', 'rate']) {
+  // A play while already playing is acknowledged without a new revision.
+  const repeated = await guest.request('control', { epoch: s.epoch, revision: state.state.revision, action: 'play' });
+  assert.equal(repeated.state.revision, s.state.revision);
+  assert.equal(repeated.lastControl.by, guest.participantId);
+  for (const action of ['seek', 'rate']) {
     const fields = { epoch: s.epoch, revision: state.state.revision, action, ...(action === 'seek' ? { position: 4 } : {}), ...(action === 'rate' ? { rate: 1.25 } : {}) };
     const previous = s;
     s = await guest.request('control', fields);
@@ -224,7 +228,9 @@ test('play while buffering waits without error, repeated play is a no-op, then b
   guest.send('control', { epoch: s.epoch, revision: 0, action: 'play' });
   guest.send('ping', { t0: 1 });
   await guest.wait('pong', m => m.t0 === 1, mark);
-  assert.deepEqual(guest.messages.slice(mark).map(m => m.type), ['pong']);
+  // Acknowledged (lastControl) without a new revision.
+  assert.deepEqual(guest.messages.slice(mark).map(m => m.type), ['snapshot', 'pong']);
+  assert.equal(guest.messages[mark].state.revision, revision);
   s = await host.ready(s);
   assert.equal(s.state.revision, revision); assert.equal(s.state.paused, true);
   s = await guest.ready(s); assertScheduled(s);
@@ -232,14 +238,15 @@ test('play while buffering waits without error, repeated play is a no-op, then b
   assert.ok(!guest.messages.some(m => m.type === 'error'));
 });
 
-test('pause while waiting prevents auto-start and broadcasts even when already paused', async t => {
+test('pause while waiting prevents auto-start; a repeated pause is acknowledged without a new revision', async t => {
   const { host, guest, state } = await prepared(t);
   let s = await guest.ready(state, { ready: false, buffering: true });
   s = await host.control(s, 'play');
   s = await guest.control(s, 'pause', { revision: 0 });
   assert.equal(s.state.reason, 'pause'); assert.equal(s.state.paused, true);
   const revision = s.state.revision;
-  s = await host.control(s, 'pause', { revision: 0 }); assert.equal(s.state.revision, revision + 1);
+  s = await host.control(s, 'pause', { revision: 0 }); assert.equal(s.state.revision, revision);
+  assert.equal(s.lastControl.by, host.participantId);
   s = await host.ready(s); s = await guest.ready(s);
   assert.equal(s.state.paused, true); assert.equal(s.state.reason, 'pause');
 });
@@ -326,4 +333,63 @@ test('pause freezes an advancing timeline rather than seeking to supplied client
   assert.ok(paused.state.position > 0);
   assert.ok(Math.abs(paused.state.position - (paused.state.at - playing.state.at) / 1000) < 0.01);
   await host.fail('control', { epoch: paused.epoch, revision: paused.state.revision, action: 'play', position: 99 }, 'bad_message');
+});
+
+test('crossed pause and play: the unseen play cancels the pause and the running timeline continues', async t => {
+  const { host, guest, state } = await prepared(t, { startDelayMs: 0 });
+  const playing = await host.control(state, 'play');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  const paused = await host.control(playing, 'pause');
+  assert.equal(paused.state.paused, true);
+  // The guest had not seen the pause yet (its revision is the playing one).
+  const resumed = await guest.control(playing, 'play');
+  assert.equal(resumed.state.paused, false);
+  assert.equal(resumed.state.reason, 'play');
+  assert.ok(resumed.state.at <= resumed.serverTime, 'no scheduled restart delay');
+  const expected = playing.state.position + (resumed.state.at - playing.state.at) / 1000;
+  assert.ok(Math.abs(resumed.state.position - expected) < 0.05, 'continues as if the pause never happened');
+  // A play that had seen the pause is an ordinary scheduled start from the paused position.
+  const again = await host.control(resumed, 'pause');
+  const fresh = await guest.control(again, 'play');
+  assert.equal(fresh.state.position, again.state.position);
+});
+
+test('a play from the participant who paused does not undo their own pause', async t => {
+  const { host, state } = await prepared(t);
+  const playing = await host.control(state, 'play');
+  const paused = await host.control(playing, 'pause');
+  const play = await host.control(playing, 'play');
+  assert.equal(play.state.position, paused.state.position);
+  assertScheduled(play);
+});
+
+test('media can start at the shared position instead of 00:00', async t => {
+  const { host } = await pair(t);
+  const s = await host.request('media', { descriptor: catalog, position: 3327.5 });
+  assert.equal(s.state.position, 3327.5);
+  assert.equal(s.state.paused, true);
+  const capped = await host.request('media', { descriptor: local, position: 1e5 });
+  assert.equal(capped.state.position, local.duration);
+  await host.fail('media', { descriptor: catalog, position: -1 }, 'bad_message');
+});
+
+test('three viewers: everyone connected must be ready, and one leaving lets the others continue', async t => {
+  const { client, host, guest, welcome } = await pair(t);
+  const third = await client();
+  const joined = await third.request('join', { code: welcome.code, name: 'Third' }, 'welcome');
+  assert.equal(joined.peers.length, 3);
+  let s = await host.request('media', { descriptor: catalog });
+  s = await host.ready(s); s = await guest.ready(s);
+  s = await host.control(s, 'play');
+  assert.equal(s.state.paused, true); assert.equal(s.state.reason, 'waiting');
+  // A third duration that differs from the others is a mismatch.
+  await third.fail('ready', { epoch: s.epoch, barrier: s.barrier, ready: true, buffering: false, duration: 125 }, 'mismatch');
+  s = await third.ready(s, { duration: 120.5 });
+  assertScheduled(s);
+  const mark = host.messages.length;
+  third.ws.terminate();
+  await third.closed;
+  s = await host.wait('snapshot', m => m.state.reason === 'disconnect', mark);
+  s = await host.ready(s); s = await guest.ready(s);
+  assertScheduled(s);
 });

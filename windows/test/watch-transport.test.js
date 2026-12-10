@@ -32,8 +32,11 @@ test('watch transport solo buttons/slider/rate retain local behaviour without an
 });
 test('room toggle and button intent pause while waiting or buffering, play after explicit pause', async t => {
   const { transport, controls, video } = setup(t);
-  for (const reason of ['waiting', 'buffering', 'pause']) {
-    transport.update(snapshot({ state: { ...snapshot().state, reason } }));
+  for (const [index, reason] of ['waiting', 'buffering', 'pause'].entries()) {
+    // Each new state acknowledges our previous control, so it is applied rather than skipped.
+    const last = controls.at(-1);
+    transport.update(snapshot({ lastControl: last ? { by: 'self', action: last.action, revision: last.revision } : null,
+      state: { ...snapshot().state, revision: index + 1, reason } }));
     assert.equal(video.paused, true);
     assert.equal(transport.intendsToPlay, reason !== 'pause');
     await transport.toggle();
@@ -217,4 +220,50 @@ test('short buffers become ready after four continuous playable seconds', t => {
   clock(17000); video.readyState = 3; transport.tick();
   clock(20999); transport.tick(); assert.equal(readiness.at(-1).ready, false);
   clock(21000); transport.tick(); assert.equal(readiness.at(-1).ready, true);
+});
+
+test('last action wins: our in-flight control skips a crossed state until it is acknowledged', async t => {
+  const { transport, video, clock, controls } = setup(t);
+  const playing = snapshot({ state: { ...snapshot().state, paused: false, at: 1000, revision: 3, reason: 'play' } });
+  transport.update(playing); transport.tick(); await Promise.resolve();
+  assert.equal(video.paused, false);
+  // A peer paused (revision 4) while our toggle → pause was in flight, then we toggled again → play.
+  await transport.toggle();
+  assert.equal(controls.at(-1).action, 'pause');
+  await transport.toggle();
+  assert.equal(controls.at(-1).action, 'play', 'a quick double press follows our own intent, not the stale state');
+  const crossed = snapshot({ lastControl: { by: 'peer', action: 'pause', revision: 3 },
+    state: { ...playing.state, paused: true, position: 0.2, at: 1200, revision: 4, reason: 'pause' } });
+  transport.update(crossed);
+  assert.equal(transport.snapshot.state.revision, 3, 'the crossed pause is skipped');
+  // The room acknowledges our play and continues the running timeline: no pause in between.
+  clock(1300);
+  video.paused = false;
+  const resumed = snapshot({ lastControl: { by: 'self', action: 'play', revision: 3 },
+    state: { ...playing.state, paused: false, position: 0.3, at: 1300, revision: 6, reason: 'play' } });
+  const pauses = [];
+  video.addEventListener('pause', () => pauses.push(true));
+  transport.update(resumed);
+  assert.equal(transport.snapshot.state.revision, 6);
+  assert.equal(transport.pending, null);
+  assert.deepEqual(pauses, [], 'running playback continues into the acknowledged revision');
+});
+test('an unacknowledged control stops skipping after the timeout', async t => {
+  const { transport, clock } = setup(t);
+  transport.update(snapshot({ state: { ...snapshot().state, revision: 2, reason: 'pause' } }));
+  await transport.toggle();
+  transport.update(snapshot({ state: { ...snapshot().state, revision: 3, reason: 'seek', position: 5 } }));
+  assert.equal(transport.snapshot.state.revision, 2);
+  clock(1000 + 1600);
+  transport.update(snapshot({ state: { ...snapshot().state, revision: 3, reason: 'seek', position: 5 } }));
+  assert.equal(transport.snapshot.state.revision, 3);
+});
+test('room status names every viewer', t => {
+  const { transport, statuses } = setup(t);
+  const peers = [{ id: 'self', name: 'Me', connected: true, ready: true }, { id: 'a', name: 'Аня', connected: true, ready: true },
+    { id: 'b', name: 'Боря', connected: true, ready: false }];
+  transport.update(snapshot({ peers, state: { ...snapshot().state, revision: 2, reason: 'waiting' } }));
+  assert.equal(statuses.at(-1), 'Ждём Боря: синхронизация');
+  transport.update(snapshot({ peers: peers.map(p => ({ ...p, ready: true })), state: { ...snapshot().state, paused: false, revision: 3, reason: 'play' } }));
+  assert.equal(statuses.at(-1), 'Вместе с Аня, Боря');
 });

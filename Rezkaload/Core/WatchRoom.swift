@@ -13,6 +13,10 @@ final class WatchRoom {
         var burst = 20.0
         var messagesPerSecond = 10.0
         var startDelayMS = 400.0
+        var maxPeers = 8
+        /// A play that was sent before its sender saw a peer's pause cancels that pause
+        /// (the running timeline continues as if it never happened) within this window.
+        var pauseUndoMS = 3_000.0
     }
     private final class Connection {
         let id: UUID
@@ -61,6 +65,11 @@ final class WatchRoom {
     private(set) var state: WatchTimeline
     private var desiredPlaying = false
     private var stopped = false
+    /// The last accepted control, echoed in every snapshot: a client that sent a control skips
+    /// intermediate states until it sees its own action acknowledged (last action wins).
+    private(set) var lastControl: (by: String, action: String, revision: Int)?
+    /// The running timeline a pause interrupted, so an unseen concurrent play can undo the pause.
+    private var pauseUndo: (revision: Int, by: String, running: WatchTimeline, at: Double)?
 
     init(now: @escaping () -> Double, configuration: Configuration = Configuration()) {
         self.now = now; config = configuration
@@ -88,7 +97,8 @@ final class WatchRoom {
         guard let connection = connections.removeValue(forKey: id), let peer = connection.peer,
               peer.connection == id, code != nil else { return }
         peer.connection = nil; peer.ready = false; peer.buffering = false; peer.expires = now() + config.reservationMS
-        desiredPlaying = false; newBarrier(); update(paused: true, reason: "disconnect"); broadcast()
+        // The others resume by themselves once every remaining viewer is ready again.
+        desiredPlaying = desiredPlaying || !state.paused; newBarrier(); update(paused: true, reason: "disconnect"); broadcast()
     }
     private func emit(_ id: UUID, _ fields: JSON) {
         var value = fields; value["v"] = 1; send(id, value)
@@ -110,16 +120,19 @@ final class WatchRoom {
         switch type {
         case "media":
             guard peer.isHost else { error(id, "forbidden"); return }
-            media = message["descriptor"] as? JSON; epoch += 1; newBarrier(); desiredPlaying = false
+            media = message["descriptor"] as? JSON; epoch += 1; newBarrier(); desiredPlaying = false; pauseUndo = nil
             for item in peers { item.buffering = false; item.duration = nil }
-            update(paused: true, position: 0, rate: 1, reason: "media"); broadcast()
+            // The host shares where it is (or its bookmark), so the room does not restart from 00:00.
+            let start = media == nil ? 0 : max(0, Self.number(message["position"]) ?? 0)
+            let limit = media?["kind"] as? String == "local" ? (media?["duration"] as? Double ?? .infinity) : .infinity
+            update(paused: true, position: min(start, limit), rate: 1, reason: "media"); broadcast()
         case "ready": ready(connection, message)
         case "control": control(connection, message)
         case "close": if peer.isHost { close(reason: "host_closed") } else { error(id, "forbidden") }
         case "leave":
             if peer.isHost { close(reason: "host_left"); return }
             connection.peer = nil; peer.connection = nil; peers.removeAll { $0 === peer }
-            desiredPlaying = false; newBarrier(); update(paused: true, reason: "disconnect")
+            desiredPlaying = desiredPlaying || !state.paused; newBarrier(); update(paused: true, reason: "disconnect")
             emit(id, ["type": "closed", "reason": "left"]); closeSocket(id, 1000); broadcast()
         default: break
         }
@@ -141,8 +154,14 @@ final class WatchRoom {
         }
         guard let code, (try? WatchProtocol.roomCode(message["code"] as! String)) == (try? WatchProtocol.roomCode(code)), !expire() else { error(id, "not_found"); return }
         if message["type"] as? String == "join" {
-            peers.removeAll { !$0.isHost && $0.connection == nil }
-            guard peers.count < 2 else { error(id, "full"); return }
+            // A returning viewer (same name, disconnected) replaces their own old reservation;
+            // otherwise a disconnected guest is replaced only when the room is full.
+            let joining = (message["name"] as! String).trimmingCharacters(in: .whitespacesAndNewlines)
+            peers.removeAll { !$0.isHost && $0.connection == nil && $0.name == joining }
+            if peers.count >= config.maxPeers, let stale = peers.first(where: { !$0.isHost && $0.connection == nil }) {
+                peers.removeAll { $0 === stale }
+            }
+            guard peers.count < config.maxPeers else { error(id, "full"); return }
             let peer = Peer(name: message["name"] as! String, isHost: false); peers.append(peer); attach(connection, peer)
         } else {
             guard let peer = peers.first(where: { $0.id == message["participantId"] as? String }),
@@ -171,9 +190,14 @@ final class WatchRoom {
             return peers.contains { $0.duration == nil || abs($0.duration! - duration) > 0.5 }
         }
         let values = peers.compactMap(\.duration)
-        return values.count == 2 && abs(values[0] - values[1]) > 2
+        return (values.max() ?? 0) - (values.min() ?? 0) > 2
     }
-    private var allReady: Bool { media != nil && peers.count == 2 && peers.allSatisfy { $0.connection != nil && $0.ready && !$0.buffering } && !mismatch }
+    /// Everyone connected is ready (at least two viewers). A disconnected viewer keeps a
+    /// reservation but does not hold the others back.
+    private var allReady: Bool {
+        let online = peers.filter { $0.connection != nil }
+        return media != nil && online.count >= 2 && online.allSatisfy { $0.ready && !$0.buffering } && !mismatch
+    }
     private func update(paused: Bool? = nil, position: Double? = nil, rate: Double? = nil, at: Double? = nil, reason: String) {
         state = WatchTimeline(revision: state.revision + 1, paused: paused ?? state.paused,
                               position: position ?? min(commonDuration, state.position(at: now())), rate: rate ?? state.rate, at: at ?? now(), reason: reason)
@@ -189,10 +213,9 @@ final class WatchRoom {
         peer.buffering = buffering
         if let duration = message["duration"] as? Double { peer.duration = duration }
         peer.ready = message["ready"] as! Bool && !buffering
-        let other = peers.first { $0 !== peer }
         let differs: Bool
         if media["kind"] as? String == "local" { differs = peer.duration == nil || abs(peer.duration! - (media["duration"] as! Double)) > 0.5 }
-        else if let a = peer.duration, let b = other?.duration { differs = abs(a - b) > 2 }
+        else if let a = peer.duration { differs = peers.contains { $0 !== peer && $0.duration.map { abs(a - $0) > 2 } == true } }
         else { differs = false }
         if peer.ready && differs { peer.ready = false; error(id, "mismatch") }
         if !allReady && !state.paused { desiredPlaying = true; update(paused: true, reason: peer.buffering ? "buffering" : "waiting") }
@@ -200,17 +223,29 @@ final class WatchRoom {
         broadcast()
     }
     private func control(_ connection: Connection, _ message: JSON) {
-        let id = connection.id, action = message["action"] as! String
+        let id = connection.id, action = message["action"] as! String, peer = connection.peer!
         guard message["epoch"] as? Int == epoch else { emit(id, snapshot()); error(id, "stale"); return }
         guard media != nil else { error(id, "not_ready"); return }
+        // `revision` is the last state the sender had seen. Controls are last-writer-wins; the
+        // revision only tells whether the sender had seen the changes made since.
+        let seen = message["revision"] as! Int
+        lastControl = (peer.id, action, seen)
         switch action {
-        case "pause": desiredPlaying = false; update(paused: true, reason: "pause")
+        case "pause":
+            if !state.paused { pauseUndo = (state.revision + 1, peer.id, state, now()) }
+            if state.paused && !desiredPlaying { break }
+            desiredPlaying = false; update(paused: true, reason: "pause")
         case "play":
-            if !allReady {
-                let changed = !desiredPlaying || !state.paused || state.reason != "waiting"
+            if let undo = pauseUndo, undo.revision == state.revision, seen < undo.revision, undo.by != peer.id,
+               now() - undo.at <= config.pauseUndoMS, allReady {
+                // Pause and play crossed on the wire: the play wins and the pause never happened.
                 desiredPlaying = true
-                guard changed else { return }
-                update(paused: true, reason: "waiting")
+                update(paused: false, position: min(commonDuration, undo.running.position(at: now())), rate: undo.running.rate, at: now(), reason: "play")
+            } else if !state.paused {
+                desiredPlaying = true
+            } else if !allReady {
+                desiredPlaying = true
+                if state.reason != "waiting" { update(paused: true, reason: "waiting") }
             } else {
                 desiredPlaying = true; update(paused: false, at: now() + config.startDelayMS, reason: "play")
             }
@@ -221,11 +256,13 @@ final class WatchRoom {
         case "rate": update(rate: message["rate"] as? Double, at: now() + (state.paused ? 0 : config.startDelayMS), reason: "rate")
         default: return
         }
+        // Always broadcast, even without a state change: it carries the sender's acknowledgement.
         broadcast()
     }
     func snapshot() -> JSON {
         ["type": "snapshot", "code": code ?? "", "serverTime": now(), "epoch": epoch, "barrier": barrier,
          "media": media as Any? ?? NSNull(), "state": ["revision": state.revision, "paused": state.paused, "position": state.position, "rate": state.rate, "at": state.at, "reason": state.reason],
+         "lastControl": lastControl.map { ["by": $0.by, "action": $0.action, "revision": $0.revision] as JSON } ?? NSNull(),
          "peers": peers.map { peer -> JSON in
              var value: JSON = ["id": peer.id, "name": peer.name, "isHost": peer.isHost, "connected": peer.connection != nil, "ready": peer.ready, "buffering": peer.buffering]
              if let duration = peer.duration { value["duration"] = duration }; return value
@@ -309,7 +346,8 @@ final class WatchRoom {
             && (m["participantId"] as? String)?.range(of: "^[0-9a-f-]{36}$", options: .regularExpression) != nil
             && (m["resumeToken"] as? String)?.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil
         case "ping": return keys("t0") && (number(m["t0"]).map { $0 >= 0 } ?? false)
-        case "media": return keys("descriptor") && (m["descriptor"] is NSNull || (m["descriptor"] as? JSON).map(validDescriptor) == true)
+        case "media": return keys("descriptor", "position") && (m["descriptor"] is NSNull || (m["descriptor"] as? JSON).map(validDescriptor) == true)
+            && (m["position"] == nil || (number(m["position"]).map { $0 >= 0 && $0 <= 604800 } ?? false))
         case "ready": return keys("epoch", "barrier", "ready", "buffering", "duration") && integer(m["epoch"]) && integer(m["barrier"]) && boolean(m["ready"]) && boolean(m["buffering"]) && (m["duration"] == nil || duration(m["duration"]))
         case "control":
             guard keys("epoch", "revision", "action", "position", "rate"), integer(m["epoch"]), integer(m["revision"]), let action = m["action"] as? String, ["play", "pause", "seek", "rate"].contains(action) else { return false }

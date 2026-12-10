@@ -61,7 +61,7 @@ test('host rights are never transferred on disconnect; native host can resume us
 });
 
 test('unknown room, invalid/foreign token or id, and already-connected resume are rejected', async t => {
-  const { client, host, guest, welcome, joined } = await pair(t);
+  const { client, host, guest, welcome, joined } = await pair(t, { maxPeers: 2 });
   const extra = await client();
   await extra.fail('join', { code: '0000-0000-0000', name: 'Other' }, 'not_found');
   await extra.fail('resume', resumeFields(joined), 'forbidden');
@@ -76,7 +76,7 @@ test('unknown room, invalid/foreign token or id, and already-connected resume ar
 });
 
 test('v2: join with the right code replaces a disconnected guest reservation; connected guest means full', async t => {
-  const { client, host, guest, welcome, joined } = await pair(t);
+  const { client, host, guest, welcome, joined } = await pair(t, { maxPeers: 2 });
   const third = await client();
   await third.fail('join', { code: welcome.code, name: 'Third' }, 'full');
   const mark = host.messages.length;

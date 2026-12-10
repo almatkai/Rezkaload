@@ -231,6 +231,14 @@ struct WatchMessage: Decodable {
     var media: WatchMedia?
     var state: WatchTimeline?
     var peers: [WatchPeer]?
+    var lastControl: WatchControlAck?
+}
+
+/// The last control the room accepted; its sender skips intermediate states until it sees it.
+struct WatchControlAck: Decodable, Equatable {
+    let by: String
+    let action: String
+    let revision: Int
 }
 
 /// AVKit and keyboard transport share this interception point. With no handler the
