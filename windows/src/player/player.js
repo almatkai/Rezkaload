@@ -277,11 +277,18 @@ $('toggle').onclick = () => action(() => transport.toggle());
 $('back').onclick = () => seekBy(-10);
 $('forward').onclick = () => seekBy(10);
 let suppressClick = false;
+let clickTimer = null;
 video.onclick = () => {
   if (suppressClick) { suppressClick = false; return; }
-  action(() => transport.toggle());
+  // Wait briefly so a double click (fullscreen) does not also toggle play/pause.
+  clearTimeout(clickTimer);
+  clickTimer = setTimeout(() => { clickTimer = null; action(() => transport.toggle()); }, 220);
 };
-video.ondblclick = () => action(() => toggleFullscreen());
+video.ondblclick = () => {
+  clearTimeout(clickTimer);
+  clickTimer = null;
+  action(() => toggleFullscreen());
+};
 video.onplay = renderPlaying;
 video.onended = () => {
   resumePending = false;
@@ -404,13 +411,25 @@ function wake() {
   scheduleHide();
 }
 let lastPointer = null;
-document.addEventListener("pointermove", (e) => {
+function pointerMoved(e) {
   const last = lastPointer;
-  lastPointer = { x: e.clientX, y: e.clientY, sx: e.screenX, sy: e.screenY };
-  if (last && (last.x === e.clientX && last.y === e.clientY || last.sx === e.screenX && last.sy === e.screenY)) return;
+  lastPointer = { x: e.clientX, y: e.clientY };
+  // Chromium repeats pointermove at the same place when the layout under a still cursor
+  // changes (the panel hiding, subtitles moving). Only a real cursor move may reveal it.
+  // Screen coordinates are deliberately not compared: Chromium sometimes reports them
+  // unchanged for a real move (display scaling, inactive window), and that killed every
+  // move except the first one after re-entering the window.
+  if (last && last.x === e.clientX && last.y === e.clientY) return;
+  wake();
+}
+document.addEventListener("pointermove", pointerMoved, { passive: true });
+document.addEventListener("pointerrawupdate", pointerMoved, { passive: true });
+for (const event of ["pointerdown", "wheel", "keydown"]) document.addEventListener(event, wake, { passive: true });
+document.documentElement.addEventListener("pointerenter", (e) => {
+  if (e.pointerType && e.pointerType !== "mouse") return;
+  lastPointer = null;
   wake();
 }, { passive: true });
-for (const event of ["pointerdown", "wheel", "keydown"]) document.addEventListener(event, wake, { passive: true });
 document.documentElement.addEventListener("mouseleave", () => { lastPointer = null; if (!shouldStayVisible()) setIdle(true); });
 window.addEventListener("resize", () => renderPosition());
 $("tracks").onchange = () => selectTrack($("tracks").value);
