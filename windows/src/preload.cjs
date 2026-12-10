@@ -22,6 +22,7 @@ const methods = [
   "subtitleText",
   "playerSave",
   "playerWindow",
+  "cursorPoint",
   "playerExternal",
   "playerDownload",
   "update",

@@ -1115,6 +1115,15 @@ function installIPC() {
       await persistPrefs();
     },
   );
+  // The panel's own events can go missing while the video window owns the screen.
+  // This lets a hidden player notice a real cursor move without waiting for one.
+  handle("cursorPoint", ["player"], (e) => {
+    const win = windows.get(e.sender.id)?.win;
+    if (!win || win.isDestroyed()) return null;
+    const point = screen.getCursorScreenPoint(), b = win.getBounds();
+    return { x: point.x, y: point.y,
+      inside: point.x >= b.x && point.x < b.x + b.width && point.y >= b.y && point.y < b.y + b.height };
+  });
   handle("playerWindow", ["player"], (e, action) => {
     const win = windows.get(e.sender.id).win;
     const p = player(e);

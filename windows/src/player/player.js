@@ -391,6 +391,9 @@ for (const node of document.querySelectorAll("#controls .bar button"))
 function shouldStayVisible() {
   return !$("menu").hidden || drag || seekTarget != null ||
     document.querySelector("dialog[open]") ||
+    // The panel hides only when the pointer is away from it: it used to vanish from
+    // under a cursor resting on a button, and the button could not be pressed.
+    $("controls").matches(":hover") ||
     $("controls").contains(document.activeElement) && document.activeElement !== document.body && document.activeElement.matches(":focus-visible");
 }
 function setIdle(idle) {
@@ -413,18 +416,23 @@ function wake() {
 }
 let lastPointer = null;
 function pointerMoved(e) {
-  const last = lastPointer;
-  lastPointer = { x: e.clientX, y: e.clientY };
-  // Chromium repeats pointermove at the same place when the layout under a still cursor
-  // changes (the panel hiding, subtitles moving). Only a real cursor move may reveal it.
-  // Screen coordinates are deliberately not compared: Chromium sometimes reports them
-  // unchanged for a real move (display scaling, inactive window), and that killed every
-  // move except the first one after re-entering the window.
-  if (last && last.x === e.clientX && last.y === e.clientY) return;
+  // Chromium repeats pointermove after layout changes under a still cursor (the panel
+  // hiding, subtitles moving); those events report zero movement. Their client
+  // coordinates can still change by rounding, so only real movement may reveal the
+  // panel — and a real move must never be swallowed by coincidentally equal pixels.
+  const hasMovement = Number.isFinite(e.movementX) && Number.isFinite(e.movementY);
+  if (hasMovement) {
+    if (e.movementX === 0 && e.movementY === 0) return;
+  } else {
+    const last = lastPointer;
+    lastPointer = { x: e.clientX, y: e.clientY };
+    if (last && last.x === e.clientX && last.y === e.clientY) return;
+  }
   wake();
 }
 document.addEventListener("pointermove", pointerMoved, { passive: true });
 document.addEventListener("pointerrawupdate", pointerMoved, { passive: true });
+document.addEventListener("mousemove", pointerMoved, { passive: true });
 for (const event of ["pointerdown", "wheel", "keydown"]) document.addEventListener(event, wake, { passive: true });
 document.documentElement.addEventListener("pointerenter", (e) => {
   if (e.pointerType && e.pointerType !== "mouse") return;
@@ -432,6 +440,20 @@ document.documentElement.addEventListener("pointerenter", (e) => {
   wake();
 }, { passive: true });
 document.documentElement.addEventListener("mouseleave", () => { lastPointer = null; if (!shouldStayVisible()) setIdle(true); });
+window.addEventListener("focus", () => wake());
+// Windows can stop delivering pointer events to a video window (fullscreen, the
+// always-on-top mini player). While the panel is hidden, poll the real cursor: if it
+// moved inside this window, reveal the panel as if the event had arrived.
+let polledCursor = null;
+setInterval(async () => {
+  if (!document.body.classList.contains("idle")) { polledCursor = null; return; }
+  let point;
+  try { point = await api.cursorPoint(); } catch { return; }
+  if (!point || !point.inside) { polledCursor = null; return; }
+  const previous = polledCursor;
+  polledCursor = point;
+  if (previous && (previous.x !== point.x || previous.y !== point.y)) wake();
+}, 200);
 window.addEventListener("resize", () => renderPosition());
 $("tracks").onchange = () => selectTrack($("tracks").value);
 $("subtitle-file").onclick = () =>
