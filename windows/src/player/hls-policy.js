@@ -10,6 +10,8 @@ export function hlsConfig(defaults) {
   } });
   return {
     enableWorker: false,
+    // The first fragment starts loading while the media element is still being attached.
+    startFragPrefetch: true,
     maxBufferLength: 120,
     maxMaxBufferLength: 120,
     // A target, not an allocation/hard cap: 200 MiB covers ~14 Mbit/s for 120s.

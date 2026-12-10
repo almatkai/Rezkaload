@@ -999,7 +999,7 @@ function installIPC() {
       [...players.values()].reduce(
         (count, entry) => count + entry.requests.size,
         0,
-      ) >= 8
+      ) >= 12 // the player keeps the current fragment and 4 more loading in parallel
     )
       throw Error("Слишком много запросов");
     if (range && !/^bytes=\d+-\d*$/.test(range))

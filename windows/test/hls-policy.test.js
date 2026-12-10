@@ -93,3 +93,38 @@ test('IPC manifest loader honors LoadPolicy retries and cancellation, but does n
   cancelled.load({ url: 'fixture.m3u8' }, config, callbacks); await flush(); cancelled.destroy();
   t.mock.timers.tick(60000); await flush(); assert.equal(requests, 6);
 });
+
+test('player prefetch: a seek target loads alone, then the next fragments load in parallel and are served from memory', async () => {
+  const { Prefetcher } = await import('../src/player/loader.js');
+  const requests = [], cancelled = [], pending = new Map();
+  const api = {
+    playerRequest: (id, url) => new Promise((resolve) => { requests.push(url); pending.set(url, () => resolve({ url, data: new ArrayBuffer(8) })); }),
+    playerCancel: async (id) => { cancelled.push(id); },
+  };
+  const fragments = Array.from({ length: 40 }, (_, sn) => ({ sn, type: 'main', level: 0, url: `f${sn}.ts`, byteRangeStartOffset: undefined, byteRangeEndOffset: undefined }));
+  const prefetch = new Prefetcher(api);
+  prefetch.attach({ levels: [{ details: { startSN: 0, fragments } }] });
+  const Loader = createLoader(api, prefetch);
+  const config = { loadPolicy: { errorRetry: { maxNumRetry: 0 }, timeoutRetry: { maxNumRetry: 0 } } };
+  const load = (sn) => new Promise((resolve) => {
+    const frag = fragments[sn];
+    new Loader().load({ url: frag.url, frag, responseType: 'arraybuffer' }, config, { onSuccess: resolve, onError: resolve, onTimeout: resolve });
+  });
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+  // Seek to fragment 10: only that fragment is requested until it arrives.
+  const first = load(10); await flush();
+  assert.deepEqual(requests, ['f10.ts']);
+  pending.get('f10.ts')(); await first;
+  assert.deepEqual(requests, ['f10.ts', 'f11.ts', 'f12.ts', 'f13.ts', 'f14.ts']);
+  // The next fragment comes from the prefetch, and the window moves one further.
+  pending.get('f11.ts')();
+  await load(11);
+  assert.deepEqual(requests.slice(5), ['f15.ts']);
+  // A seek far away cancels the old window and again loads the target alone.
+  const far = load(30); await flush();
+  assert.equal(cancelled.length, 4);
+  assert.deepEqual(requests.slice(6), ['f30.ts']);
+  pending.get('f30.ts')(); await far;
+  assert.deepEqual(requests.slice(7), ['f31.ts', 'f32.ts', 'f33.ts', 'f34.ts']);
+  prefetch.reset();
+});

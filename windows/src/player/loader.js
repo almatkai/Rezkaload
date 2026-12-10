@@ -1,5 +1,66 @@
 // HLS transport is deliberately confined to a bounded, cancellable main IPC API.
-export function createLoader(api) {
+
+const rangeHeader = (start, end) =>
+  Number.isFinite(start) && Number.isFinite(end) && end > start ? `bytes=${start}-${end - 1}` : undefined;
+
+// hls.js loads one fragment at a time, so a stream runs at the speed of a single connection.
+// The prefetcher keeps the next fragments loading in parallel. After a seek (a fragment that
+// was not prefetched) that fragment loads alone with the whole connection, and only once it
+// has arrived do the following ones start, so the picture at the new position comes first.
+export class Prefetcher {
+  constructor(api, { ahead = 4 } = {}) {
+    Object.assign(this, { api, ahead, entries: new Map(), hls: null });
+  }
+  attach(hls) { this.hls = hls; }
+  key(url, range) { return url + '|' + (range ?? ''); }
+  // A main fragment request the prefetcher can answer; key loads and playlists are not.
+  fragment(context) {
+    const frag = context.frag;
+    if (!frag || frag.type !== 'main' || typeof frag.sn !== 'number' || context.url !== frag.url) return null;
+    return frag;
+  }
+  // Takes the prefetched entry for this request (or null) and drops entries outside the new window.
+  take(context, range) {
+    const frag = this.fragment(context);
+    if (!frag) return null;
+    for (const [key, entry] of this.entries)
+      if (entry.level !== frag.level || entry.sn < frag.sn || entry.sn > frag.sn + this.ahead) this.drop(key);
+    const key = this.key(context.url, range), entry = this.entries.get(key);
+    if (entry) this.entries.delete(key);
+    return entry ?? null;
+  }
+  // Keeps the fragments after `frag` loading; called once the requested fragment is on its way.
+  fill(context) {
+    const frag = this.fragment(context);
+    const details = frag && this.hls?.levels?.[frag.level]?.details;
+    if (!details?.fragments) return;
+    for (let sn = frag.sn + 1; sn <= frag.sn + this.ahead; sn++) {
+      const next = details.fragments[sn - details.startSN];
+      if (!next || next.sn !== sn || !next.url) continue;
+      const range = rangeHeader(next.byteRangeStartOffset, next.byteRangeEndOffset);
+      const key = this.key(next.url, range);
+      if (this.entries.has(key)) continue;
+      const entry = { sn, level: frag.level, id: crypto.randomUUID(), start: performance.now(), end: 0 };
+      entry.promise = this.api.playerRequest(entry.id, next.url, range).then((response) => {
+        entry.end = performance.now();
+        return response;
+      });
+      entry.promise.catch(() => { if (this.entries.get(key) === entry) this.entries.delete(key); });
+      this.entries.set(key, entry);
+    }
+  }
+  drop(key) {
+    const entry = this.entries.get(key);
+    this.entries.delete(key);
+    if (entry && !entry.end) this.api.playerCancel(entry.id).catch(() => {});
+  }
+  reset() {
+    for (const key of [...this.entries.keys()]) this.drop(key);
+    this.hls = null;
+  }
+}
+
+export function createLoader(api, prefetch = null) {
   return class IPCLoader {
     constructor() {
       this.id = crypto.randomUUID();
@@ -27,10 +88,10 @@ export function createLoader(api) {
       const attempt = this.attemptID = (this.attemptID ?? 0) + 1;
       this.id = crypto.randomUUID();
       this.stats.loading.start = performance.now();
-      const range =
-        context.rangeEnd > context.rangeStart
-          ? `bytes=${context.rangeStart}-${context.rangeEnd - 1}`
-          : undefined;
+      const range = rangeHeader(context.rangeStart, context.rangeEnd);
+      // A prefetched fragment is served from memory; a miss (start, seek) loads alone first.
+      const prefetched = attempt === 1 ? prefetch?.take(context, range) : null;
+      if (prefetched) { this.id = prefetched.id; this.stats.loading.start = prefetched.start; }
       const timeout =
         config.timeout ?? config.loadPolicy?.maxLoadTimeMs ?? 45000;
       this.timer = setTimeout(
@@ -42,13 +103,14 @@ export function createLoader(api) {
         },
         Math.min(timeout, 45000),
       );
-      api
-        .playerRequest(this.id, context.url, range)
+      if (prefetched) prefetch.fill(context);
+      (prefetched?.promise ?? api.playerRequest(this.id, context.url, range))
         .then((response) => {
           if (this.stats.aborted || this.done || attempt !== this.attemptID) return;
           this.done = true;
           clearTimeout(this.timer);
-          this.stats.loading.first = this.stats.loading.end = performance.now();
+          this.stats.loading.first = this.stats.loading.end = prefetched?.end || performance.now();
+          if (!prefetched) prefetch?.fill(context);
           this.stats.loaded = this.stats.total = response.data.byteLength;
           this.stats.chunkCount = 1;
           const data =
@@ -65,6 +127,8 @@ export function createLoader(api) {
         .catch((error) => {
           if (this.stats.aborted || this.done || attempt !== this.attemptID) return;
           clearTimeout(this.timer);
+          // A failed prefetch is simply loaded again the normal way.
+          if (prefetched) { this.attempt(); return; }
           const match = /\b(\d{3})\b/.exec(error.message);
           const code = match ? Number(match[1]) : 0;
           this.retryOrFinish('errorRetry', () => callbacks.onError(
