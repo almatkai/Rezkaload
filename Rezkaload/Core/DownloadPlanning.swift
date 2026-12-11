@@ -207,3 +207,30 @@ enum StreamResumeStore {
         defaults.removeObject(forKey: keyPrefix + id)
     }
 }
+
+/// Latest validated checkpoints live outside the observable history between flushes.
+struct DownloadCheckpointBuffer {
+    private(set) var pending: [UUID: ResumeState] = [:]
+    mutating func record(_ id: UUID, resume: ResumeState, persisted: ResumeState?) -> Bool {
+        let previous = pending[id] ?? persisted
+        guard previous?.fingerprint != resume.fingerprint || resume.segmentsDone >= (previous?.segmentsDone ?? 0) else { return false }
+        pending[id] = resume
+        return true
+    }
+    mutating func take(_ id: UUID) -> ResumeState? { pending.removeValue(forKey: id) }
+    mutating func takeAll() -> [UUID: ResumeState] {
+        defer { pending.removeAll() }
+        return pending
+    }
+}
+
+/// A fixed trailing deadline coalesces continuous changes without starving writes.
+struct HistoryWriteSchedule {
+    private(set) var deadline: Double?
+    mutating func changed(now: Double) { if deadline == nil { deadline = now + 1 } }
+    mutating func take(now: Double, force: Bool = false) -> Bool {
+        guard let deadline, force || now >= deadline else { return false }
+        self.deadline = nil
+        return true
+    }
+}

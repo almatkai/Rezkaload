@@ -49,6 +49,55 @@ final class WatchRoomTests: XCTestCase {
     private static let catalog: [String: Any] = ["kind": "catalog", "pageURL": "https://example.test/movie", "title": "Movie", "folderTitles": [], "qualityHeight": 1080]
     private static let local: [String: Any] = ["kind": "local", "title": "Local", "duration": 120.0, "fingerprint": String(repeating: "a", count: 64)]
 
+    func testMeasuredRTTControlsPlayContinueAndRateWithMinimumOfLastFour() {
+        let h = Harness(); h.prepare()
+        h.room.measuredRTT(h.host, milliseconds: 2)
+        h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 400, "unknown guest retains conservative delay")
+        h.room.measuredRTT(h.guest, milliseconds: 180)
+        h.control(h.host, "pause"); h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 330)
+        h.control(h.host, "rate", 1.25)
+        XCTAssertEqual(h.room.state.at, h.time + 330)
+        h.room.measuredRTT(h.guest, milliseconds: 20)
+        for _ in 0..<3 { h.room.measuredRTT(h.guest, milliseconds: 190) }
+        h.control(h.host, "rate", 1)
+        XCTAssertEqual(h.room.state.at, h.time + 250, "minimum of four retains fast sample")
+        h.room.measuredRTT(h.guest, milliseconds: 190)
+        h.control(h.host, "rate", 1.25)
+        XCTAssertEqual(h.room.state.at, h.time + 340, "fifth sample expires the previous minimum")
+        h.control(h.host, "pause"); h.control(h.host, "seek", 10)
+        h.control(h.host, "play")
+        XCTAssertTrue(h.room.state.paused)
+        h.ready(h.host); h.ready(h.guest)
+        XCTAssertFalse(h.room.state.paused)
+        XCTAssertEqual(h.room.state.at, h.time + 340, "continueIfReady uses the measured delay too")
+        h.control(h.host, "pause"); h.control(h.host, "rate", 1)
+        XCTAssertEqual(h.room.state.at, h.time, "paused rate never schedules a delayed start")
+    }
+    func testRTTWaitSetExcludesCatchingUpAndDisconnectedAndResumePingsAgain() {
+        let h = Harness(); var pings: [UUID] = []
+        h.room.requestPing = { pings.append($0) }
+        h.prepare()
+        XCTAssertEqual(pings, [h.host, h.guest])
+        h.room.measuredRTT(h.host, milliseconds: 2)
+        h.room.measuredRTT(h.guest, milliseconds: 300)
+        h.ready(h.guest, ready: false)
+        h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 250, "catching-up peer does not determine the delay")
+        h.room.disconnected(h.guest)
+        h.control(h.host, "pause"); h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 250)
+        let resumed = UUID(); h.resume(resumed, h.joined)
+        XCTAssertEqual(pings.last, resumed)
+        h.ready(resumed)
+        h.control(h.host, "pause"); h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 400, "resumed connection needs its own sample")
+        h.room.measuredRTT(resumed, milliseconds: 50)
+        h.control(h.host, "pause"); h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 250)
+    }
+
     func testMediaSenderPersistsAfterGuestLeaveAndInWelcome() throws {
         let h = Harness(); h.pair()
         XCTAssertTrue(h.welcome["mediaBy"] is NSNull)

@@ -29,6 +29,9 @@ import { readInvite, InviteError } from "./core/watch-invite.js";
 import { WatchLog } from "./core/watch-log.js";
 import { shareDescriptor, resolveOfferedSource, claimHintFallback, sameCatalog, waitForConnection, playlistPath } from './core/watch-source.js';
 
+import { SourceCache, OfferPreparation, historySource, selectQuality, claimStoredFallback, autoStart, cacheInterval } from './core/watch-speed.js';
+
+const sourceCache = new SourceCache(), offerPreparation = new OfferPreparation(), autoStarted = new Set();
 if (process.env.REZKALOAD_DATA_DIR)
   app.setPath("userData", path.resolve(process.env.REZKALOAD_DATA_DIR));
 // Windows promotes <video> to a DirectComposition overlay plane. The page under it then stops
@@ -130,6 +133,7 @@ function unbindWatchPlayer() {
   }
 }
 function activatePlayer(id) {
+  offerPreparation.cancel();
   activePlayer = id;
   unbindWatchPlayer(); // Pause the room too, not just the previously bound window.
   broadcastWatch();
@@ -194,6 +198,10 @@ watch.on('change', (s) => {
       partnerLink.adopt(partner);
     }
   } else if (pendingJoin && ['idle', 'closed', 'error'].includes(s.status)) pendingJoin = null;
+  if (s.status !== 'connected') {
+    offerPreparation.cancel();
+    watchResolve?.abort(); watchResolve = null; offerOpening = false;
+  }
   if (['idle', 'closed', 'error'].includes(s.status)) {
     watchResolve?.abort(); watchResolve = null;
     watchMediaKey = ''; watchPlayer = null; pendingShare = null; watchSourceError = ''; offerOpening = false;
@@ -201,12 +209,14 @@ watch.on('change', (s) => {
     // v2 media null («Смотреть одному»): hide the offer and unbind any synced player.
     if (watchMediaKey) {
       watchResolve?.abort(); watchResolve = null;
+      offerPreparation.cancel();
       watchMediaKey = ''; watchPlayer = null; watchSourceError = ''; offerOpening = false;
     }
   } else if (s.status === 'connected' && s.media) {
     const key = `${s.code}:${s.epoch}`;
     if (key !== watchMediaKey) {
       watchMediaKey = key;
+      offerPreparation.cancel();
       watchResolve?.abort(); watchResolve = null;
       watchPlayer = null; watchSourceError = ''; offerOpening = false;
       const shared = pendingShare; pendingShare = null;
@@ -226,12 +236,33 @@ watch.on('change', (s) => {
           const existing = [...players].find(([, p]) => sameCatalog(p.spec, s.media));
           if (existing) bindWatchPlayer(existing[0]);
         }
-        if (watchPlayer === null) logWatch('session', { event: 'offer' });
+        if (watchPlayer === null) {
+          logWatch('session', { event: 'offer' });
+          if (s.media.kind === 'catalog' && offerDismissed !== key) prepareOffer(s.media, key).catch(() => {});
+        }
       }
     }
   }
   broadcastWatch();
 });
+function prepareOffer(media, key) {
+  return offerPreparation.get(key, async signal => {
+    const started = Date.now();
+    try {
+      const result = await resolveOfferedSource(provider.http, media, () => resolve(media, signal, true),
+        { signal, validateURL: webURL, skipHint: hintFallbackEpochs.has(key), log: event => logWatch('session', event) });
+      logWatch('session', { event: 'prepare', ok: true, hint: Boolean(result.hint), ms: Date.now() - started });
+      return result;
+    } catch (error) {
+      logWatch('session', { event: 'prepare', ok: false, hint: false, ms: Date.now() - started });
+      throw error;
+    }
+  });
+}
+function startAccepted(key) {
+  if (key !== watchMediaKey) return;
+  autoStart(watch.snapshot(), key, autoStarted, command => watch.control(command));
+}
 // «Подключиться» on the offer card: open the same card/episode/voice via our own provider.
 async function acceptOffer(owner) {
   const s = watch.snapshot(), key = watchMediaKey;
@@ -241,6 +272,7 @@ async function acceptOffer(owner) {
     if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.focus(); }
     return;
   }
+  if (offerOpening) return;
   watchTiming = { key, accepted: Date.now(), ready: false, started: false };
   logWatch('session', { event: 'accept' });
   if (s.media.kind === 'local') { await chooseLocalCopy(owner); return; }
@@ -249,10 +281,15 @@ async function acceptOffer(owner) {
   offerOpening = true; watchSourceError = ''; offerDismissed = '';
   broadcastWatch();
   try {
-    const resolved = await resolveOfferedSource(provider.http, s.media,
-      () => resolve(s.media, controller.signal, true),
-      { signal: controller.signal, validateURL: webURL, skipHint: hintFallbackEpochs.has(key), log: event => logWatch('session', event) });
-    await streamPlayer({ ...s.media, format: 'mp4' }, { signal: controller.signal, watchKey: key, resolved });
+    let resolved;
+    try { resolved = await prepareOffer(s.media, key); }
+    catch (error) {
+      controller.signal.throwIfAborted();
+      if (key !== watchMediaKey || watch.snapshot().status !== 'connected') throw error;
+      resolved = await prepareOffer(s.media, key);
+    }
+    const id = await streamPlayer({ ...s.media, format: 'mp4' }, { signal: controller.signal, watchKey: key, resolved });
+    if (id) startAccepted(key);
   } catch (error) {
     if (!controller.signal.aborted && watchMediaKey === key) watchSourceError = sourceErrorText(error);
   } finally {
@@ -271,6 +308,7 @@ async function chooseLocalCopy(owner) {
   const id = await localPlayer(result.filePaths[0], null, { watchKey: watchMediaKey });
   if (id && watch.snapshot().code === s.code && watch.snapshot().epoch === s.epoch) {
     bindWatchPlayer(id);
+    startAccepted(watchMediaKey);
     if (watchTiming?.key === watchMediaKey) logWatch('session', { event: 'player-open', msSinceAccept: Date.now() - watchTiming.accepted });
   }
 }
@@ -405,6 +443,7 @@ function secureWindow(role, options = {}) {
   });
   win.on("closed", () => {
     windows.delete(windowId);
+    sourceCache.delete(windowId);
     const p = players.get(windowId);
     if (p) {
       clearTimeout(p.geometryTimer);
@@ -508,16 +547,20 @@ async function resolve(spec, signal, timing = false) {
   const voice = nodes.find((n) => !n.folder && n.title === spec.voiceTitle);
   if (!catalog.directURL && !voice) throw Error("Озвучка больше недоступна");
   const source = await provider.source(catalog, voice, { signal });
-  const sorted = [...source.qualities].sort((a, b) => b.height - a.height);
-  const quality =
-    sorted.find((q) => q.height <= spec.qualityHeight) ?? sorted.at(-1);
-  if (!quality) throw Error("Нет доступного качества");
+  const quality = selectQuality(source, spec.qualityHeight);
   return { catalog, source, quality };
   } finally { if (timing) logWatch('session', { event: 'resolve', ms: Date.now() - started }); }
 }
-async function streamPlayer(spec, { signal, watchKey, resolved } = {}) {
+async function openHistory(entry) {
+  return streamPlayer(entry.spec, { historyEntry: entry });
+}
+async function streamPlayer(spec, { signal, watchKey, resolved, historyEntry } = {}) {
+  const openedAt = Date.now();
   spec = specValidate(spec);
-  const { source, quality } = resolved ?? await resolve(spec, signal, Boolean(watchKey));
+  resolved ??= historyEntry ? await historySource(provider.http, historyEntry, () => resolve(spec, signal), { signal, validateURL: webURL })
+    : { ...await resolve(spec, signal, Boolean(watchKey)), openSource: 'resolved' };
+  const { source, quality } = resolved;
+  const msToSource = Date.now() - openedAt;
   const hint = resolved?.hint ? source : null;
   if (signal?.aborted || watchKey && watchKey !== watchMediaKey) return;
   const key = `stream:${createHash("sha256")
@@ -544,10 +587,12 @@ async function streamPlayer(spec, { signal, watchKey, resolved } = {}) {
     subtitles: source.subtitles ?? [],
     duration: source.duration,
     hintKey: hint ? watchKey : null,
-    directToken: hint && !playlistPath(hint.url) ? randomUUID() : null,
+    stored: Boolean(resolved.stored),
+    openTiming: !watchKey ? { openedAt, msToSource, source: resolved.openSource ?? 'resolved' } : null,
+    directToken: (hint || resolved.stored) && !playlistPath(quality.url) ? randomUUID() : null,
     firstReady: false,
     requests: new Map(),
-    position: history.playbackPosition ?? prefs.positions[key]?.position ?? 0,
+    position: historyEntry?.playbackPosition ?? history.playbackPosition ?? prefs.positions[key]?.position ?? 0,
   });
   activatePlayer(win.webContents.id);
   if (watchKey === watchMediaKey && watchKey) {
@@ -751,11 +796,13 @@ function installIPC() {
   handle('watchAccept', ['main'], (e) => acceptOffer(e.sender.id));
   handle('watchDismiss', ['main'], () => {
     offerDismissed = watchMediaKey;
+    offerPreparation.cancel();
     watchResolve?.abort(); watchResolve = null; offerOpening = false;
     broadcastWatch();
   });
   // The sender takes their media out of the room; a receiver only detaches this window.
   handle('watchDetach', ['player'], (e) => {
+    offerPreparation.cancel();
     const s = watch.snapshot();
     if (s.status === 'connected' && s.mediaBy === s.participantId && s.media && watchPlayer === e.sender.id) {
       watch.share(null);
@@ -800,7 +847,7 @@ function installIPC() {
       }
       // Retry at the click, concurrently with opening the normal solo player.
       const connection = waitForConnection(watch, () => partnerLink.retryNow());
-      const opened = entry.status === 'completed' && entry.filePath ? localPlayer(entry.filePath, entry) : streamPlayer(entry.spec);
+      const opened = entry.status === 'completed' && entry.filePath ? localPlayer(entry.filePath, entry) : openHistory(entry);
       [id] = await Promise.all([opened, connection]);
     }
     const s = watch.snapshot();
@@ -827,6 +874,16 @@ function installIPC() {
     watch.control(value);
   });
   handle('watchLog', ['player'], (e, value) => {
+    const p = player(e);
+    if (value?.event === 'open') {
+      p.firstReady = true;
+      if (p.openTiming && !p.openTiming.logged && watchPlayer !== e.sender.id) {
+        p.openTiming.logged = true;
+        logWatch('player', { event: 'open', source: p.openTiming.source, msToSource: p.openTiming.msToSource,
+          msToFirstFrame: Date.now() - p.openTiming.openedAt });
+      }
+      return;
+    }
     if (watchPlayer !== e.sender.id) return;
     if (value?.event === 'start') {
       if (watchTiming?.key !== watchMediaKey || watchTiming.started) return;
@@ -907,6 +964,7 @@ function installIPC() {
   const catalogs = new Map();
   handle("catalog", ["main"], async (e, url) =>
     run(e, "catalog", async (signal) => {
+      sourceCache.delete(e.sender.id);
       const c = await provider.catalog(webURL(url), { signal });
       catalogs.set(e.sender.id, c);
       return {
@@ -934,7 +992,10 @@ function installIPC() {
         (n) => n.id === voiceId && !Array.isArray(n.folder),
       );
       if (!c.directURL && !voice) throw Error("Озвучка не найдена");
-      return provider.source(c, voice, { signal });
+      const source = await provider.source(c, voice, { signal });
+      signal.throwIfAborted();
+      sourceCache.set(e.sender.id, { pageURL: c.pageURL, folderTitles, voiceTitle: voice?.title ?? '' }, source);
+      return source;
     }),
   );
   handle("enqueue", ["main"], async (_e, specs) => {
@@ -1042,15 +1103,16 @@ function installIPC() {
     });
     if (!r.canceled) await localPlayer(r.filePaths[0]);
   });
-  handle("play", ["main"], async (_e, selection) => {
+  handle("play", ["main"], async (e, selection) => {
     if (typeof selection === "string") {
       const i = item(selection);
       if (i.status === "completed" && i.filePath)
         return localPlayer(i.filePath, i);
-      if (i.spec) return streamPlayer(i.spec);
+      if (i.spec) return openHistory(i);
       throw Error("Видео недоступно");
     }
-    return streamPlayer(selection);
+    const spec = specValidate(selection);
+    return streamPlayer(spec, { resolved: sourceCache.get(e.sender.id, spec) });
   });
   handle("reveal", ["main"], async (_e, id) => {
     const i = item(id);
@@ -1066,6 +1128,7 @@ function installIPC() {
       direct: Boolean(p.directToken),
       local: Boolean(p.file),
       hint: Boolean(p.hintKey),
+      stored: Boolean(p.stored),
       subtitles: p.subtitles,
       position: p.position,
       preferences: prefs.player,
@@ -1110,9 +1173,10 @@ function installIPC() {
   });
   handle("playerRefresh", ["player"], async (e) => {
     const p = player(e);
-    if (!p.spec || p.refreshed)
+    if (!p.spec || p.refreshed || p.stored && !p.firstReady && !claimStoredFallback(p))
       throw Error("Источник необходимо открыть заново");
     p.refreshed = true;
+    const storedFallback = p.stored && !p.firstReady;
     const key = p.hintKey;
     if (key && !claimHintFallback(p, watchMediaKey, hintFallbackEpochs)) throw Error('Источник необходимо открыть заново');
     const controller = key ? new AbortController() : null;
@@ -1123,8 +1187,10 @@ function installIPC() {
       p.url = webURL(quality.url);
       p.referer = source.referer;
       p.subtitles = source.subtitles ?? [];
-      p.hintKey = null; p.directToken = null;
-      return { url: p.url, subtitles: p.subtitles, hint: false, direct: false };
+      p.hintKey = null; p.directToken = null; p.stored = false;
+      await queue.recordStream(p.spec, { ...source, url: quality.url });
+      if (p.openTiming) { p.openTiming.source = storedFallback ? 'fallback' : 'resolved'; p.openTiming.msToSource = Date.now() - p.openTiming.openedAt; }
+      return { url: p.url, subtitles: p.subtitles, hint: false, stored: false, direct: false };
     } catch (error) {
       if (key && key === watchMediaKey) {
         unbindWatchPlayer(); watchSourceError = sourceErrorText(error); offerDismissed = ''; broadcastWatch();
@@ -1494,16 +1560,17 @@ async function start() {
   // v2: the remembered partner reconnects in the background; failures retry quietly.
   const partner = loadPartner();
   if (partner) partnerLink.start(partner);
+  let lastCacheRefresh = Date.now();
   cacheTimer = setInterval(async () => {
-    if (cacheRefreshing || quitting) return;
+    if (cacheRefreshing || quitting || Date.now() - lastCacheRefresh < cacheInterval(queue.items)) return;
+    lastCacheRefresh = Date.now();
     cacheRefreshing = true;
     try {
-      const previous = queue.snapshot();
+      const previousBytes = queue.cacheBytes, previousWarning = queue.cacheWarning;
       await queue.refreshUsage();
-      const next = queue.snapshot();
       if (
-        previous.cacheBytes !== next.cacheBytes ||
-        previous.cacheWarning !== next.cacheWarning
+        previousBytes !== queue.cacheBytes ||
+        previousWarning !== queue.cacheWarning
       )
         send(state());
     } catch (error) {

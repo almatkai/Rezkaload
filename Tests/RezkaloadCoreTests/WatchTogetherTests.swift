@@ -99,8 +99,8 @@ final class WatchTogetherTests: XCTestCase {
     func testHintProbeHTTPStatusSignatureRefererAndRange() async {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [WatchProbeProtocol.self]
-        for path in ["good.m3u8", "bom.m3u8", "range.mp4", "whole.mp4"] {
-            let ok = await WatchHintProbe.check(WatchStreamHint(url: "https://cdn.test/\(path)", referer: "https://site.test/embed?mode=1"), configuration: configuration)
+        for path in ["good.m3u8", "bom.m3u8", "range.mp4", "whole.mp4", "stored.m3u8"] {
+            let ok = await WatchHintProbe.check(WatchStreamHint(url: "https://cdn.test/\(path)", referer: "https://site.test/embed?mode=1"), configuration: configuration, timeout: path == "stored.m3u8" ? 3 : 5)
             XCTAssertTrue(ok, path)
         }
         for path in ["html.m3u8", "partial.m3u8", "missing.m3u8", "missing.mp4"] {
@@ -260,6 +260,7 @@ private final class WatchProbeProtocol: URLProtocol, @unchecked Sendable {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Referer"), "https://site.test/embed?mode=1")
         XCTAssertLessThanOrEqual(request.timeoutInterval, 5)
         let name = url.lastPathComponent
+        if name == "stored.m3u8" { XCTAssertEqual(request.timeoutInterval, 3) }
         if url.pathExtension == "mp4" { XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=0-0") }
         else { XCTAssertNil(request.value(forHTTPHeaderField: "Range")) }
         let status = name.hasPrefix("missing") ? 403 : name == "partial.m3u8" || name == "range.mp4" ? 206 : 200

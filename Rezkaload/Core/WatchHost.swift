@@ -34,6 +34,7 @@ public final class WatchHost: @unchecked Sendable {
         var pendingBytes = 0
         var closing = false
         var alive = true
+        var pingSentAt: Double?
         var closeDeadline: Double?
         init(_ connection: NWConnection) { self.connection = connection }
     }
@@ -81,6 +82,7 @@ public final class WatchHost: @unchecked Sendable {
         room = WatchRoom(now: clock, configuration: roomConfiguration)
         ownerCredentials = room.reservePersistentHost(name: hostName) as? [String: String]
         room.send = { [weak self] id, value in self?.send(id, value) }
+        room.requestPing = { [weak self] id in self?.ping(id) }
         room.closeSocket = { [weak self] id, code in self?.close(id, code: code) }
         room.didClose = { [weak self] _ in
             // Closing a hosted room ends admission immediately, then drains the close frames.
@@ -119,7 +121,9 @@ public final class WatchHost: @unchecked Sendable {
             websocket.setClientRequestHandler(queue) { _, headers in
                 .init(status: headers.contains { $0.name.caseInsensitiveCompare("Origin") == .orderedSame } ? .reject : .accept, subprotocol: nil)
             }
-            let parameters = NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            let parameters = NWParameters(tls: nil, tcp: tcp)
             parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port)!)
             // NW's WebSocket upgrade callback exposes headers, not the request target.
             // Inspect the bounded HTTP request line below WebSocket before passing bytes on.
@@ -173,16 +177,31 @@ public final class WatchHost: @unchecked Sendable {
         if time - lastHeartbeat >= 15000 {
             lastHeartbeat = time
             for (id, socket) in sockets where !socket.closing {
-                guard socket.alive else { remove(id); continue }
-                socket.alive = false
-                let metadata = NWProtocolWebSocket.Metadata(opcode: .ping)
-                metadata.setPongHandler(queue) { [weak self] error in
-                    guard let self else { return }
-                    if error == nil { self.sockets[id]?.alive = true } else { self.remove(id) }
+                if !socket.alive {
+                    // A just-authenticated peer may have been pinged immediately before this
+                    // global heartbeat. Give that ping a full heartbeat interval to return.
+                    if time - (socket.pingSentAt ?? -Double.infinity) >= 15000 { remove(id) }
+                    continue
                 }
-                socket.connection.send(content: nil, contentContext: .init(identifier: "heartbeat", metadata: [metadata]), isComplete: true, completion: .contentProcessed { [weak self] error in if error != nil { self?.remove(id) } })
+                ping(id)
             }
         }
+    }
+    private func ping(_ id: UUID) {
+        guard let socket = sockets[id], !socket.closing else { return }
+        socket.alive = false
+        let sentAt = clock()
+        socket.pingSentAt = sentAt
+        let metadata = NWProtocolWebSocket.Metadata(opcode: .ping)
+        metadata.setPongHandler(queue) { [weak self, weak socket] error in
+            guard let self, let socket, self.sockets[id] === socket else { return }
+            if error == nil {
+                socket.alive = true
+                self.room.measuredRTT(id, milliseconds: max(0, self.clock() - sentAt))
+            } else { self.remove(id) }
+        }
+        socket.connection.send(content: nil, contentContext: .init(identifier: "heartbeat", metadata: [metadata]), isComplete: true,
+                               completion: .contentProcessed { [weak self] error in if error != nil { self?.remove(id) } })
     }
     private func accept(_ connection: NWConnection) {
         guard !stopped, sockets.count < 400 else { connection.cancel(); return }

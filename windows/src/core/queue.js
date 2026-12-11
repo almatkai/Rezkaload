@@ -224,7 +224,17 @@ export class DownloadQueue extends EventEmitter {
       cacheWarning: this.cacheWarning,
     });
   }
-  changed() {
+  changed(progress = false) {
+    if (progress && Date.now() - (this.lastChange ?? 0) < 500) {
+      if (!this.progressTimer) this.progressTimer = setTimeout(() => {
+        this.progressTimer = null;
+        this.changed();
+      }, 500 - (Date.now() - this.lastChange));
+      return;
+    }
+    clearTimeout(this.progressTimer);
+    this.progressTimer = null;
+    this.lastChange = Date.now();
     this.emit("change", this.snapshot());
   }
   warning(message) {
@@ -278,6 +288,7 @@ export class DownloadQueue extends EventEmitter {
     try {
       let size = await directoryUsage(this.cacheDir);
       for (const item of this.items) {
+        if (['completed', 'streamed'].includes(item.status)) continue;
         const files = this.files(item);
         for (const file of [files.partial, files.mp4])
           size += (await sizeOf(file)) ?? 0;
@@ -401,6 +412,7 @@ export class DownloadQueue extends EventEmitter {
       }
       if (sourceURL) item.url = sourceURL;
       if (referer) item.referer = referer;
+      if (Array.isArray(source.subtitles)) item.subtitles = clone(source.subtitles);
       if (Number.isFinite(source.duration) && source.duration > 0)
         item.playbackDuration = source.duration;
       item.lastPlayedDate = new Date().toISOString();
@@ -733,7 +745,7 @@ export class DownloadQueue extends EventEmitter {
                 this.lastUsageCheck = now;
                 await this.refreshUsage();
               }
-              this.changed();
+              this.changed(true);
             },
           });
           break;
@@ -769,7 +781,7 @@ export class DownloadQueue extends EventEmitter {
             signal,
             duration: playlist.duration - playlist.actualStart,
             maxBytes: this.maxVideoBytes,
-            onProgress: () => this.changed(),
+            onProgress: () => this.changed(true),
           });
           checkAbort(signal);
           output = files.mp4;

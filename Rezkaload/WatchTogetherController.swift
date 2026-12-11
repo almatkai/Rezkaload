@@ -26,6 +26,8 @@ final class WatchTogetherController: ObservableObject {
     @Published private(set) var offerError: String?
     @Published private(set) var offerDismissed = false
     @Published private(set) var offerFulfilled = false
+    private let preparation = WatchPreparation<Int, (StreamItem, Bool)>()
+    private var acceptAutostart = WatchAcceptAutostart()
     private var acceptedAt: Double?
     private var firstReady = false
     private var firstStart = false
@@ -220,6 +222,7 @@ final class WatchTogetherController: ObservableObject {
     func watchAlone(removeFromRoom: Bool = true) {
         guard connected, media != nil else { return }
         player.setWatchManaged(false); acceptedItem = nil; cancelApply()
+        preparation.cancel(); acceptAutostart.cancel(); offerDismissed = true
         sourceTask?.cancel(); sourceTask = nil; offerRequestID = UUID(); usingHint = false; offerOpening = false
         if removeFromRoom { send(["type": "media", "descriptor": NSNull()]) }
         else { reportReady(false, buffering: false) }
@@ -427,6 +430,7 @@ final class WatchTogetherController: ObservableObject {
             let newBarrier = newMedia || nextBarrier != barrier
             let newRevision = newMedia || state.revision != timeline?.revision
             if newMedia {
+                preparation.cancel(); acceptAutostart.cancel()
                 pendingControl = nil; catchUpLead = message.media?.kind == "local" ? 1 : 4
                 playerGeneration = UUID()
                 player.player.tagRemote(generation: playerGeneration, revision: state.revision)
@@ -500,6 +504,9 @@ final class WatchTogetherController: ObservableObject {
             if let rate = playAfterRate, abs(state.rate - rate) < 0.001 {
                 playAfterRate = nil
                 if state.paused { control("play") }
+            }
+            if newMedia, showsOffer, media?.kind == "catalog", !offerOpening, let descriptor = media {
+                _ = prepareOffer(descriptor)
             }
             tick()
         case "pong":
@@ -639,7 +646,11 @@ final class WatchTogetherController: ObservableObject {
         }
         let ranges = loadedRanges(item)
         let ready = readiness.update(playable: !item.isPlaybackBufferEmpty,
-                                     position: position, duration: duration, ranges: ranges, now: now)
+                                     position: position, duration: duration, ranges: ranges, now: now,
+                                     fast: media.kind == "catalog" && item.accessLog()?.events.last.map {
+                                         WatchReadiness.fastNetwork(segmentsDuration: $0.segmentsDownloadedDuration,
+                                                                    transferDuration: $0.transferDuration)
+                                     } == true)
         if ready {
             stalledLocally = false
             if !firstReady { firstReady = true; offerOpening = false; offerFulfilled = true; offerError = nil; timing("first-ready") }
@@ -982,6 +993,7 @@ final class WatchTogetherController: ObservableObject {
     }
 
     func dismissOffer() {
+        preparation.cancel(); acceptAutostart.cancel()
         offerDismissed = true; offerOpening = false; offerRequestID = UUID()
         sourceTask?.cancel(); sourceTask = nil
         openOfferedPlayer = nil
@@ -994,6 +1006,7 @@ final class WatchTogetherController: ObservableObject {
 
     func acceptOffer(openPlayer: @escaping () -> Void) {
         guard connected, let media else { return }
+        acceptAutostart.accept(epoch: epoch)
         acceptedAt = now; firstReady = false; firstStart = false
         openOfferedPlayer = openPlayer
         offerDismissed = false; offerOpening = true; offerError = nil
@@ -1013,6 +1026,15 @@ final class WatchTogetherController: ObservableObject {
         openOfferedPlayer = nil
     }
 
+    private func prepareOffer(_ descriptor: WatchMedia) -> Task<(StreamItem, Bool), Error> {
+        preparation.prepare(key: epoch) { [player] in try await player.prepareWatchMedia(descriptor) }
+    }
+
+    private func autostartAcceptedPlayer() {
+        guard let timeline, connected, canControl else { return }
+        if acceptAutostart.attached(epoch: epoch, paused: timeline.paused) { control("play") }
+    }
+
     private func load(_ descriptor: WatchMedia, allowHint: Bool = true) {
         let mediaEpoch = epoch
         if descriptor.kind == "local" {
@@ -1027,28 +1049,19 @@ final class WatchTogetherController: ObservableObject {
         sourceTask = Task { [weak self] in
             guard let self else { return }
             do {
-                var hinted = false
-                if allowHint, let hint = descriptor.stream {
-                    let start = self.now
-                    hinted = await WatchHintProbe.check(hint)
-                    try Task.checkCancellation()
-                    guard self.epoch == mediaEpoch, self.offerRequestID == request else { return }
-                    WatchLog.shared.write("hint-probe", ["ok": hinted, "ms": self.now - start])
+                if !allowHint { self.preparation.cancel() }
+                let task = allowHint ? self.prepareOffer(descriptor) : self.preparation.prepare(key: mediaEpoch) { [player = self.player] in
+                    try await player.prepareWatchMedia(descriptor, allowHint: false)
                 }
-                if hinted {
-                    self.usingHint = true
-                    try self.player.openWatchHint(descriptor)
-                } else {
-                    self.usingHint = false
-                    let start = self.now
-                    defer { WatchLog.shared.write("resolve", ["ms": self.now - start]) }
-                    try await self.player.resolveWatchMedia(descriptor)
-                }
+                let (source, hinted) = try await task.value
                 try Task.checkCancellation()
                 guard self.epoch == mediaEpoch, self.offerRequestID == request, self.player.watchManaged else { return }
+                self.usingHint = hinted
+                self.player.installWatchMedia(source, descriptor: descriptor)
                 self.acceptedItem = self.player.player.currentItem
                 self.alignedBarrier = -1; self.lastReadiness = nil; self.readiness = WatchReadiness()
                 self.openedOfferedPlayer()
+                self.autostartAcceptedPlayer()
                 self.tick()
             } catch {
                 guard !Task.isCancelled, self.epoch == mediaEpoch, self.offerRequestID == request else { return }
@@ -1078,6 +1091,7 @@ final class WatchTogetherController: ObservableObject {
         panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         localPanel = panel
         let mediaEpoch = epoch
+        if !offerFulfilled { acceptAutostart.accept(epoch: epoch) }
         panel.begin { [weak self] result in
             guard let self, self.localPanel === panel else { return }
             self.localPanel = nil
@@ -1114,6 +1128,7 @@ final class WatchTogetherController: ObservableObject {
                 self.matchedLocalURL = url; self.acceptedItem = self.player.player.currentItem
                 self.error = nil; self.alignedBarrier = -1; self.lastReadiness = nil
                 self.openedOfferedPlayer()
+                self.autostartAcceptedPlayer()
                 self.tick()
             } catch {
                 guard !Task.isCancelled, self.epoch == mediaEpoch else { return }
@@ -1125,6 +1140,8 @@ final class WatchTogetherController: ObservableObject {
 
     private func disconnected() {
         guard isActive, connected || socket != nil else { return }
+        preparation.cancel(); acceptAutostart.cancel()
+        sourceTask?.cancel(); sourceTask = nil; offerRequestID = UUID(); offerOpening = false
         retryTask?.cancel(); retryTask = nil
         clock = WatchClock()
         stopTransport()
@@ -1197,6 +1214,7 @@ final class WatchTogetherController: ObservableObject {
     }
 
     private func finish(message: String?) {
+        preparation.cancel(); acceptAutostart = WatchAcceptAutostart()
         hostTask?.cancel(); hostTask = nil
         roomHost?.stop(); roomHost = nil; hostedAddress = nil; startingHost = false
         stopTransport()

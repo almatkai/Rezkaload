@@ -276,7 +276,7 @@ test('play needs media and waits for every connected ready participant, not for 
   const mark = host.messages.length;
   await guest.request('leave', {}, 'closed');
   s = await host.wait('snapshot', m => m.peers.length === 1, mark);
-  assertScheduled(s, 400); // the remaining (ready) viewer's play intent starts on its own
+  assertScheduled(s); // the remaining (ready) viewer's play intent starts on its own, with measured RTT
 });
 
 test('catalog duration mismatch cannot be erased by omitted duration; seek bounded by common duration', async t => {

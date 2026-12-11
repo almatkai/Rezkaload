@@ -4,7 +4,8 @@ import { time } from "../renderer/model.js";
 import { createLoader, Prefetcher } from "./loader.js";
 import { WatchTransport } from './watch-transport.js';
 import { hlsConfig, HlsRecovery, STREAM_FAILURE } from './hls-policy.js';
-import { watchReadiness, bufferedRanges } from './watch-readiness.js';
+import { watchReadiness, bufferedRanges, FragmentSpeed } from './watch-readiness.js';
+import { startPosition, needsInitialSeek } from './start-position.js';
 import { installWatchDialog, presenceText } from '../renderer/watch-dialog.js';
 import { humanMessage } from '../core/watch-invite.js';
 const api = window.rezka,
@@ -22,6 +23,8 @@ let config,
   saveTimer,
   refreshUsed = false,
   hintReady = false,
+  openReported = false,
+  fragmentSpeed = new FragmentSpeed(),
   saving = false,
   closing = false,
   resumePosition = 0,
@@ -50,12 +53,17 @@ function showStatus(value) {
     if (document.body.classList.contains("idle")) node.classList.add("faded");
   }, 3000);
 }
-const transport = new WatchTransport({ video, api, onError: error, onStatus: showStatus, log: event => {
+const transport = new WatchTransport({ video, api, onError: error, onStatus: showStatus, fastNetwork: () => fragmentSpeed.fast, log: event => {
   if (event.event === 'ready' && event.ready) hintReady = true;
   api.watchLog(event).catch(() => {});
 } });
 video.addEventListener('playing', () => {
   if (transport.roomMode) api.watchLog({ event: 'start' }).catch(() => {});
+});
+for (const event of ['playing', 'canplay']) video.addEventListener(event, () => {
+  if (!config || transport.roomMode || openReported) return;
+  openReported = true; hintReady = true;
+  api.watchLog({ event: 'open' }).catch(() => {});
 });
 const watchDialog = installWatchDialog(api, $('watch-open'));
 async function action(fn) {
@@ -182,6 +190,8 @@ function pickPreferred() {
 }
 function begin(url, position = 0, autoplay = false) {
   const generation = ++sourceGeneration;
+  position = startPosition(transport.snapshot, position);
+  fragmentSpeed = new FragmentSpeed();
   recovery?.dispose(); recovery = null;
   prefetch?.reset(); prefetch = null;
   if (hls) {
@@ -196,7 +206,7 @@ function begin(url, position = 0, autoplay = false) {
   if (config.local || config.direct) {
     video.src = url;
     video.load();
-    if (config.direct && config.hint) video.addEventListener('error', async () => {
+    if (config.direct && (config.hint || config.stored)) video.addEventListener('error', async () => {
       if (generation !== sourceGeneration || hintReady || refreshUsed || closing) return;
       refreshUsed = true;
       transport.setRecovering(true);
@@ -205,12 +215,13 @@ function begin(url, position = 0, autoplay = false) {
         if (generation !== sourceGeneration || closing) return;
         config = { ...config, ...refreshed };
         tracks = config.subtitles ?? []; renderTracks(); pickPreferred();
-        begin(config.url, video.currentTime, true);
+        begin(config.url, mediaReady && video.currentTime > 0 ? video.currentTime : position, true);
       } catch { transport.setRecovering(false); transport.failed(); error(new Error(STREAM_FAILURE)); }
     }, { once: true });
   } else if (Hls.isSupported()) {
     prefetch = new Prefetcher(api);
-    hls = new Hls({ ...hlsConfig(Hls.DefaultConfig), loader: createLoader(api, prefetch) });
+    hls = new Hls({ ...hlsConfig(Hls.DefaultConfig), startPosition: position,
+      loader: createLoader(api, prefetch, (duration, ms) => fragmentSpeed.add(duration, ms)) });
     prefetch.attach(hls);
     let recoveryReadiness = {}, refreshing = false;
     recovery = new HlsRecovery({
@@ -224,7 +235,7 @@ function begin(url, position = 0, autoplay = false) {
       hasRecovered: () => {
         recoveryReadiness = watchReadiness(recoveryReadiness, {
           playable: video.readyState >= 3 && !video.error && !video.seeking,
-          position: video.currentTime, duration: video.duration, ranges: bufferedRanges(video), now: performance.now(),
+          position: video.currentTime, duration: video.duration, ranges: bufferedRanges(video), now: performance.now(), fast: fragmentSpeed.fast,
         });
         return recoveryReadiness.ready;
       },
@@ -232,10 +243,10 @@ function begin(url, position = 0, autoplay = false) {
     hls.on(Hls.Events.ERROR, (_event, data) => {
       if (generation !== sourceGeneration || refreshing) return;
       const code = data.response?.code ?? data.error?.code;
-      const hintFailure = config.hint && !hintReady && (data.fatal || Number(code) >= 400);
+      const hintFailure = (config.hint || config.stored) && !hintReady && (data.fatal || Number(code) >= 400);
       if ((hintFailure || code === 403 || code === 410) && !refreshUsed) {
         refreshUsed = true; refreshing = true;
-        const pos = video.currentTime;
+        const pos = mediaReady && video.currentTime > 0 ? video.currentTime : position;
         recovery.dispose();
         hls.stopLoad(); transport.setRecovering(true);
         (async () => {
@@ -264,9 +275,12 @@ function begin(url, position = 0, autoplay = false) {
       ),
     );
   const loaded = () => {
+    if (generation !== sourceGeneration) return;
     mediaReady = true;
-    if (!transport.roomMode && position > 0 && Number.isFinite(video.duration))
-      video.currentTime = Math.min(position, Math.max(0, video.duration - 1));
+    if (!transport.roomMode && position > 0 && Number.isFinite(video.duration)) {
+      const target = Math.min(position, Math.max(0, video.duration - 1));
+      if (needsInitialSeek(video.currentTime, target)) video.currentTime = target;
+    }
     if (autoplay && !transport.roomMode) transport.dispatch({ action: 'play' }).catch(error);
     transport.tick();
   };
@@ -666,7 +680,7 @@ api
     $("download").hidden = !config.canDownload;
     resumePosition = config.position ?? 0;
     resumePending = !transport.roomMode && resumePosition > 5;
-    begin(config.url);
+    begin(config.url, resumePosition);
     renderPlaying();
     if (resumePending) {
       $("resume-label").textContent =

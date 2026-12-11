@@ -301,14 +301,14 @@ enum WatchHintProbe {
             completionHandler(request)
         }
     }
-    static func check(_ hint: WatchStreamHint, configuration: URLSessionConfiguration = .ephemeral) async -> Bool {
+    static func check(_ hint: WatchStreamHint, configuration: URLSessionConfiguration = .ephemeral, timeout: TimeInterval = 5) async -> Bool {
         guard (try? hint.validate()) != nil, let url = URL(string: hint.url) else { return false }
-        configuration.timeoutIntervalForRequest = 5
-        configuration.timeoutIntervalForResource = 5
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url, timeoutInterval: 5)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.setValue(hint.referer, forHTTPHeaderField: "Referer")
         let playlist = isPlaylist(url)
         if !playlist { request.setValue("bytes=0-0", forHTTPHeaderField: "Range") }
@@ -338,10 +338,15 @@ struct WatchReadiness {
     private(set) var playableSince: Double?
     private var latched = false
 
+    static func fastNetwork(segmentsDuration: Double, transferDuration: Double) -> Bool {
+        segmentsDuration.isFinite && transferDuration.isFinite && segmentsDuration >= 4
+            && transferDuration > 0 && segmentsDuration / transferDuration >= 3
+    }
+
     /// A short playability dip keeps the latch; only an explicit reset (a new value on
     /// stall/seek/barrier) re-arms the buffered-ahead threshold.
     mutating func update(playable: Bool, position: Double, duration: Double,
-                         ranges: [ClosedRange<Double>], now: Double) -> Bool {
+                         ranges: [ClosedRange<Double>], now: Double, fast: Bool = false) -> Bool {
         latched = latched || ready
         guard playable else { ready = false; playableSince = nil; return false }
         if latched { ready = true; return true }
@@ -350,7 +355,7 @@ struct WatchReadiness {
         for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
             if range.lowerBound <= end + 0.05, range.upperBound >= position { end = max(end, range.upperBound) }
         }
-        let enough = end - position >= Self.ahead || (duration > 0 && end >= duration - 0.25)
+        let enough = end - position >= (fast ? 3 : Self.ahead) || (duration > 0 && end >= duration - 0.25)
         ready = ready || enough || now - playableSince! >= Self.fallbackMS
         return ready
     }
@@ -674,4 +679,90 @@ extension ISO8601DateFormatter {
     static let watchLog: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return formatter
     }()
+}
+
+/// One preparation per media key. Cancellation revokes late completions as well as the task.
+@MainActor
+final class WatchPreparation<Key: Equatable, Value> {
+    private var key: Key?
+    private var task: Task<Value, Error>?
+    private var expiresAt = Double.infinity
+    private var generation = UUID()
+    private let now: () -> Double
+    init(now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) { self.now = now }
+    func prepare(key: Key, operation: @escaping @MainActor () async throws -> Value) -> Task<Value, Error> {
+        if self.key == key, let task, now() < expiresAt { return task }
+        cancel()
+        self.key = key
+        let id = generation
+        let task = Task { @MainActor [weak self] in
+            do {
+                let value = try await operation()
+                try Task.checkCancellation()
+                guard let self, self.generation == id else { throw CancellationError() }
+                self.expiresAt = self.now() + 600
+                return value
+            } catch {
+                if self?.generation == id { self?.task = nil; self?.key = nil }
+                throw error
+            }
+        }
+        self.task = task
+        return task
+    }
+    func cancel() {
+        generation = UUID(); task?.cancel(); task = nil; key = nil; expiresAt = .infinity
+    }
+}
+
+struct WatchAcceptAutostart {
+    private var consumed: Set<Int> = []
+    private var pending: Int?
+    mutating func accept(epoch: Int) { pending = consumed.contains(epoch) ? nil : epoch }
+    mutating func cancel() { pending = nil }
+    mutating func attached(epoch: Int, paused: Bool) -> Bool {
+        guard pending == epoch else { return false }
+        pending = nil; consumed.insert(epoch)
+        return paused
+    }
+}
+
+struct PlaybackOpenTiming {
+    let began: Double
+    private(set) var source: String
+    private(set) var msToSource: Double
+    private var emitted = false
+    init(now: Double, source: String = "resolved") { began = now; self.source = source; msToSource = 0 }
+    mutating func found(source: String, now: Double) { self.source = source; msToSource = max(0, now - began) }
+    mutating func firstPlayback(now: Double, ready: Bool, playing: Bool) -> [String: Any]? {
+        guard !emitted, ready, playing else { return nil }
+        emitted = true
+        return ["source": source, "msToSource": msToSource, "msToFirstFrame": max(0, now - began)]
+    }
+}
+
+@MainActor
+enum StreamSourceOpening {
+    static func choose<Source>(stored: Source?, probe: (Source) async -> Bool,
+                               resolve: () async throws -> Source) async throws -> (source: Source, stored: Bool) {
+        if let stored {
+            let usable = await probe(stored)
+            try Task.checkCancellation()
+            if usable { return (stored, true) }
+        }
+        let source = try await resolve()
+        try Task.checkCancellation()
+        return (source, false)
+    }
+}
+
+/// Renewal is bounded for each playback request, including a stored source that fails
+/// after its probe succeeded but before AVPlayerItem becomes ready.
+struct PlaybackSourceRecovery {
+    private(set) var attempted = false
+    mutating func claim() -> Bool {
+        guard !attempted else { return false }
+        attempted = true
+        return true
+    }
 }

@@ -1,5 +1,6 @@
 import { installWatchDialog, mediaSummary } from './watch-dialog.js';
 import { humanMessage } from '../core/watch-invite.js';
+import { reconcileRows } from './queue-rows.js';
 import {
   statuses,
   finished,
@@ -414,9 +415,11 @@ function visible() {
     $("watched-filter").value,
   );
 }
+const queueRows = new Map();
 function renderQueue() {
-  const body = $("items");
-  body.replaceChildren();
+  const body = $("items"), nodes = [];
+  const live = new Set(state.items.map(item => item.id));
+  for (const id of queueRows.keys()) if (!live.has(id)) queueRows.delete(id);
   const items = groupItems(visible(), $("group").value);
   selected = new Set(
     [...selected].filter((id) => state.items.some((i) => i.id === id)),
@@ -424,7 +427,7 @@ function renderQueue() {
   $("counts").textContent =
     `${state.items.filter((i) => !finished(i)).length} в очереди · ${state.items.filter((i) => i.status === "completed").length} готово`;
   if (!items.length)
-    body.append(
+    nodes.push(
       el(
         "p",
         state.items.length
@@ -446,9 +449,12 @@ function renderQueue() {
             : "Без даты"
           : "";
     if (group && group !== lastGroup) {
-      body.append(el("h3", group));
+      nodes.push(el("h3", group));
       lastGroup = group;
     }
+    const signature = JSON.stringify([item, selected.has(item.id), $("group").value, group]);
+    const cached = queueRows.get(item.id);
+    if (cached?.signature === signature) { nodes.push(cached.row); continue; }
     const row = el("article", null, "item");
     row.dataset.id = item.id;
     const top = el("div", null, "item-top");
@@ -572,8 +578,10 @@ function renderQueue() {
       }));
     actions.append(button("Удалить", () => api.remove([item.id])));
     row.append(actions);
-    body.append(row);
+    queueRows.set(item.id, { signature, row });
+    nodes.push(row);
   }
+  reconcileRows(body, nodes);
   renderSelection();
   $("clear-history").disabled = !state.items.some(finished);
   $("cache").textContent = state.cacheWarning

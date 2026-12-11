@@ -514,5 +514,163 @@
         }
       ]
     }
-  ]
+  ],
+  "startDelay": {
+    "rule": "Delay before a scheduled start (play, continue when all ready, rate while playing). rtts = smoothed RTT in ms of every peer the room waits for (connected, not catching up); null = no sample yet. Unknown or empty -> maxMs. Otherwise clamp(max(rtts) + marginMs, minMs, maxMs).",
+    "maxMs": 400,
+    "minMs": 250,
+    "marginMs": 150,
+    "cases": [
+      {
+        "name": "no peers measured",
+        "rtts": [],
+        "expectedMs": 400
+      },
+      {
+        "name": "one peer not measured yet",
+        "rtts": [
+          2,
+          null
+        ],
+        "expectedMs": 400
+      },
+      {
+        "name": "local and direct tailscale",
+        "rtts": [
+          1,
+          20
+        ],
+        "expectedMs": 250
+      },
+      {
+        "name": "single fast peer",
+        "rtts": [
+          5
+        ],
+        "expectedMs": 250
+      },
+      {
+        "name": "relayed peer",
+        "rtts": [
+          1,
+          180
+        ],
+        "expectedMs": 330
+      },
+      {
+        "name": "slow peer capped",
+        "rtts": [
+          1,
+          300
+        ],
+        "expectedMs": 400
+      }
+    ]
+  },
+  "readiness": {
+    "rule": "Buffered-ahead threshold for a fresh (unlatched) readiness gate: 3 s when the client measured a fast network (fast=true), else 6 s. Ranges merge when start <= end + 0.05. Also ready when the contiguous end reaches duration - 0.25. The 4 s stable-playability fallback is unchanged and not exercised here (playableSince = now).",
+    "aheadSlow": 6,
+    "aheadFast": 3,
+    "cases": [
+      {
+        "name": "slow needs six seconds",
+        "position": 100,
+        "duration": 3600,
+        "ranges": [
+          [
+            99,
+            104
+          ]
+        ],
+        "fast": false,
+        "expectedReady": false
+      },
+      {
+        "name": "slow six seconds ready",
+        "position": 100,
+        "duration": 3600,
+        "ranges": [
+          [
+            99,
+            106.1
+          ]
+        ],
+        "fast": false,
+        "expectedReady": true
+      },
+      {
+        "name": "fast three seconds ready",
+        "position": 100,
+        "duration": 3600,
+        "ranges": [
+          [
+            100,
+            103.2
+          ]
+        ],
+        "fast": true,
+        "expectedReady": true
+      },
+      {
+        "name": "fast below three seconds",
+        "position": 100,
+        "duration": 3600,
+        "ranges": [
+          [
+            100,
+            102.5
+          ]
+        ],
+        "fast": true,
+        "expectedReady": false
+      },
+      {
+        "name": "gap breaks contiguity",
+        "position": 100,
+        "duration": 3600,
+        "ranges": [
+          [
+            100,
+            101
+          ],
+          [
+            101.2,
+            110
+          ]
+        ],
+        "fast": true,
+        "expectedReady": false
+      },
+      {
+        "name": "adjacent ranges merge",
+        "position": 100,
+        "duration": 3600,
+        "ranges": [
+          [
+            100,
+            101.5
+          ],
+          [
+            101.54,
+            103.5
+          ]
+        ],
+        "fast": true,
+        "expectedReady": true
+      },
+      {
+        "name": "end of media counts",
+        "position": 3598,
+        "duration": 3600,
+        "ranges": [
+          [
+            3598,
+            3599.8
+          ]
+        ],
+        "fast": false,
+        "expectedReady": true
+      }
+    ]
+  }
 }

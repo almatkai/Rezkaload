@@ -77,6 +77,7 @@ function until(queue, predicate, timeout = 5000) {
   return new Promise((resolve, reject) => {
     const cleanup = () => {
       clearTimeout(timer);
+      clearInterval(poll);
       queue.off("change", changed);
     };
     const changed = (snapshot) => {
@@ -94,6 +95,8 @@ function until(queue, predicate, timeout = 5000) {
         ),
       );
     }, timeout);
+    // Lifecycle assertions inspect the durable checkpoint, not the now-coalesced UI feed.
+    const poll = setInterval(() => changed(queue.snapshot()), 2);
     queue.on("change", changed);
   });
 }

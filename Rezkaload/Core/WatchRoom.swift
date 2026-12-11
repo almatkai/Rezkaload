@@ -18,12 +18,17 @@ final class WatchRoom {
         /// (the running timeline continues as if it never happened) within this window.
         var pauseUndoMS = 3_000.0
     }
+    static func startDelay(rtts: [Double?], maximum: Double = 400) -> Double {
+        guard !rtts.isEmpty, rtts.allSatisfy({ $0.map { $0.isFinite && $0 >= 0 } == true }) else { return min(maximum, 400) }
+        return min(maximum, max(250, min(400, (rtts.compactMap { $0 }.max() ?? 0) + 150)))
+    }
     private final class Connection {
         let id: UUID
         let opened: Double
         var tokens: Double
         var lastMessage: Double
         var peer: Peer?
+        var rtts: [Double] = []
         init(_ id: UUID, now: Double, burst: Double) {
             self.id = id; opened = now; tokens = burst; lastMessage = now
         }
@@ -57,6 +62,17 @@ final class WatchRoom {
     var send: (UUID, JSON) -> Void = { _, _ in }
     var closeSocket: (UUID, UInt16) -> Void = { _, _ in }
     var didClose: (String) -> Void = { _ in }
+    var requestPing: (UUID) -> Void = { _ in }
+    func measuredRTT(_ id: UUID, milliseconds: Double) {
+        guard milliseconds.isFinite, milliseconds >= 0, let connection = connections[id], connection.peer != nil else { return }
+        connection.rtts.append(milliseconds)
+        connection.rtts = Array(connection.rtts.suffix(4))
+    }
+    private var startDelay: Double {
+        Self.startDelay(rtts: peers.filter { $0.connection != nil && !$0.catchingUp }.map {
+            $0.connection.flatMap { connections[$0]?.rtts.min() }
+        }, maximum: config.startDelayMS)
+    }
     private var connections: [UUID: Connection] = [:]
     private var peers: [Peer] = []
     private(set) var code: String?
@@ -191,7 +207,7 @@ final class WatchRoom {
         }
         var welcome = snapshot(); welcome["type"] = "welcome"; welcome["participantId"] = peer.id
         welcome["resumeToken"] = peer.token; welcome["isHost"] = peer.isHost
-        emit(connection.id, welcome); broadcast()
+        emit(connection.id, welcome); requestPing(connection.id); broadcast()
     }
     private func newBarrier() { barrier += 1; for peer in peers { peer.ready = false } }
     private var commonDuration: Double { (peers.compactMap(\.duration) + (media?["kind"] as? String == "local" ? [media!["duration"] as! Double] : [])).min() ?? .infinity }
@@ -210,7 +226,7 @@ final class WatchRoom {
         return media != nil && !needed.isEmpty && needed.allSatisfy { $0.ready && !$0.buffering } && !mismatch
     }
     private func continueIfReady() {
-        if state.paused && desiredPlaying && allReady { update(paused: false, at: now() + config.startDelayMS, reason: "play") }
+        if state.paused && desiredPlaying && allReady { update(paused: false, at: now() + startDelay, reason: "play") }
     }
     private func update(paused: Bool? = nil, position: Double? = nil, rate: Double? = nil, at: Double? = nil, reason: String) {
         state = WatchTimeline(revision: state.revision + 1, paused: paused ?? state.paused,
@@ -266,13 +282,13 @@ final class WatchRoom {
                 desiredPlaying = true
                 if state.reason != "waiting" { update(paused: true, reason: "waiting") }
             } else {
-                desiredPlaying = true; update(paused: false, at: now() + config.startDelayMS, reason: "play")
+                desiredPlaying = true; update(paused: false, at: now() + startDelay, reason: "play")
             }
         case "seek":
             let target = message["position"] as! Double
             guard target <= commonDuration else { error(id, "bad_message"); return }
             desiredPlaying = desiredPlaying || !state.paused; newBarrier(); update(paused: true, position: target, reason: "seek")
-        case "rate": update(rate: message["rate"] as? Double, at: now() + (state.paused ? 0 : config.startDelayMS), reason: "rate")
+        case "rate": update(rate: message["rate"] as? Double, at: now() + (state.paused ? 0 : startDelay), reason: "rate")
         default: return
         }
         // Always broadcast, even without a state change: it carries the sender's acknowledgement.

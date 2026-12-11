@@ -60,7 +60,7 @@ export class Prefetcher {
   }
 }
 
-export function createLoader(api, prefetch = null) {
+export function createLoader(api, prefetch = null, onFragment = () => {}) {
   return class IPCLoader {
     constructor() {
       this.id = crypto.randomUUID();
@@ -113,6 +113,9 @@ export function createLoader(api, prefetch = null) {
           if (!prefetched) prefetch?.fill(context);
           this.stats.loaded = this.stats.total = response.data.byteLength;
           this.stats.chunkCount = 1;
+          const frag = context.frag;
+          if (frag?.type === 'main' && typeof frag.sn === 'number' && context.url === frag.url)
+            onFragment(frag.duration, this.stats.loading.end - this.stats.loading.start);
           const data =
             context.responseType === "arraybuffer"
               ? response.data
