@@ -65,6 +65,7 @@ final class WatchRoom {
     private(set) var epoch = 0
     private(set) var barrier = 0
     private(set) var media: JSON?
+    private(set) var mediaBy: String?
     private(set) var state: WatchTimeline
     private var desiredPlaying = false
     private var stopped = false
@@ -122,7 +123,7 @@ final class WatchRoom {
         if expire() { return }
         switch type {
         case "media":
-            guard peer.isHost else { error(id, "forbidden"); return }
+            mediaBy = peer.id
             media = message["descriptor"] as? JSON; epoch += 1; newBarrier(); desiredPlaying = false; pauseUndo = nil
             for item in peers { item.buffering = false; item.duration = nil; item.catchingUp = false }  // a new video waits for everyone
             // The host shares where it is (or its bookmark), so the room does not restart from 00:00.
@@ -150,7 +151,7 @@ final class WatchRoom {
             let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
             let raw = Self.random(12).map { alphabet[Int($0 & 31)] }
             code = config.persistentCode ?? stride(from: 0, to: 12, by: 4).map { String(raw[$0..<$0+4]) }.joined(separator: "-")
-            created = now(); lastSnapshot = now(); epoch = 0; barrier = 0; media = nil; desiredPlaying = false
+            created = now(); lastSnapshot = now(); epoch = 0; barrier = 0; media = nil; mediaBy = nil; desiredPlaying = false
             state = WatchTimeline(revision: 0, paused: true, position: 0, rate: 1, at: now(), reason: "empty")
             let peer = Peer(name: message["name"] as! String, isHost: true); peers = [peer]; attach(connection, peer)
             return
@@ -279,6 +280,7 @@ final class WatchRoom {
     }
     func snapshot() -> JSON {
         ["type": "snapshot", "code": code ?? "", "serverTime": now(), "epoch": epoch, "barrier": barrier,
+         "mediaBy": mediaBy as Any? ?? NSNull(),
          "media": media as Any? ?? NSNull(), "state": ["revision": state.revision, "paused": state.paused, "position": state.position, "rate": state.rate, "at": state.at, "reason": state.reason],
          "lastControl": lastControl.map { ["by": $0.by, "action": $0.action, "revision": $0.revision] as JSON } ?? NSNull(),
          "peers": peers.map { peer -> JSON in
@@ -340,7 +342,7 @@ final class WatchRoom {
             return exact(value, ["kind", "title", "duration", "fingerprint"]) && duration(value["duration"])
                 && (value["fingerprint"] as? String)?.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
         }
-        guard value["kind"] as? String == "catalog", exact(value, ["kind", "pageURL", "title", "year", "folderTitles", "voiceTitle", "qualityHeight"]),
+        guard value["kind"] as? String == "catalog", exact(value, ["kind", "pageURL", "title", "year", "folderTitles", "voiceTitle", "qualityHeight", "stream"]),
               let raw = value["pageURL"] as? String, raw.utf16.count <= 2048, !raw.contains(where: \.isWhitespace), !raw.contains("\\"), !raw.contains("?"), !raw.contains("#"),
               raw.removingPercentEncoding != nil, let url = URL(string: raw),
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false,
@@ -350,8 +352,21 @@ final class WatchRoom {
               integer(value["qualityHeight"]), number(value["qualityHeight"])! <= 8640,
               let bytes = try? JSONSerialization.data(withJSONObject: value, options: [.withoutEscapingSlashes]), bytes.count <= 14 * 1024 else { return false }
         let year = value["year"], voice = value["voiceTitle"]
-        return (year == nil || year as? String == "" || text(year, 100) || (integer(year) && number(year)! <= 9999))
+        return (value["stream"] == nil || validStream(value["stream"]))
+            && (year == nil || year as? String == "" || text(year, 100) || (integer(year) && number(year)! <= 9999))
             && (voice == nil || voice as? String == "" || text(voice, 160))
+    }
+    private static func validStream(_ value: Any?) -> Bool {
+        guard let hint = value as? JSON, exact(hint, ["url", "referer", "duration", "subtitles"]),
+              let url = hint["url"] as? String, WatchProtocol.validStreamURL(url),
+              hint["referer"] == nil || (hint["referer"] as? String).map({ WatchProtocol.validStreamURL($0, maximum: 2048) }) == true,
+              hint["duration"] == nil || duration(hint["duration"]) else { return false }
+        if let subtitles = hint["subtitles"] {
+            guard let tracks = subtitles as? [JSON], tracks.count <= 8 else { return false }
+            return tracks.allSatisfy { exact($0, ["label", "url"]) && text($0["label"], 160)
+                && ($0["url"] as? String).map({ WatchProtocol.validStreamURL($0) }) == true }
+        }
+        return true
     }
     private static func validMessage(_ m: JSON) -> Bool {
         guard number(m["v"]) == 1, let type = m["type"] as? String else { return false }

@@ -11,7 +11,7 @@ export class WatchLog {
     const time = this.now();
     if (Math.floor(time / 1000) !== this.window) { this.window = Math.floor(time / 1000); this.count = 0; }
     if (++this.count > this.perSecond) return this.queue;
-    const line = JSON.stringify({ t: new Date(time).toISOString(), src: source, ...sanitize(event) }) + '\n';
+    const line = JSON.stringify({ t: new Date(time).toISOString(), src: ['player', 'session'].includes(source) ? source : 'unknown', ...sanitize(event) }) + '\n';
     this.queue = this.queue.then(async () => {
       await mkdir(this.directory, { recursive: true });
       const size = await stat(this.file).then(s => s.size, () => 0);
@@ -26,7 +26,7 @@ export function sanitize(event) {
   const out = {};
   if (!event || typeof event !== 'object') return out;
   for (const [key, value] of Object.entries(event).slice(0, 20)) {
-    if (!/^[A-Za-z][A-Za-z0-9]{0,23}$/.test(key)) continue;
+    if (!/^[A-Za-z][A-Za-z0-9]{0,23}$/.test(key) || /url|referer|token|path|code|file|cookie/i.test(key)) continue;
     if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
     else if (typeof value === 'boolean' || value === null) out[key] = value;
     else if (typeof value === 'string' && value.length <= 64 && !/[/\\:]/.test(value)) out[key] = value;

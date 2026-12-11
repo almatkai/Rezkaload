@@ -35,10 +35,10 @@ test('watch two real main sessions create/join/share/ready/play/seek/pause/rate/
   guest.connect({ endpoint, name: 'Гость', code: created.code.toLowerCase() });
   await both(host, guest, s => s.peers.length === 2, 'join');
   assert.equal(guest.snapshot().isHost, false);
-  assert.throws(() => guest.share(fixtures.localDescriptor), /создателю/);
-  host.share(fixtures.localDescriptor);
+  guest.share(fixtures.localDescriptor);
   await both(host, guest, s => s.epoch === 1 && s.media?.kind === 'local', 'share');
   assert.deepEqual(guest.snapshot().media, fixtures.localDescriptor);
+  assert.equal(host.snapshot().mediaBy, guest.snapshot().participantId);
   ready(host); ready(guest);
   await both(host, guest, allReady, 'ready');
   host.control({ action: 'play' });

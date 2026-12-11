@@ -71,9 +71,8 @@ test('descriptor budget keeps outbound welcomes/snapshots under 16KiB even with 
   assert.equal(snapshot.epoch, media.epoch, 'oversized descriptor must not mutate the room');
 });
 
-test('only host selects media or closes; media resets epoch/readiness/rate/timeline', async t => {
+test('any participant selects media; only host closes; media resets epoch/readiness/rate/timeline', async t => {
   const { host, guest, state } = await prepared(t);
-  await guest.fail('media', { descriptor: local }, 'forbidden');
   await guest.fail('close', {}, 'forbidden');
   const speed = await guest.control(state, 'rate', { rate: 1.5 });
   const replaced = await host.request('media', { descriptor: local });
@@ -91,11 +90,11 @@ test('only host selects media or closes; media resets epoch/readiness/rate/timel
   assert.equal((await host.closed).code, 1000);
 });
 
-test('v2: host media null removes media, bumps epoch/barrier, resets ready and pauses at 0; guest forbidden', async t => {
+test('v3: guest media null removes media, bumps epoch/barrier, resets ready and pauses at 0', async t => {
   const { host, guest, state } = await prepared(t);
   const playing = await guest.control(state, 'play');
-  await guest.fail('media', { descriptor: null }, 'forbidden');
-  const cleared = await host.request('media', { descriptor: null });
+  const cleared = await guest.request('media', { descriptor: null });
+  assert.equal(cleared.mediaBy, cleared.peers.find(p => !p.isHost).id);
   assert.equal(cleared.media, null);
   assert.equal(cleared.epoch, playing.epoch + 1);
   assert.ok(cleared.barrier > playing.barrier);

@@ -88,7 +88,10 @@ struct ContentView: View {
             GeometryReader { geometry in
                 if hasContent && geometry.size.width >= 1150 {
                     HStack(spacing: 0) {
-                        DownloadsList(downloadVM: downloadVM, player: player, sidebar: true)
+                        VStack(spacing: 8) {
+                            if watch.showsOffer { watchOffer.padding(.horizontal, 16).padding(.top, 16) }
+                            DownloadsList(downloadVM: downloadVM, player: player, sidebar: true)
+                        }
                             .frame(width: min(460, geometry.size.width * 0.36))
                         Divider()
                         ScrollView { content.padding(24) }
@@ -100,6 +103,7 @@ struct ContentView: View {
                                 content
                                 Divider()
                             }
+                            if watch.showsOffer { watchOffer }
                             DownloadsList(downloadVM: downloadVM, player: player, sidebar: false)
                         }
                         .padding(24)
@@ -150,6 +154,33 @@ struct ContentView: View {
             ProgressView().controlSize(.small)
             Text(text).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, minHeight: 150)
+    }
+
+    private var watchOffer: some View {
+        HStack(alignment: .top, spacing: 10) {
+            if let descriptor = watch.media, let poster = downloadVM.cachedWatchPoster(descriptor) {
+                Image(nsImage: poster).resizable().scaledToFill().frame(width: 40, height: 60)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                if let descriptor = watch.media {
+                    Text("\(watch.offerSender) смотрит «\(descriptor.title)»" + (descriptor.year.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""))
+                        .font(.callout.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    Text(((descriptor.folderTitles ?? []) + [descriptor.voiceTitle,
+                         descriptor.qualityHeight.flatMap { $0 > 0 ? "\($0)p" : nil }].compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let error = watch.offerError { Text(error).font(.caption).foregroundStyle(.red) }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 6) {
+                Button(watch.offerOpening ? "Открываем…" : watch.offerError != nil ? "Повторить" : watch.media?.kind == "local" ? "Выбрать файл…" : "Подключиться") {
+                    watch.acceptOffer { openWindow(id: "player"); NSApp.activate() }
+                }.buttonStyle(.borderedProminent).disabled(watch.offerOpening || !watch.connected)
+                Button("Не сейчас") { watch.dismissOffer() }.buttonStyle(.bordered)
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func searchResults(_ results: [SearchResult]) -> some View {
@@ -294,7 +325,7 @@ struct ContentView: View {
                         .disabled(media.streamItem == nil)
                         .help("Смотреть в плеере приложения без скачивания на диск")
                     Button {
-                        guard watch.partnerName != nil else { watch.showsMainSheet = true; return }
+                        guard watch.canShare else { watch.showsMainSheet = true; return }
                         watchStream(together: true)
                     } label: { Label("Смотреть вместе", systemImage: "person.2") }
                         .disabled(media.streamItem == nil)
@@ -312,7 +343,7 @@ struct ContentView: View {
             let item = downloadVM.recordStream(spec: spec, streamItem: stream, directory: directoryVM.directory)
             itemID = item.id
         }
-        if !together { watch.watchAlone(); player.setWatchManaged(false) }
+        if !together { watch.watchAlone(removeFromRoom: watch.sharedByMe); player.setWatchManaged(false) }
         else { player.setWatchManaged(true) }
         player.stream(stream, downloadItemID: itemID, watchTogether: together)
         if together { watch.shareCurrentWhenConnected() }

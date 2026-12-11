@@ -29,7 +29,7 @@ export class WatchSession extends EventEmitter {
   }
   // Explicit allow-list: the resume credential never crosses IPC.
   snapshot() {
-    return structuredClone({status:this.status,error:this.message??'',errorCode:this.errorCode??'',code:this.room?.code??null,participantId:this.identity?.participantId??null,isHost:this.identity?.isHost??false,epoch:this.room?.epoch??0,barrier:this.room?.barrier??0,media:this.room?.media??null,state:this.room?.state??null,peers:this.room?.peers??[],lastControl:this.room?.lastControl??null,clockOffset:this.offset});
+    return structuredClone({status:this.status,error:this.message??'',errorCode:this.errorCode??'',code:this.room?.code??null,participantId:this.identity?.participantId??null,isHost:this.identity?.isHost??false,epoch:this.room?.epoch??0,barrier:this.room?.barrier??0,media:this.room?.media??null,mediaBy:this.room?.mediaBy??null,state:this.room?.state??null,peers:this.room?.peers??[],lastControl:this.room?.lastControl??null,clockOffset:this.offset});
   }
   changed() { this.emit('change',this.snapshot()); }
   connect({endpoint,name,code} = {}) {
@@ -127,7 +127,7 @@ export class WatchSession extends EventEmitter {
   dispose() { this.stopped=true; ++this.generation; clearTimeout(this.retryTimer); clearTimeout(this.deadline); clearInterval(this.clockTimer); clearTimeout(this.burstTimer); this.pings?.clear(); this.socket?.close(); this.socket=null; }
   requireRoom() { if(this.status!=='connected'||!this.room) throw Error('Нет связи с комнатой'); }
   // v2: null removes the media from the room («Смотреть одному»).
-  share(value) { this.requireRoom(); if(!this.identity.isHost) throw Error('Выбор видео доступен создателю'); this.send({v:1,type:'media',descriptor:value===null?null:wire.descriptor(value)}); }
+  share(value, position) { this.requireRoom(); this.send({v:1,type:'media',descriptor:value===null?null:wire.descriptor(value),...(position == null ? {} : {position:wire.finite(position,0,604800)})}); }
   // `revision` is the last state the player had shown: a play sent before it saw a peer's pause undoes that pause.
   control(value) {
     this.requireRoom();

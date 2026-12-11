@@ -563,6 +563,13 @@ function renderQueue() {
       );
     } else if (item.spec)
       actions.append(button("Смотреть онлайн", () => api.play(item.id)));
+    if (item.spec && ['streamed', 'completed'].includes(item.status))
+      actions.append(button('Смотреть вместе', async () => {
+        try {
+          const result = await api.watchShare(item.id);
+          if (result?.needsPartner) watchDialog.open();
+        } catch (error) { throw Error(humanMessage(error)); }
+      }));
     actions.append(button("Удалить", () => api.remove([item.id])));
     row.append(actions);
     body.append(row);
@@ -725,7 +732,7 @@ document.addEventListener("keydown", (e) => {
     openSettings();
   }
 });
-installWatchDialog(api, $('watch-open'), { presence: $('watch-presence') });
+const watchDialog = installWatchDialog(api, $('watch-open'), { presence: $('watch-presence') });
 // v2 offer card: what the partner is watching, first in the window. Opens only on «Подключиться».
 let offerBusy = false;
 function samePage(a, b) {
@@ -737,7 +744,7 @@ function renderOffer(watch) {
   $('watch-offer').hidden = !offer;
   if (!offer) return;
   const media = offer.media;
-  const who = offer.isHost ? 'В комнате' : `${offer.hostName || 'Собеседник'} смотрит`;
+  const who = `${offer.hostName || 'Собеседник'} смотрит`;
   $('offer-title').textContent = `${who} «${media.title}»`;
   $('offer-meta').textContent = mediaSummary(media);
   const poster = media.kind === 'catalog' && catalog?.posterURL && samePage(catalog.pageURL, media.pageURL) ? catalog.posterURL : '';

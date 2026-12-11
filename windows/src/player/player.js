@@ -21,6 +21,7 @@ let config,
   subtitleGeneration = 0,
   saveTimer,
   refreshUsed = false,
+  hintReady = false,
   saving = false,
   closing = false,
   resumePosition = 0,
@@ -49,7 +50,13 @@ function showStatus(value) {
     if (document.body.classList.contains("idle")) node.classList.add("faded");
   }, 3000);
 }
-const transport = new WatchTransport({ video, api, onError: error, onStatus: showStatus, log: event => api.watchLog(event).catch(() => {}) });
+const transport = new WatchTransport({ video, api, onError: error, onStatus: showStatus, log: event => {
+  if (event.event === 'ready' && event.ready) hintReady = true;
+  api.watchLog(event).catch(() => {});
+} });
+video.addEventListener('playing', () => {
+  if (transport.roomMode) api.watchLog({ event: 'start' }).catch(() => {});
+});
 const watchDialog = installWatchDialog(api, $('watch-open'));
 async function action(fn) {
   try {
@@ -186,9 +193,21 @@ function begin(url, position = 0, autoplay = false) {
   video.load();
   transport.setRecovering(false);
   mediaReady = false;
-  if (config.local) {
+  if (config.local || config.direct) {
     video.src = url;
     video.load();
+    if (config.direct && config.hint) video.addEventListener('error', async () => {
+      if (generation !== sourceGeneration || hintReady || refreshUsed || closing) return;
+      refreshUsed = true;
+      transport.setRecovering(true);
+      try {
+        const refreshed = await api.playerRefresh();
+        if (generation !== sourceGeneration || closing) return;
+        config = { ...config, ...refreshed };
+        tracks = config.subtitles ?? []; renderTracks(); pickPreferred();
+        begin(config.url, video.currentTime, true);
+      } catch { transport.setRecovering(false); transport.failed(); error(new Error(STREAM_FAILURE)); }
+    }, { once: true });
   } else if (Hls.isSupported()) {
     prefetch = new Prefetcher(api);
     hls = new Hls({ ...hlsConfig(Hls.DefaultConfig), loader: createLoader(api, prefetch) });
@@ -213,7 +232,8 @@ function begin(url, position = 0, autoplay = false) {
     hls.on(Hls.Events.ERROR, (_event, data) => {
       if (generation !== sourceGeneration || refreshing) return;
       const code = data.response?.code ?? data.error?.code;
-      if ((code === 403 || code === 410) && !refreshUsed) {
+      const hintFailure = config.hint && !hintReady && (data.fatal || Number(code) >= 400);
+      if ((hintFailure || code === 403 || code === 410) && !refreshUsed) {
         refreshUsed = true; refreshing = true;
         const pos = video.currentTime;
         recovery.dispose();
@@ -543,7 +563,7 @@ function renderWatchMenu(s) {
   $("watch-presence").textContent = s.bound ? (s.state?.paused ? `${text} · на паузе` : text) : text;
   $("watch-presence").hidden = !text;
   $("watch-detach").hidden = !s.bound;
-  $("watch-detach").textContent = s.isHost ? "Смотреть одному" : "Выйти из совместного просмотра";
+  $("watch-detach").textContent = s.mediaBy === s.participantId ? "Смотреть одному" : "Выйти из совместного просмотра";
 }
 for (const [id, position] of [['resume-yes', () => resumePosition], ['resume-no', () => 0]])
   $(id).onclick = () => action(async () => {

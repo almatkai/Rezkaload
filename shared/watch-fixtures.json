@@ -351,5 +351,168 @@
       "input": "просто текст",
       "valid": false
     }
+  ],
+  "catalogStreamDescriptor": {
+    "kind": "catalog",
+    "pageURL": "https://lv.hdrezka.inc/serialy/4325-igra-prestolov.html",
+    "title": "Игра престолов",
+    "year": "2011",
+    "folderTitles": [
+      "Сезон 1",
+      "Серия 2"
+    ],
+    "voiceTitle": "English",
+    "qualityHeight": 1080,
+    "stream": {
+      "url": "https://stream.example.net/s/abc123/1080.mp4:hls:manifest.m3u8?token=Zx9&expires=1765500000",
+      "referer": "https://lv.hdrezka.inc/embed/4325?autoplay=0",
+      "duration": 3360.5,
+      "subtitles": [
+        {
+          "label": "English",
+          "url": "https://static.example.net/subs/eng.vtt"
+        },
+        {
+          "label": "Русский",
+          "url": "https://static.example.net/subs/rus.vtt?v=2"
+        }
+      ]
+    }
+  },
+  "catalogStreamMinimal": {
+    "kind": "catalog",
+    "pageURL": "https://lv.hdrezka.inc/serialy/4325-igra-prestolov.html",
+    "title": "Игра престолов",
+    "year": "2011",
+    "folderTitles": [
+      "Сезон 1",
+      "Серия 2"
+    ],
+    "voiceTitle": "English",
+    "qualityHeight": 1080,
+    "stream": {
+      "url": "https://cdn.example.net/x.m3u8"
+    }
+  },
+  "invalidStreamHints": [
+    {},
+    {
+      "url": "ftp://cdn.example.net/x.m3u8"
+    },
+    {
+      "url": "/relative/x.m3u8"
+    },
+    {
+      "url": "https://user:pw@cdn.example.net/x.m3u8"
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8#frag"
+    },
+    {
+      "url": "https://cdn.example.net/x y.m3u8"
+    },
+    {
+      "url": "https://cdn.example.net/x\\y.m3u8"
+    },
+    {
+      "url": "https://cdn.example.net/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.m3u8"
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "extra": 1
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "duration": 0
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "duration": 604801
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "duration": "60"
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "referer": "javascript:alert(1)"
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "referer": "https://user:pw@example.net/embed"
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "subtitles": "eng"
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "subtitles": [
+        {
+          "label": "",
+          "url": "https://static.example.net/eng.vtt"
+        }
+      ]
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "subtitles": [
+        {
+          "label": "English",
+          "url": "ftp://static.example.net/eng.vtt"
+        }
+      ]
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "subtitles": [
+        {
+          "label": "English",
+          "url": "https://static.example.net/eng.vtt",
+          "lang": "en"
+        }
+      ]
+    },
+    {
+      "url": "https://cdn.example.net/x.m3u8",
+      "subtitles": [
+        {
+          "label": "S0",
+          "url": "https://static.example.net/0.vtt"
+        },
+        {
+          "label": "S1",
+          "url": "https://static.example.net/1.vtt"
+        },
+        {
+          "label": "S2",
+          "url": "https://static.example.net/2.vtt"
+        },
+        {
+          "label": "S3",
+          "url": "https://static.example.net/3.vtt"
+        },
+        {
+          "label": "S4",
+          "url": "https://static.example.net/4.vtt"
+        },
+        {
+          "label": "S5",
+          "url": "https://static.example.net/5.vtt"
+        },
+        {
+          "label": "S6",
+          "url": "https://static.example.net/6.vtt"
+        },
+        {
+          "label": "S7",
+          "url": "https://static.example.net/7.vtt"
+        },
+        {
+          "label": "S8",
+          "url": "https://static.example.net/8.vtt"
+        }
+      ]
+    }
   ]
 }

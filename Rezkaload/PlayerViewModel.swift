@@ -17,11 +17,14 @@ final class PlayerViewModel: ObservableObject {
     @Published private(set) var activeItemID: UUID?
     @Published private(set) var isRefreshingSource = false
     @Published private(set) var watchManaged = false
+    private(set) var isWindowOpen = false
     /// Room transport is explicit; AVKit rate changes are not user-intent signals.
     var onSoloPlayback: (() -> Void)?
     var watchControl: ((String, Double?) -> Void)?
     /// The shared video's window closed (true) or opened again (false): stepping away from the room.
     var watchAway: ((Bool) -> Void)?
+    /// The room may consume the first failure of a hinted source to resolve its card once.
+    var watchSourceFailed: (() -> Bool)?
 
     /// Brings the player window to the front; the window sets it when it appears.
     var showWindow: (() -> Void)?
@@ -99,6 +102,36 @@ final class PlayerViewModel: ObservableObject {
         return downloadVM.downloadHistory.first { $0.id == activeItemID }?.spec
     }
 
+    @discardableResult
+    func recordWatchMedia(_ descriptor: WatchMedia) -> DownloadItem? { downloadVM.recordWatchMedia(descriptor) }
+
+    var watchStreamHint: WatchStreamHint? {
+        if let stream, ["http", "https"].contains(stream.url.scheme?.lowercased() ?? "") {
+            let tracks = stream.subtitles.prefix(8).map { WatchStreamHint.Subtitle(label: $0.label, url: $0.url.absoluteString) }
+            let hint = WatchStreamHint(url: stream.url.absoluteString, referer: stream.referer?.absoluteString,
+                                       duration: stream.duration.flatMap { $0.isFinite && $0 > 0 && $0 <= 604800 ? $0 : nil },
+                                       subtitles: tracks.isEmpty ? nil : tracks)
+            if (try? hint.validate()) != nil { return hint }
+        }
+        if let activeItemID, let record = downloadVM.downloadHistory.first(where: { $0.id == activeItemID }), let url = record.streamURL {
+            let hint = WatchStreamHint(url: url.absoluteString, referer: record.streamReferer?.absoluteString)
+            if (try? hint.validate()) != nil { return hint }
+        }
+        return nil
+    }
+
+    func openWatchHint(_ descriptor: WatchMedia) throws {
+        guard let hint = descriptor.stream, let url = URL(string: hint.url) else { throw WatchFailure("Нет ссылки на видео.") }
+        try hint.validate()
+        let record = recordWatchMedia(descriptor)
+        stream(StreamItem(id: "watch:" + UUID().uuidString, title: descriptor.title, url: url,
+                          referer: hint.referer.flatMap(URL.init(string:)), duration: hint.duration,
+                          qualityHeight: descriptor.qualityHeight,
+                          subtitles: (hint.subtitles ?? []).compactMap { track in
+                              URL(string: track.url).map { SubtitleTrack(label: track.label, url: $0) }
+                          }), downloadItemID: record?.id, watchTogether: true)
+    }
+
     /// Where a shared video starts for everyone: the current spot when this video is already
     /// playing here, otherwise its bookmark — on the whole-video timeline, like the stream.
     var watchStartPosition: Double {
@@ -137,6 +170,10 @@ final class PlayerViewModel: ObservableObject {
     func resolveWatchMedia(_ descriptor: WatchMedia) async throws {
         try descriptor.validate()
         guard let url = descriptor.pageURL else { throw WatchFailure("Нет карточки видео.") }
+        beginPlaybackRequest()
+        let requestID = playbackID
+        isRefreshingSource = true
+        defer { if playbackID == requestID { isRefreshingSource = false } }
         let spec = DownloadSpec(pageURL: url, title: descriptor.title, year: descriptor.year ?? "",
                                 folderTitles: descriptor.folderTitles ?? [], voiceTitle: descriptor.voiceTitle,
                                 qualityHeight: descriptor.qualityHeight ?? 0)
@@ -418,6 +455,7 @@ final class PlayerViewModel: ObservableObject {
     /// The player window closed: the bookmark is saved, the video stays loaded
     /// so that reopening continues from the same place instantly.
     func windowClosed() {
+        isWindowOpen = false
         if watchManaged {
             // Stepping away from a shared video: the others keep watching; reopening catches up.
             watchAway?(true); leaveFloating(); persist(); return
@@ -442,7 +480,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// The player window is shown again: rejoin the room where it is now.
-    func windowOpened() { if watchManaged { watchAway?(false) } }
+    func windowOpened() { isWindowOpen = true; if watchManaged { watchAway?(false) } }
 
     /// Back into the player window, playing on.
     func returnFromFloating() {
@@ -500,7 +538,13 @@ final class PlayerViewModel: ObservableObject {
         playbackFailed(media: media, error: WatchFailure("Видео долго загружается. Проверьте интернет и откройте видео заново."))
     }
 
+    func showWatchSourceFailure() {
+        playbackError = "Источник видео недоступен. Проверьте интернет и повторите попытку."
+    }
+
     private func playbackFailed(media: AVPlayerItem, error: Error?) {
+        if watchManaged, isRefreshingSource { return }
+        if watchManaged, watchSourceFailed?() == true { return }
         if stream != nil, !didRefreshAfterFailure, let activeItemID,
            let record = downloadVM.downloadHistory.first(where: { $0.id == activeItemID }), record.spec != nil {
             let identity = stream?.id

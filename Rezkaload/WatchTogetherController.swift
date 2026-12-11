@@ -21,6 +21,18 @@ final class WatchTogetherController: ObservableObject {
     @Published private(set) var status = "Собеседник ещё не приглашён"
     @Published private(set) var error: String?
     @Published private(set) var media: WatchMedia?
+    @Published private(set) var mediaBy: String?
+    @Published private(set) var offerOpening = false
+    @Published private(set) var offerError: String?
+    @Published private(set) var offerDismissed = false
+    @Published private(set) var offerFulfilled = false
+    private var acceptedAt: Double?
+    private var firstReady = false
+    private var firstStart = false
+    private var usingHint = false
+    private var hintFallbackUsed = false
+    private var offerRequestID = UUID()
+    private var openOfferedPlayer: (() -> Void)?
     @Published private(set) var peers: [WatchPeer] = []
     @Published private(set) var timeline: WatchTimeline?
     @Published private(set) var position = 0.0
@@ -114,9 +126,25 @@ final class WatchTogetherController: ObservableObject {
         server = defaults.string(forKey: "watch.server") ?? ""
         name = defaults.string(forKey: "watch.name") ?? NSFullUserName()
         partnerName = defaults.string(forKey: "watch.partner")
-        player.onSoloPlayback = { [weak self] in self?.watchAlone() }
+        player.onSoloPlayback = { [weak self] in
+            guard let self else { return }
+            self.watchAlone(removeFromRoom: self.sharedByMe)
+        }
         player.watchControl = { [weak self] action, value in self?.control(action, value: value) }
         player.watchAway = { [weak self] away in self?.setAway(away) }
+        player.watchSourceFailed = { [weak self] in
+            guard let self, self.player.watchManaged, !self.firstReady, let media = self.media else { return false }
+            if self.usingHint, !self.hintFallbackUsed {
+                self.hintFallbackUsed = true; self.usingHint = false
+                self.load(media, allowHint: false)
+                return true
+            }
+            if self.hintFallbackUsed {
+                self.player.showWatchSourceFailure()
+                return true
+            }
+            return false
+        }
         startupTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -172,6 +200,9 @@ final class WatchTogetherController: ObservableObject {
         return "Вместе с \(online.map(\.name).joined(separator: ", "))" + (offline.isEmpty ? "" : " · не в сети: \(offline.joined(separator: ", "))")
     }
     var hostsRoom: Bool { roomHost != nil || startingHost || (isActive && isHost) }
+    var canShare: Bool { partnerName != nil || connected }
+    var showsOffer: Bool { media != nil && mediaBy != participantID && !offerDismissed && !offerFulfilled }
+    var offerSender: String { peers.first { $0.id == mediaBy }?.name ?? "Собеседник" }
     var currentIsShared: Bool { media != nil && player.watchManaged }
     /// The room is showing this card right now: opening it again rejoins the room where it is,
     /// instead of starting it alone (or re-sharing it from an old bookmark).
@@ -181,10 +212,16 @@ final class WatchTogetherController: ObservableObject {
         return media.pageURL == page && (media.folderTitles ?? []) == spec.folderTitles
             && (media.voiceTitle ?? "") == (spec.voiceTitle ?? "") && media.qualityHeight == spec.qualityHeight
     }
-    func watchAlone() {
+    /// The video in the room was shared by this participant.
+    var sharedByMe: Bool { media != nil && mediaBy != nil && mediaBy == participantID }
+    /// «Смотреть одному» from the gear menu removes the video from the room for everyone.
+    /// Starting some other video alone (`removeFromRoom: false`) only steps out of a video the
+    /// partner shared: they keep watching, and this Mac can rejoin later.
+    func watchAlone(removeFromRoom: Bool = true) {
         guard connected, media != nil else { return }
         player.setWatchManaged(false); acceptedItem = nil; cancelApply()
-        if isHost { send(["type": "media", "descriptor": NSNull()]) }
+        sourceTask?.cancel(); sourceTask = nil; offerRequestID = UUID(); usingHint = false; offerOpening = false
+        if removeFromRoom { send(["type": "media", "descriptor": NSNull()]) }
         else { reportReady(false, buffering: false) }
     }
     /// What the library shows while this Mac is in a room. The room outlives the player
@@ -394,24 +431,45 @@ final class WatchTogetherController: ObservableObject {
                 playerGeneration = UUID()
                 player.player.tagRemote(generation: playerGeneration, revision: state.revision)
                 sourceTask?.cancel(); sourceTask = nil
+                let previousPanel = localPanel; localPanel = nil; previousPanel?.cancel(nil)
                 cancelApply()
                 acceptedItem = nil; matchedLocalURL = nil
-                if player.watchManaged || message.media != nil { player.player.remotePause() }
+                if player.watchManaged { player.player.remotePause() }
                 media = message.media
+                mediaBy = message.mediaBy
                 epoch = nextEpoch
+                offerRequestID = UUID(); offerOpening = false; offerError = nil; offerDismissed = false; offerFulfilled = false
+                acceptedAt = nil; firstReady = false; firstStart = false; usingHint = false; hintFallbackUsed = false; openOfferedPlayer = nil
                 if let descriptor = message.media {
-                    if isHost, descriptor == pendingCatalogMedia, let item = pendingCatalogItem, item === player.player.currentItem {
+                    let mine = mediaBy == participantID
+                    if !mine { player.recordWatchMedia(descriptor) }
+                    if mine, descriptor == pendingCatalogMedia, let item = pendingCatalogItem, item === player.player.currentItem {
                         acceptedItem = item; pendingCatalogItem = nil; pendingCatalogMedia = nil
-                    } else if isHost, descriptor == pendingCatalogMedia, pendingCatalogResolving, player.isRefreshingSource {
+                        player.setWatchManaged(true); offerFulfilled = true
+                    } else if mine, descriptor == pendingCatalogMedia, pendingCatalogResolving, player.isRefreshingSource {
                         // The player is resolving this same card itself (history item); tick() accepts it.
                         pendingCatalogMedia = nil
-                    } else { load(descriptor) }
+                        // Already managed by the row's explicit share action. Do not cancel its resolver.
+                        offerFulfilled = true
+                        player.setWatchManaged(true)
+                    } else if mine {
+                        offerFulfilled = true; player.setWatchManaged(true); load(descriptor)
+                    } else if let spec = descriptor.downloadSpec, let current = player.watchSpec,
+                              spec.matchesWatchIdentity(current, includingQuality: false),
+                              player.isWindowOpen || player.isFloating,
+                              let item = player.player.currentItem, item.status != .failed,
+                              !(player.localVideoURL != nil && (current.startTime ?? 0) > 0) {
+                        acceptedItem = item; offerFulfilled = true; player.setWatchManaged(true)
+                    } else {
+                        if player.watchManaged { player.setWatchManaged(false) }
+                        WatchLog.shared.write("offer")
+                    }
                     pendingCatalogResolving = false
                 }
             }
             self.peers = peers; timeline = state
             player.player.tagRemote(generation: playerGeneration, revision: state.revision)
-            if newMedia { player.setWatchManaged(message.media != nil) }
+            if newMedia, message.media == nil { player.setWatchManaged(false) }
             let names = peers.filter { $0.id != participantID }.map(\.name)
             if !names.isEmpty {
                 let joined = names.joined(separator: ", ")
@@ -524,6 +582,10 @@ final class WatchTogetherController: ObservableObject {
                 error = "Источник видео недоступен. Проверьте интернет и откройте карточку или локальный файл заново."
                 playbackWarning = true
             }
+            if !player.isRefreshingSource, acceptedAt != nil {
+                offerOpening = false; offerFulfilled = false
+                offerError = "Источник видео недоступен. Проверьте интернет и повторите попытку."
+            }
             readiness = WatchReadiness()
             av.remotePause(); reportReady(false, buffering: false); return
         }
@@ -536,6 +598,7 @@ final class WatchTogetherController: ObservableObject {
             : peers.filter { $0.id != participantID }.compactMap(\.duration).contains { abs($0 - duration) > 2 }
         if mismatch {
             error = "Длительности видео не совпадают. Выберите одинаковую версию видео."
+            if acceptedAt != nil { offerOpening = false; offerFulfilled = false; offerError = error }
             av.remotePause(); reportReady(false, buffering: false, duration: duration); return
         }
         let end = commonDuration > 0 ? commonDuration : duration
@@ -577,7 +640,10 @@ final class WatchTogetherController: ObservableObject {
         let ranges = loadedRanges(item)
         let ready = readiness.update(playable: !item.isPlaybackBufferEmpty,
                                      position: position, duration: duration, ranges: ranges, now: now)
-        if ready { stalledLocally = false }
+        if ready {
+            stalledLocally = false
+            if !firstReady { firstReady = true; offerOpening = false; offerFulfilled = true; offerError = nil; timing("first-ready") }
+        }
         let buffering = !ready && stalledLocally && !timeline.paused
         if ready {
             stallStartedAt = nil
@@ -658,7 +724,10 @@ final class WatchTogetherController: ObservableObject {
             correcting = isCorrecting
             WatchLog.shared.write(isCorrecting ? "correct-start" : "correct-end", ["errorMs": syncError! * 1000, "rate": rate])
         }
-        if abs(Double(av.rate) - rate) > 0.0001 { av.remoteRate(Float(rate)) }
+        if abs(Double(av.rate) - rate) > 0.0001 {
+            if !firstStart { firstStart = true; timing("start") }
+            av.remoteRate(Float(rate))
+        }
         if playing, now - lastSample >= 5_000 {
             lastSample = now
             WatchLog.shared.write("sync", ["errorMs": syncError! * 1000, "rawMs": raw * 1000, "rate": rate,
@@ -780,6 +849,7 @@ final class WatchTogetherController: ObservableObject {
         let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(seconds: max(0, delay), preferredTimescale: 1_000_000_000))
         let frame = timeline.position(at: at)
         if av.remoteStart(rate: Float(timeline.rate), itemTime: frame, atHostTime: host) {
+            if !firstStart { firstStart = true; timing("start") }
             startedRevision = revision; syncError = nil; correcting = false
             progressPosition = frame; progressAt = now + delay * 1000; hostStartAt = now + delay * 1000
             WatchLog.shared.write("start", ["inMs": delay * 1000, "position": frame, "mode": "hostTime",
@@ -799,6 +869,7 @@ final class WatchTogetherController: ObservableObject {
             guard !Task.isCancelled, let self, self.applyID == id, self.epoch == currentEpoch,
                   self.barrier == currentBarrier, self.timeline?.revision == revision else { return }
             self.applyingRemote = false; self.scheduledStart = false; self.applyTask = nil
+            if !self.firstStart { self.firstStart = true; self.timing("start") }
             self.startedRevision = revision
             self.player.player.remoteRate(Float(self.timeline?.rate ?? 1))
             self.tick()
@@ -866,7 +937,7 @@ final class WatchTogetherController: ObservableObject {
     }
 
     func shareCurrent() {
-        guard connected, isHost else { return }
+        guard connected else { return }
         sourceTask?.cancel(); error = nil
         let requestGeneration = generation
         let sharedItem = player.player.currentItem
@@ -874,10 +945,10 @@ final class WatchTogetherController: ObservableObject {
         sourceTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let descriptor: WatchMedia
+                var descriptor: WatchMedia
                 if let spec = self.player.watchSpec {
                     descriptor = WatchMedia(kind: "catalog", title: spec.title, pageURL: try WatchProtocol.pageURL(spec.pageURL),
-                                            year: spec.year, folderTitles: spec.folderTitles, voiceTitle: spec.voiceTitle, qualityHeight: spec.qualityHeight)
+                                            year: spec.year, folderTitles: spec.folderTitles, voiceTitle: spec.voiceTitle, qualityHeight: spec.qualityHeight, stream: self.player.watchStreamHint)
 
                 } else if let url = self.player.localVideoURL {
                     guard let duration = self.player.duration, duration.isFinite, duration > 0 else { throw WatchFailure("Дождитесь загрузки длительности файла.") }
@@ -891,8 +962,8 @@ final class WatchTogetherController: ObservableObject {
                 } else if self.acceptedItem === self.player.player.currentItem, let current = self.media, current.kind == "catalog" {
                     descriptor = current
                 } else { throw WatchFailure("Откройте карточку фильма либо одинаковые локальные файлы. Прямые ссылки на поток не передаются.") }
-                try descriptor.validate()
-                let data = try JSONEncoder().encode(descriptor)
+                descriptor = try descriptor.fittingWireBudget()
+                let data = try descriptor.encoded()
                 let json = try JSONSerialization.jsonObject(with: data)
                 if descriptor.kind == "catalog" {
                     // A partial download has a different time origin; resolve the full
@@ -904,29 +975,86 @@ final class WatchTogetherController: ObservableObject {
                 }
                 let start = self.player.watchStartPosition
                 self.player.setWatchManaged(true)
-                WatchLog.shared.write("share", ["kind": descriptor.kind, "position": start])
+                WatchLog.shared.write("share", ["kind": descriptor.kind, "hint": descriptor.stream != nil])
                 self.send(["type": "media", "descriptor": json, "position": start])
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
 
-    private func load(_ descriptor: WatchMedia) {
+    func dismissOffer() {
+        offerDismissed = true; offerOpening = false; offerRequestID = UUID()
+        sourceTask?.cancel(); sourceTask = nil
+        openOfferedPlayer = nil
+        let previousPanel = localPanel; localPanel = nil; previousPanel?.cancel(nil)
+        if !offerFulfilled, player.watchManaged {
+            player.player.remotePause(); player.setWatchManaged(false); acceptedItem = nil
+            reportReady(false, buffering: false)
+        }
+    }
+
+    func acceptOffer(openPlayer: @escaping () -> Void) {
+        guard connected, let media else { return }
+        acceptedAt = now; firstReady = false; firstStart = false
+        openOfferedPlayer = openPlayer
+        offerDismissed = false; offerOpening = true; offerError = nil
+        WatchLog.shared.write("accept")
+        if media.kind == "local" { chooseMatchingFile() }
+        else { player.setWatchManaged(true); load(media, allowHint: !hintFallbackUsed) }
+    }
+
+    private func timing(_ event: String) {
+        guard let acceptedAt else { return }
+        WatchLog.shared.write(event, ["msSinceAccept": max(0, now - acceptedAt)])
+    }
+
+    private func openedOfferedPlayer() {
+        timing("player-open")
+        openOfferedPlayer?()
+        openOfferedPlayer = nil
+    }
+
+    private func load(_ descriptor: WatchMedia, allowHint: Bool = true) {
         let mediaEpoch = epoch
         if descriptor.kind == "local" {
             if let url = pendingLocalURL { pendingLocalURL = nil; verifyLocal(url, descriptor: descriptor, epoch: mediaEpoch) }
             else { status = "Выберите такой же локальный файл" }
             return
         }
+        sourceTask?.cancel()
+        let request = UUID(); offerRequestID = request
+        acceptedItem = nil; lastReadiness = nil; readiness = WatchReadiness()
+        if mediaBy != participantID { offerOpening = true; offerError = nil }
         sourceTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.player.resolveWatchMedia(descriptor)
-                guard !Task.isCancelled, self.epoch == mediaEpoch else { return }
+                var hinted = false
+                if allowHint, let hint = descriptor.stream {
+                    let start = self.now
+                    hinted = await WatchHintProbe.check(hint)
+                    try Task.checkCancellation()
+                    guard self.epoch == mediaEpoch, self.offerRequestID == request else { return }
+                    WatchLog.shared.write("hint-probe", ["ok": hinted, "ms": self.now - start])
+                }
+                if hinted {
+                    self.usingHint = true
+                    try self.player.openWatchHint(descriptor)
+                } else {
+                    self.usingHint = false
+                    let start = self.now
+                    defer { WatchLog.shared.write("resolve", ["ms": self.now - start]) }
+                    try await self.player.resolveWatchMedia(descriptor)
+                }
+                try Task.checkCancellation()
+                guard self.epoch == mediaEpoch, self.offerRequestID == request, self.player.watchManaged else { return }
                 self.acceptedItem = self.player.player.currentItem
+                self.alignedBarrier = -1; self.lastReadiness = nil; self.readiness = WatchReadiness()
+                self.openedOfferedPlayer()
                 self.tick()
             } catch {
-                guard !Task.isCancelled, self.epoch == mediaEpoch else { return }
-                self.error = "Не удалось открыть карточку видео: \(error.localizedDescription)"
+                guard !Task.isCancelled, self.epoch == mediaEpoch, self.offerRequestID == request else { return }
+                self.offerOpening = false
+                self.offerError = "Не удалось открыть видео. Проверьте интернет и повторите попытку."
+                self.error = self.offerError
                 self.reportReady(false, buffering: false)
             }
         }
@@ -936,8 +1064,9 @@ final class WatchTogetherController: ObservableObject {
         guard let media else { return }
         error = nil; sourceTask?.cancel(); acceptedItem = nil; alignedBarrier = -1; lastReadiness = nil
         player.player.remotePause(); reportReady(false, buffering: false)
+        player.setWatchManaged(true)
         if media.kind == "local", let matchedLocalURL { verifyLocal(matchedLocalURL, descriptor: media, epoch: epoch) }
-        else { load(media) }
+        else { load(media, allowHint: !hintFallbackUsed) }
     }
 
     func chooseMatchingFile() {
@@ -950,8 +1079,9 @@ final class WatchTogetherController: ObservableObject {
         localPanel = panel
         let mediaEpoch = epoch
         panel.begin { [weak self] result in
-            guard let self else { return }
+            guard let self, self.localPanel === panel else { return }
             self.localPanel = nil
+            self.offerOpening = false
             guard result == .OK, let url = panel.url, self.epoch == mediaEpoch, self.isActive else { return }
             self.verifyLocal(url, descriptor: media, epoch: mediaEpoch)
         }
@@ -965,6 +1095,7 @@ final class WatchTogetherController: ObservableObject {
 
     private func verifyLocal(_ url: URL, descriptor: WatchMedia, epoch mediaEpoch: Int) {
         sourceTask?.cancel()
+        player.setWatchManaged(true); offerOpening = true; offerError = nil
         acceptedItem = nil; matchedLocalURL = nil
         alignedBarrier = -1; lastReadiness = nil
         player.player.remotePause(); reportReady(false, buffering: false)
@@ -982,10 +1113,12 @@ final class WatchTogetherController: ObservableObject {
                 self.player.openLocal(url, watchTogether: true)
                 self.matchedLocalURL = url; self.acceptedItem = self.player.player.currentItem
                 self.error = nil; self.alignedBarrier = -1; self.lastReadiness = nil
+                self.openedOfferedPlayer()
                 self.tick()
             } catch {
                 guard !Task.isCancelled, self.epoch == mediaEpoch else { return }
-                self.error = error.localizedDescription; self.reportReady(false, buffering: false)
+                self.error = error.localizedDescription; self.offerError = error.localizedDescription; self.offerOpening = false
+                self.reportReady(false, buffering: false)
             }
         }
     }
@@ -1074,7 +1207,9 @@ final class WatchTogetherController: ObservableObject {
         cancelApply(); localPanel?.cancel(nil); localPanel = nil
         if player.watchManaged { player.player.remotePause() }; player.setWatchManaged(false)
         connected = false; isActive = false; isHost = false
-        code = nil; participantID = nil; resumeToken = nil; peers = []; media = nil; timeline = nil
+        code = nil; participantID = nil; resumeToken = nil; peers = []; media = nil; mediaBy = nil; timeline = nil
+        offerRequestID = UUID(); offerOpening = false; offerError = nil; offerDismissed = false; offerFulfilled = false
+        acceptedAt = nil; firstReady = false; firstStart = false; usingHint = false; hintFallbackUsed = false; openOfferedPlayer = nil
         acceptedItem = nil; pendingLocalURL = nil; matchedLocalURL = nil
         pendingCatalogItem = nil; pendingCatalogMedia = nil; playAfterRate = nil; pendingCatalogResolving = false
         pendingControl = nil; continuingRevision = nil

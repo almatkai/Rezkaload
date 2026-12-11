@@ -52,6 +52,9 @@ The burst launches 200 connections / 100 rooms synchronously, twice an assumed *
 
 ## v1 interpretation
 
+- v3 keeps wire version 1: every participant may send `media` (including `null`); only the creator may `close`. `mediaBy` in welcome/snapshot identifies the last sender and survives their departure.
+- Catalog descriptors may contain an exact, validated `stream` hint (signed HTTP(S) queries preserved). The full descriptor still fits 14 KiB. These URLs/referers/subtitles are never logged; local descriptors cannot carry hints.
+
 - A catalog year is text in the shared fixture; omitted unknown `year`/`voiceTitle` metadata is accepted, and legacy numeric years remain accepted.
 - An omitted ready `duration` means no new measurement, not removal of a known duration. Measurements persist within an epoch and reset on media replacement. Catalog mismatches over 2s and local differences over 0.5s prevent play.
 - A failed play while not ready returns `not_ready` without arming autoplay. Seek while playing/buffering retains existing intent, but explicit pause, join/rejoin and disconnect cancel it as specified. Reconnect requires fresh readiness and a new explicit play.

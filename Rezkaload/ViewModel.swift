@@ -115,6 +115,14 @@ final class DownloadViewModel: ObservableObject {
 
     // MARK: Queue
 
+    /// Receiving a card is synchronous and offline. Existing downloads and bookmarks
+    /// retain their state; only an explicitly supplied last-known hint is updated.
+    @discardableResult
+    func recordWatchMedia(_ media: WatchMedia) -> DownloadItem? {
+        return WatchHistory.record(media, in: &downloadHistory, directory: defaultDirectoryURL(),
+                                   format: format, subtitles: subtitles, seriesFolders: seriesFolders)
+    }
+
     /// Resolves the default download folder from user preferences if set.
     func defaultDirectoryURL() -> URL? {
         guard let bookmarkData = UserDefaults.standard.data(forKey: "directoryBookmark") else { return nil }
@@ -549,6 +557,13 @@ final class DownloadViewModel: ObservableObject {
     func setWatched(_ item: DownloadItem, _ watched: Bool) { update(item.id) { $0.watched = watched ? true : nil } }
 
     // MARK: Posters
+
+    /// Offers use only an already cached cover; receiving a card performs no network I/O.
+    func cachedWatchPoster(_ media: WatchMedia) -> NSImage? {
+        guard let page = media.pageURL,
+              let link = downloadHistory.first(where: { $0.spec?.pageURL == page && $0.spec?.posterURL != nil })?.spec?.posterURL else { return nil }
+        return NSImage(contentsOf: posters.file(for: link))
+    }
 
     /// The row cover from disk, downloaded once per page. Records saved before
     /// covers were kept find the link on the page and remember it.

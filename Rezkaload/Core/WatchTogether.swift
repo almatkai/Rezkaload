@@ -3,9 +3,10 @@ import Foundation
 import CryptoKit
 import Network
 
-/// Protocol v1 contains durable media identities only, never a playable CDN URL or local path.
+/// Durable media identities, with optional disposable stream hints in v3. Never local paths.
 enum WatchProtocol {
     static let maximumPayload = 16 * 1024
+    static let maximumDescriptor = 14 * 1024
     static let alphabet = Set("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
 
     static func validText(_ value: String, maximum: Int, allowEmpty: Bool = false) -> Bool {
@@ -84,6 +85,15 @@ enum WatchProtocol {
         return safe
     }
 
+    static func validStreamURL(_ raw: String, maximum: Int = 4096) -> Bool {
+        guard raw.utf16.count <= maximum, !raw.contains(where: \.isWhitespace), !raw.contains("\\"),
+              let parts = URLComponents(string: raw),
+              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
+              parts.host?.isEmpty == false, parts.user == nil, parts.password == nil,
+              parts.fragment == nil, parts.url != nil else { return false }
+        return true
+    }
+
     /// Three samples are always hashed, even when the ranges overlap.
     static func fingerprint(_ url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
@@ -115,6 +125,62 @@ struct WatchMedia: Codable, Equatable, Sendable {
     var qualityHeight: Int?
     var duration: Double?
     var fingerprint: String?
+    var stream: WatchStreamHint?
+
+    var downloadSpec: DownloadSpec? {
+        guard kind == "catalog", let pageURL else { return nil }
+        return DownloadSpec(pageURL: pageURL, title: title, year: year ?? "", folderTitles: folderTitles ?? [],
+                            voiceTitle: voiceTitle, qualityHeight: qualityHeight ?? 0)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, title, pageURL, year, folderTitles, voiceTitle, qualityHeight, duration, fingerprint, stream
+    }
+
+    init(kind: String, title: String, pageURL: URL? = nil, year: String? = nil, folderTitles: [String]? = nil,
+         voiceTitle: String? = nil, qualityHeight: Int? = nil, duration: Double? = nil,
+         fingerprint: String? = nil, stream: WatchStreamHint? = nil) {
+        self.kind = kind; self.title = title; self.pageURL = pageURL; self.year = year
+        self.folderTitles = folderTitles; self.voiceTitle = voiceTitle; self.qualityHeight = qualityHeight
+        self.duration = duration; self.fingerprint = fingerprint; self.stream = stream
+    }
+
+    init(from decoder: Decoder) throws {
+        let keys = try decoder.container(keyedBy: WatchWireKey.self)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        let allowed = kind == "local" ? ["kind", "title", "duration", "fingerprint"]
+            : ["kind", "title", "pageURL", "year", "folderTitles", "voiceTitle", "qualityHeight", "stream"]
+        guard Set(keys.allKeys.map(\.stringValue)).isSubset(of: Set(allowed)) else { throw WatchFailure("Некорректное описание видео.") }
+        title = try c.decode(String.self, forKey: .title)
+        if let raw = try c.decodeIfPresent(String.self, forKey: .pageURL) {
+            guard !raw.contains(where: \.isWhitespace), !raw.contains("\\"), raw.removingPercentEncoding != nil,
+                  let url = URL(string: raw) else { throw WatchFailure("Некорректная карточка видео.") }
+            pageURL = url
+        }
+        if c.contains(.year), let number = try? c.decode(Int.self, forKey: .year), (0...9999).contains(number) { year = String(number) }
+        else { year = try c.decodeIfPresent(String.self, forKey: .year) }
+        folderTitles = try c.decodeIfPresent([String].self, forKey: .folderTitles)
+        voiceTitle = try c.decodeIfPresent(String.self, forKey: .voiceTitle)
+        qualityHeight = try c.decodeIfPresent(Int.self, forKey: .qualityHeight)
+        duration = try c.decodeIfPresent(Double.self, forKey: .duration)
+        fingerprint = try c.decodeIfPresent(String.self, forKey: .fingerprint)
+        stream = c.contains(.stream) ? try c.decode(WatchStreamHint.self, forKey: .stream) : nil
+    }
+
+    /// Keep the identity even when subtitles or a CDN hint would exceed the wire budget.
+    func fittingWireBudget() throws -> WatchMedia {
+        var result = self
+        if try result.encoded().count > WatchProtocol.maximumDescriptor { result.stream?.subtitles = nil }
+        if try result.encoded().count > WatchProtocol.maximumDescriptor { result.stream = nil }
+        try result.validate()
+        return result
+    }
+
+    func encoded() throws -> Data {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.withoutEscapingSlashes]
+        return try encoder.encode(self)
+    }
 
     func validate() throws {
         guard WatchProtocol.validText(title, maximum: 300) else { throw WatchFailure("Некорректное название видео.") }
@@ -129,10 +195,137 @@ struct WatchMedia: Codable, Equatable, Sendable {
             guard let duration, duration.isFinite, duration > 0, duration <= 604_800,
                   let fingerprint, fingerprint.count == 64,
                   fingerprint.allSatisfy({ "0123456789abcdef".contains($0) }),
-                  pageURL == nil, year == nil, folderTitles == nil, voiceTitle == nil, qualityHeight == nil else {
+                  pageURL == nil, year == nil, folderTitles == nil, voiceTitle == nil, qualityHeight == nil, stream == nil else {
                 throw WatchFailure("Некорректное описание локального видео.")
             }
         } else { throw WatchFailure("Неизвестный тип видео.") }
+        try stream?.validate()
+        guard try encoded().count <= WatchProtocol.maximumDescriptor else { throw WatchFailure("Описание видео слишком большое.") }
+    }
+}
+
+extension DownloadSpec {
+    func matchesWatchIdentity(_ other: DownloadSpec, includingQuality: Bool = true) -> Bool {
+        (try? WatchProtocol.pageURL(pageURL)) == (try? WatchProtocol.pageURL(other.pageURL))
+            && folderTitles == other.folderTitles && (voiceTitle ?? "") == (other.voiceTitle ?? "")
+            && (!includingQuality || qualityHeight == other.qualityHeight)
+    }
+}
+
+enum WatchHistory {
+    /// Pure history mutation: receiving an offer must not resolve the card or move its bookmark.
+    static func record(_ media: WatchMedia, in items: inout [DownloadItem], directory: URL?,
+                       format: OutputFormat = .mp4, subtitles: Bool = true, seriesFolders: Bool = true) -> DownloadItem? {
+        guard let spec = media.downloadSpec else { return nil }
+        if let index = items.firstIndex(where: { $0.spec.map { spec.matchesWatchIdentity($0) } ?? false }) {
+            if let hint = media.stream {
+                items[index].streamURL = URL(string: hint.url)
+                items[index].streamReferer = hint.referer.flatMap(URL.init(string:))
+            }
+            return items[index]
+        }
+        var configured = spec
+        configured.format = format; configured.subtitles = subtitles; configured.seriesFolders = seriesFolders
+        var item = DownloadItem(streamSpec: configured, streamURL: media.stream.flatMap { URL(string: $0.url) },
+                                referer: media.stream?.referer.flatMap(URL.init(string:)), directoryURL: directory)
+        item.playbackDuration = media.stream?.duration
+        items.insert(item, at: 0)
+        return item
+    }
+}
+
+private struct WatchWireKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+
+struct WatchStreamHint: Codable, Equatable, Sendable {
+    struct Subtitle: Codable, Equatable, Sendable {
+        let label: String
+        let url: String
+        init(label: String, url: String) { self.label = label; self.url = url }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: WatchWireKey.self)
+            guard Set(c.allKeys.map(\.stringValue)) == ["label", "url"] else { throw WatchFailure("Некорректные субтитры.") }
+            label = try c.decode(String.self, forKey: WatchWireKey(stringValue: "label")!)
+            url = try c.decode(String.self, forKey: WatchWireKey(stringValue: "url")!)
+        }
+    }
+    let url: String
+    var referer: String?
+    var duration: Double?
+    var subtitles: [Subtitle]?
+
+    init(url: String, referer: String? = nil, duration: Double? = nil, subtitles: [Subtitle]? = nil) {
+        self.url = url; self.referer = referer; self.duration = duration; self.subtitles = subtitles
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: WatchWireKey.self)
+        guard Set(c.allKeys.map(\.stringValue)).isSubset(of: ["url", "referer", "duration", "subtitles"]) else { throw WatchFailure("Некорректная подсказка потока.") }
+        func key(_ name: String) -> WatchWireKey { WatchWireKey(stringValue: name)! }
+        url = try c.decode(String.self, forKey: key("url"))
+        referer = c.contains(key("referer")) ? try c.decode(String.self, forKey: key("referer")) : nil
+        duration = c.contains(key("duration")) ? try c.decode(Double.self, forKey: key("duration")) : nil
+        subtitles = c.contains(key("subtitles")) ? try c.decode([Subtitle].self, forKey: key("subtitles")) : nil
+    }
+    func validate() throws {
+        guard WatchProtocol.validStreamURL(url), referer.map({ WatchProtocol.validStreamURL($0, maximum: 2048) }) ?? true,
+              duration.map({ $0.isFinite && $0 > 0 && $0 <= 604800 }) ?? true,
+              subtitles.map({ $0.count <= 8 && $0.allSatisfy { WatchProtocol.validText($0.label, maximum: 160) && WatchProtocol.validStreamURL($0.url) } }) ?? true else {
+            throw WatchFailure("Некорректная подсказка потока.")
+        }
+    }
+}
+
+/// A disposable hint gets one bounded GET, never an automatic retry. Reading only the
+/// signature also bounds memory if a server ignores Range or returns a large playlist.
+enum WatchHintProbe {
+    static func isPlaylist(_ url: URL) -> Bool { ["m3u", "m3u8"].contains(url.pathExtension.lowercased()) }
+    static func hasPlaylistSignature(_ prefix: Data) -> Bool {
+        var text = String(decoding: prefix, as: UTF8.self)
+        if text.first == "\u{feff}" { text.removeFirst() }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U")
+    }
+    private final class Redirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        var count = 0
+        let referer: String?
+        init(referer: String?) { self.referer = referer }
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            count += 1
+            guard count <= 5, let url = request.url, WatchProtocol.validStreamURL(url.absoluteString) else { completionHandler(nil); return }
+            var request = request
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+            completionHandler(request)
+        }
+    }
+    static func check(_ hint: WatchStreamHint, configuration: URLSessionConfiguration = .ephemeral) async -> Bool {
+        guard (try? hint.validate()) != nil, let url = URL(string: hint.url) else { return false }
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 5
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.setValue(hint.referer, forHTTPHeaderField: "Referer")
+        let playlist = isPlaylist(url)
+        if !playlist { request.setValue("bytes=0-0", forHTTPHeaderField: "Range") }
+        do {
+            let (bytes, response) = try await session.bytes(for: request, delegate: Redirects(referer: hint.referer))
+            guard let response = response as? HTTPURLResponse else { return false }
+            if !playlist { return [200, 206].contains(response.statusCode) && !Task.isCancelled }
+            guard response.statusCode == 200 else { return false }
+            var prefix = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                prefix.append(byte)
+                if hasPlaylistSignature(prefix) { return true }
+                if prefix.count >= 4096 { return false }
+            }
+        } catch { return false }
+        return false
     }
 }
 
@@ -231,6 +424,7 @@ struct WatchMessage: Decodable {
     var epoch: Int?
     var barrier: Int?
     var media: WatchMedia?
+    var mediaBy: String?
     var state: WatchTimeline?
     var peers: [WatchPeer]?
     var lastControl: WatchControlAck?

@@ -40,7 +40,7 @@ struct PlayerView: View {
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 24)
                             Button("Повторить") {
-                                if watch.isActive { watch.retryMedia() }
+                                if player.watchManaged { watch.retryMedia() }
                                 else { player.retry() }
                             }
                             .buttonStyle(.borderedProminent)
@@ -249,7 +249,7 @@ final class WatchGearMenu: NSObject {
             }
     }
     func refresh() {
-        let next = "\(watch.partnerStatus)|\(watch.currentIsShared)|\(watch.isHost)|\(watch.connected)|\(watch.player.hasVideo)"
+        let next = "\(watch.partnerStatus)|\(watch.currentIsShared)|\(watch.isHost)|\(watch.sharedByMe)|\(watch.connected)|\(watch.player.hasVideo)"
         guard signature != next else { return }
         signature = next
         let menu = (subtitles?.copy() as? NSMenu) ?? NSMenu()
@@ -259,16 +259,19 @@ final class WatchGearMenu: NSObject {
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.isEnabled = false; menu.addItem(item)
         }
         if !watch.currentIsShared {
-            add("Показать этот фильм " + (watch.partnerName ?? "собеседнику"), #selector(share), to: menu, enabled: watch.isHost && watch.connected && watch.player.hasVideo)
+            add("Показать этот фильм " + (watch.partnerName ?? "собеседнику"), #selector(share), to: menu, enabled: watch.canShare && watch.player.hasVideo)
         }
-        if watch.currentIsShared { add("Смотреть одному", #selector(alone), to: menu, enabled: watch.isHost) }
+        if watch.currentIsShared {
+            add(watch.sharedByMe ? "Смотреть одному" : "Выйти из совместного просмотра", #selector(alone), to: menu, enabled: watch.connected)
+        }
         add("Настройки совместного просмотра…", #selector(settings), to: menu)
         view?.actionPopUpButtonMenu = menu
     }
     private func add(_ title: String, _ action: Selector, to menu: NSMenu, enabled: Bool = true) {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self; item.isEnabled = enabled; menu.addItem(item)
     }
-    @objc private func share() { watch.shareCurrent() }
-    @objc private func alone() { watch.watchAlone() }
+    @objc private func share() { watch.shareCurrentWhenConnected() }
+    /// The sender takes the video out of the room; the other participant only steps out of it.
+    @objc private func alone() { watch.watchAlone(removeFromRoom: watch.sharedByMe) }
     @objc private func settings() { watch.showsSheet = true }
 }

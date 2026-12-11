@@ -25,13 +25,25 @@ export function normalizeCode(code) {
   return code.replaceAll('-', '').toUpperCase();
 }
 
+function streamURL(value, max = 4096) {
+  if (typeof value !== 'string' || value.length > max || /[\s\\#]/u.test(value)) return false;
+  try { const u = new URL(value); return ['http:', 'https:'].includes(u.protocol) && !!u.hostname && !u.username && !u.password; } catch { return false; }
+}
+export function validateStream(value) {
+  return exact(value, ['url', 'referer', 'duration', 'subtitles']) && streamURL(value.url)
+    && (value.referer === undefined || streamURL(value.referer, 2048))
+    && (value.duration === undefined || duration(value.duration))
+    && (value.subtitles === undefined || Array.isArray(value.subtitles) && value.subtitles.length <= 8
+      && value.subtitles.every(s => exact(s, ['label', 'url']) && text(s.label, 160) && streamURL(s.url)));
+}
 export function validateDescriptor(value) {
   if (!object(value) || !text(value.title, 300)) return false;
   if (value.kind === 'local') {
     return exact(value, ['kind', 'title', 'duration', 'fingerprint']) && duration(value.duration)
       && typeof value.fingerprint === 'string' && /^[0-9a-f]{64}$/u.test(value.fingerprint);
   }
-  if (value.kind !== 'catalog' || !exact(value, ['kind', 'pageURL', 'title', 'year', 'folderTitles', 'voiceTitle', 'qualityHeight'])) return false;
+  if (value.kind !== 'catalog' || !exact(value, ['kind', 'pageURL', 'title', 'year', 'folderTitles', 'voiceTitle', 'qualityHeight', 'stream'])) return false;
+  if (value.stream !== undefined && !validateStream(value.stream)) return false;
   if (typeof value.pageURL !== 'string' || value.pageURL.length > 2048 || /[\s\\]/u.test(value.pageURL)) return false;
   try {
     const url = new URL(value.pageURL);
@@ -166,7 +178,7 @@ export function createWatchServer(options = {}) {
   }
   function snapshot(room, type = 'snapshot', peer = null) {
     const result = { type, code: room.code, serverTime: now(), epoch: room.epoch, barrier: room.barrier,
-      media: room.media, state: { ...room.state }, lastControl: room.lastControl ?? null, peers: room.peers.map(item => ({
+      media: room.media, mediaBy: room.mediaBy, state: { ...room.state }, lastControl: room.lastControl ?? null, peers: room.peers.map(item => ({
         id: item.id, name: item.name, isHost: item.isHost, connected: item.socket !== null,
         ready: item.ready, buffering: item.buffering, catchingUp: !!item.catchingUp, ...(item.duration === undefined ? {} : { duration: item.duration }),
       })) };
@@ -257,7 +269,7 @@ export function createWatchServer(options = {}) {
       if (rooms.size >= config.maxRooms) { error(connection.socket, 'capacity'); return; }
       let key;
       do { key = [...randomBytes(12)].map(value => ALPHABET[value & 31]).join(''); } while (rooms.has(key));
-      const room = { key, code: key.match(/.{4}/gu).join('-'), epoch: 0, barrier: 0, media: null, peers: [],
+      const room = { key, code: key.match(/.{4}/gu).join('-'), epoch: 0, barrier: 0, media: null, mediaBy: null, peers: [],
         desiredPlaying: false, createdAt: now(), lastSnapshot: now(),
         state: { revision: 0, paused: true, position: 0, rate: 1, at: now(), reason: 'empty' } };
       const peer = makePeer(message.name, true);
@@ -397,8 +409,8 @@ export function createWatchServer(options = {}) {
     if (expireRoom(room, time)) return;
     switch (message.type) {
       case 'media':
-        if (!peer.isHost) { error(socket, 'forbidden'); return; }
         room.media = message.descriptor;
+        room.mediaBy = peer.id;
         room.epoch++;
         barrier(room);
         room.desiredPlaying = false;

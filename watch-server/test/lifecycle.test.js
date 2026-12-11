@@ -54,7 +54,8 @@ test('host rights are never transferred on disconnect; native host can resume us
   await host.closed;
   const s = await guest.wait('snapshot', m => m.peers.some(p => !p.connected), mark);
   assert.equal(s.peers.find(p => !p.connected).isHost, true);
-  await guest.fail('media', { descriptor: catalog }, 'forbidden');
+  const media = await guest.request('media', { descriptor: catalog });
+  assert.equal(media.mediaBy, guest.participantId, 'sharing does not transfer close rights');
   await guest.fail('close', {}, 'forbidden');
   const returned = await client();
   const resumed = await returned.request('resume', resumeFields(welcome, { code: welcome.code.toLowerCase() }), 'welcome');
