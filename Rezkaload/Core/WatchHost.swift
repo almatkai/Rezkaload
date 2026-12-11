@@ -45,16 +45,23 @@ public final class WatchHost: @unchecked Sendable {
     private let addresses: () -> Set<String>
     private let bufferedBytes: (Int) -> Int
     private let monitorsAddress: Bool
+    private let ownerLoopback: Bool
     // Bounded self-lease lets closed/close frames flush even if the controller releases
     // its last reference on leave. tick() releases it after sockets drain (1s deadline
     // plus at most one 250ms maintenance tick).
     private var drainingLease: WatchHost?
     private var boundAddress: String?
     private var listener: NWListener?
+    private var ownerListener: NWListener?
     private var timer: DispatchSourceTimer?
     private var sockets: [UUID: Socket] = [:]
     private var room: WatchRoom!
     public private(set) var ownerCredentials: [String: String]?
+    /// Where this Mac's own client connects, set before start() returns. macOS does not
+    /// complete a TCP handshake from this Mac to a Network.framework listener bound to its
+    /// own Tailscale address (the SYN-ACK goes into the tunnel), so the creator uses a
+    /// second, loopback-only listener into the same room. Partners still use start()'s URL.
+    public private(set) var ownerURL: URL?
     private var startCompletion: ((Result<URL, Error>) -> Void)?
     private var stopped = false
     private var started = false
@@ -73,10 +80,11 @@ public final class WatchHost: @unchecked Sendable {
         self.init(address: "127.0.0.1", port: loopbackPort, addresses: TailscaleAddress.all,
                   bufferedBytes: { simulateBackpressure ? 65536 : $0 })
     }
-    init(address: String?, port: UInt16?, addresses: @escaping () -> Set<String>, bufferedBytes: @escaping (Int) -> Int = { $0 }, roomConfiguration: WatchRoom.Configuration = .init(), monitorAddress: Bool? = nil, hostName: String = "Host") {
+    init(address: String?, port: UInt16?, addresses: @escaping () -> Set<String>, bufferedBytes: @escaping (Int) -> Int = { $0 }, roomConfiguration: WatchRoom.Configuration = .init(), monitorAddress: Bool? = nil, ownerLoopback: Bool? = nil, hostName: String = "Host") {
         precondition(address == nil || address == "127.0.0.1")
         testAddress = address; requestedPort = port; self.addresses = addresses; self.bufferedBytes = bufferedBytes
         monitorsAddress = monitorAddress ?? (address == nil)
+        self.ownerLoopback = ownerLoopback ?? (address == nil)
         let wall = Date().timeIntervalSince1970 * 1000, mono = ProcessInfo.processInfo.systemUptime
         clock = { wall + (ProcessInfo.processInfo.systemUptime - mono) * 1000 }
         room = WatchRoom(now: clock, configuration: roomConfiguration)
@@ -91,7 +99,7 @@ public final class WatchHost: @unchecked Sendable {
         }
     }
     deinit {
-        timer?.cancel(); listener?.cancel()
+        timer?.cancel(); listener?.cancel(); ownerListener?.cancel()
         for socket in sockets.values { socket.connection.cancel() }
     }
     public func start() async throws -> URL {
@@ -115,22 +123,9 @@ public final class WatchHost: @unchecked Sendable {
     private func listen(port: UInt16) {
         guard !stopped, let address = boundAddress else { return }
         do {
-            let websocket = NWProtocolWebSocket.Options()
-            websocket.autoReplyPing = true
-            websocket.maximumMessageSize = WatchProtocol.maximumPayload
-            websocket.setClientRequestHandler(queue) { _, headers in
-                .init(status: headers.contains { $0.name.caseInsensitiveCompare("Origin") == .orderedSame } ? .reject : .accept, subprotocol: nil)
-            }
-            let tcp = NWProtocolTCP.Options()
-            tcp.noDelay = true
-            let parameters = NWParameters(tls: nil, tcp: tcp)
-            parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port)!)
-            // NW's WebSocket upgrade callback exposes headers, not the request target.
-            // Inspect the bounded HTTP request line below WebSocket before passing bytes on.
-            parameters.defaultProtocolStack.applicationProtocols = [websocket, NWProtocolFramer.Options(definition: WatchUpgradeGuard.definition)]
             // Specify the port only in requiredLocalEndpoint. Passing a nonzero `on:`
             // as well makes Network.framework reject the duplicate bind with EINVAL.
-            let listener = try NWListener(using: parameters)
+            let listener = try NWListener(using: parameters(address: address, port: port))
             self.listener = listener
             listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
             listener.stateUpdateHandler = { [weak self, weak listener] state in
@@ -141,7 +136,8 @@ public final class WatchHost: @unchecked Sendable {
                         self.fail("Не удалось определить порт комнаты."); return
                     }
                     self.lastHeartbeat = self.clock(); self.startTimer()
-                    let completion = self.startCompletion; self.startCompletion = nil; completion?(.success(url))
+                    if self.ownerLoopback { self.listenForOwner(publicURL: url) }
+                    else { self.completeStart(publicURL: url, ownerURL: url) }
                 case .waiting(let error), .failed(let error):
                     listener.cancel()
                     if self.startCompletion != nil, self.requestedPort == nil, port < 47640,
@@ -156,6 +152,53 @@ public final class WatchHost: @unchecked Sendable {
                let error = error as? NWError, case .posix(let code) = error, code == .EADDRINUSE { listen(port: port + 1) }
             else { fail("Не удалось открыть порт комнаты (47631–47640).") }
         }
+    }
+    private func parameters(address: String, port: UInt16) -> NWParameters {
+        let websocket = NWProtocolWebSocket.Options()
+        websocket.autoReplyPing = true
+        websocket.maximumMessageSize = WatchProtocol.maximumPayload
+        websocket.setClientRequestHandler(queue) { _, headers in
+            .init(status: headers.contains { $0.name.caseInsensitiveCompare("Origin") == .orderedSame } ? .reject : .accept, subprotocol: nil)
+        }
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port)!)
+        // NW's WebSocket upgrade callback exposes headers, not the request target.
+        // Inspect the bounded HTTP request line below WebSocket before passing bytes on.
+        parameters.defaultProtocolStack.applicationProtocols = [websocket, NWProtocolFramer.Options(definition: WatchUpgradeGuard.definition)]
+        return parameters
+    }
+    /// Loopback-only entrance for this Mac's own client (see ownerURL). It shares the room,
+    /// the Origin/path guards and the credentials checks with the Tailscale listener.
+    private func listenForOwner(publicURL: URL) {
+        guard !stopped else { return }
+        guard let listener = try? NWListener(using: parameters(address: "127.0.0.1", port: 0)) else {
+            completeStart(publicURL: publicURL, ownerURL: publicURL); return
+        }
+        ownerListener = listener
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self, let listener, self.ownerListener === listener, !self.stopped else { return }
+            switch state {
+            case .ready:
+                let local = listener.port.flatMap { URL(string: "ws://127.0.0.1:\($0.rawValue)/ws") } ?? publicURL
+                self.completeStart(publicURL: publicURL, ownerURL: local)
+            case .waiting, .failed:
+                listener.cancel(); self.ownerListener = nil
+                // Before start() returns, fall back to the Tailscale address; afterwards the
+                // creator can no longer reach its own room, so close it like a lost listener.
+                if self.startCompletion != nil { self.completeStart(publicURL: publicURL, ownerURL: publicURL) }
+                else { self.fail("Хост комнаты остановлен. Проверьте Tailscale.") }
+            default: break
+            }
+        }
+        listener.start(queue: queue)
+    }
+    private func completeStart(publicURL: URL, ownerURL: URL) {
+        guard let completion = startCompletion else { return }
+        startCompletion = nil; self.ownerURL = ownerURL
+        completion(.success(publicURL))
     }
     private func startTimer() {
         guard timer == nil else { return }
@@ -269,6 +312,7 @@ public final class WatchHost: @unchecked Sendable {
     private func stopOnQueue() {
         guard !stopped else { return }
         stopped = true; drainingLease = self; listener?.cancel(); listener = nil
+        ownerListener?.cancel(); ownerListener = nil
         let completion = startCompletion; startCompletion = nil
         completion?(.failure(WatchFailure("Хост комнаты остановлен.")))
         room.shutdown()
