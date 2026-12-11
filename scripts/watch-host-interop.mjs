@@ -108,12 +108,14 @@ if (tailscale) {
     await both(a,b,s => s.peers.length === 2,'join');
     extra.connect({ endpoint: url, name: 'Third', code: created.code });
     missing.connect({ endpoint: url, name: 'Missing', code: 'ZZZZZZZZZZZZ' });
-    await until(extra,s => s.status === 'error','full'); await until(missing,s => s.status === 'error','not_found');
-    assert.match(extra.snapshot().error,/два участника/); assert.match(missing.snapshot().error,/Комната не найдена/);
+    // Rooms admit up to 8 viewers (maxPeers); a third one joins and then leaves cleanly.
+    await until(extra,s => s.status === 'connected' && s.peers.length === 3,'third viewer'); await until(missing,s => s.status === 'error','not_found');
+    assert.match(missing.snapshot().error,/Комната не найдена/);
     // Four simultaneous sockets = 2× the room's expected participant peak. RSS is a
     // smoke observation only, not a production memory limit or an exhaustive load test.
     const rss = Number(execFileSync('ps',['-o','rss=','-p',String(child.pid)],{encoding:'utf8'}).trim());
     console.log(`2x participant connection smoke: 4 clients; Swift host RSS ${rss} KiB`);
+    extra.leave(); await both(a,b,s => s.peers.length === 2,'third left');
     a.share(fixture.localDescriptor);
     await both(a,b,s => s.epoch === 1 && s.media?.kind === 'local','media');
     assert.deepEqual(b.snapshot().media,fixture.localDescriptor);
@@ -136,16 +138,17 @@ if (tailscale) {
     const participant = b.snapshot().participantId;
     b.socket.close();
     await until(b,s => s.status === 'reconnecting','disconnect');
-    await until(a,s => s.state.paused && s.peers.some(p => !p.connected),'disconnect pause');
+    // v2: a dropped viewer keeps the reservation and the others keep watching (Node lifecycle test).
+    await until(a,s => !s.state.paused && s.peers.some(p => !p.connected),'disconnect keeps playing');
     await both(a,b,s => s.status === 'connected' && s.peers.every(p => p.connected),'resume');
     assert.equal(b.snapshot().participantId,participant);
     ready(a); ready(b); await both(a,b,allReady,'resume ready');
-    assert.equal(a.snapshot().state.paused,true);
+    assert.equal(a.snapshot().state.paused,false,'the returning viewer catches up without stopping the room');
     b.control({action:'play'}); await both(a,b,s => !s.state.paused,'explicit play after resume');
     a.control({action:'pause'}); await both(a,b,s => s.state.paused && s.state.reason === 'pause','final pause');
     for (const c of [a,b]) assert.ok(!JSON.stringify(c.snapshot()).includes('resumeToken'));
     a.close(); await until(b,s => s.status === 'closed','host close');
-    console.log('INTEROP: create/join/full/not_found/media/ready/play/seek/stale/pause/rate/buffering/disconnect/resume/close verified');
+    console.log('INTEROP: create/join/third viewer/not_found/media/ready/play/seek/stale/pause/rate/buffering/disconnect/resume/close verified');
   });
 
   test('Swift v2 media null and disconnected guest replacement', { timeout: 15000 }, async t => {
@@ -180,9 +183,10 @@ if (tailscale) {
     const welcome = new Promise(resolve => stalled.on('message', data => {
       const value = JSON.parse(data); if(value.type === 'welcome') resolve(value);
     }));
+    // The host pings right after welcome (RTT measurement), so count pings from the start.
+    let pings = 0; stalled.on('ping',()=>pings++);
     stalled.send(JSON.stringify({v:1,type:'create',name:'No transport pong'}));
     const created = await welcome;
-    let pings = 0; stalled.on('ping',()=>pings++);
     const stalledClosed = once(stalled,'close');
     const healthy = new WatchSession(); t.after(()=>healthy.dispose());
     healthy.connect({endpoint:url,name:'Healthy',code:created.code});
@@ -191,7 +195,7 @@ if (tailscale) {
     await once(unauth,'open'); const authClosed = once(unauth,'close');
     unauth.send(JSON.stringify({v:1,type:'ping',t0:1}));
     assert.equal((await authClosed)[0],1008,'ping cannot extend the 10s auth deadline');
-    assert.equal((await stalledClosed)[0],1006,'missing transport pong terminates at the next 15s heartbeat');
+    assert.equal((await stalledClosed)[0],1006,'missing transport pong terminates within two 15s heartbeats');
     assert.ok(pings >= 1);
     await until(healthy,s => s.status === 'connected' && s.peers.some(p => !p.connected),'heartbeat disconnect snapshot');
     assert.equal(healthy.snapshot().state.paused,true);

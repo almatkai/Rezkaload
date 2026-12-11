@@ -4,12 +4,12 @@ const ACTIVE = ['connecting', 'connected', 'reconnecting'];
 
 /**
  * Keeps the single remembered partner room connected in the background.
- * Unreachable host → quiet join retries with exponential backoff (5 s → 5 min);
+ * Unreachable host → quiet join retries with exponential backoff (5 s → 30 s);
  * never surfaces popups. The room code stays in memory here; persistence
  * (encrypted) is the caller's job.
  */
 export class PartnerLink extends EventEmitter {
-  constructor({ session, setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, min = 5000, max = 300000 }) {
+  constructor({ session, setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, min = 5000, max = 30000 }) {
     super();
     Object.assign(this, { session, setTimer, clearTimer, now, min, max });
     this.partner = null; this.active = false; this.online = false; this.timer = null;

@@ -27,6 +27,7 @@ const methods = [
   "playerDownload",
   "update",
   "watchState",
+  "watchDialogOpened",
   "watchConnect",
   "watchLeave",
   "watchClose",

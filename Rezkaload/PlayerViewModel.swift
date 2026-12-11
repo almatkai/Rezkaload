@@ -17,11 +17,14 @@ final class PlayerViewModel: ObservableObject {
     @Published private(set) var activeItemID: UUID?
     @Published private(set) var isRefreshingSource = false
     @Published private(set) var watchManaged = false
+    private(set) var isWindowOpen = false
     /// Room transport is explicit; AVKit rate changes are not user-intent signals.
     var onSoloPlayback: (() -> Void)?
     var watchControl: ((String, Double?) -> Void)?
     /// The shared video's window closed (true) or opened again (false): stepping away from the room.
     var watchAway: ((Bool) -> Void)?
+    /// The room may consume the first failure of a hinted source to resolve its card once.
+    var watchSourceFailed: (() -> Bool)?
 
     /// Brings the player window to the front; the window sets it when it appears.
     var showWindow: (() -> Void)?
@@ -31,6 +34,8 @@ final class PlayerViewModel: ObservableObject {
 
     private let downloadVM: DownloadViewModel
     private let provider: CinemarProvider
+    private var openTiming: PlaybackOpenTiming?
+    private var firstPlaybackObservation: AnyCancellable?
     private var timeObserver: Any?
     private var endObservation: AnyCancellable?
     private var statusObservation: AnyCancellable?
@@ -38,7 +43,7 @@ final class PlayerViewModel: ObservableObject {
     private var downloadObservation: AnyCancellable?
     private var sourceTask: Task<Void, Never>?
     private var playbackID = UUID()
-    private var didRefreshAfterFailure = false
+    private var sourceRecovery = PlaybackSourceRecovery()
     private var pendingResume: Double?
     // Security scopes stay open for the session: reopening an already loaded
     // video must keep working after its window was closed.
@@ -69,6 +74,8 @@ final class PlayerViewModel: ObservableObject {
         // Local files start instantly, so a resume does not wait for buffering.
         player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .pause
+        firstPlaybackObservation = player.publisher(for: \.timeControlStatus)
+            .sink { [weak self] _ in Task { @MainActor in self?.logFirstPlayback() } }
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 5, preferredTimescale: 600), queue: .main
         ) { [weak self] time in
@@ -97,6 +104,36 @@ final class PlayerViewModel: ObservableObject {
     var watchSpec: DownloadSpec? {
         guard let activeItemID else { return nil }
         return downloadVM.downloadHistory.first { $0.id == activeItemID }?.spec
+    }
+
+    @discardableResult
+    func recordWatchMedia(_ descriptor: WatchMedia) -> DownloadItem? { downloadVM.recordWatchMedia(descriptor) }
+
+    var watchStreamHint: WatchStreamHint? {
+        if let stream, ["http", "https"].contains(stream.url.scheme?.lowercased() ?? "") {
+            let tracks = stream.subtitles.prefix(8).map { WatchStreamHint.Subtitle(label: $0.label, url: $0.url.absoluteString) }
+            let hint = WatchStreamHint(url: stream.url.absoluteString, referer: stream.referer?.absoluteString,
+                                       duration: stream.duration.flatMap { $0.isFinite && $0 > 0 && $0 <= 604800 ? $0 : nil },
+                                       subtitles: tracks.isEmpty ? nil : tracks)
+            if (try? hint.validate()) != nil { return hint }
+        }
+        if let activeItemID, let record = downloadVM.downloadHistory.first(where: { $0.id == activeItemID }), let url = record.streamURL {
+            let hint = WatchStreamHint(url: url.absoluteString, referer: record.streamReferer?.absoluteString)
+            if (try? hint.validate()) != nil { return hint }
+        }
+        return nil
+    }
+
+    func openWatchHint(_ descriptor: WatchMedia) throws {
+        guard let hint = descriptor.stream, let url = URL(string: hint.url) else { throw WatchFailure("Нет ссылки на видео.") }
+        try hint.validate()
+        let record = recordWatchMedia(descriptor)
+        stream(StreamItem(id: "watch:" + UUID().uuidString, title: descriptor.title, url: url,
+                          referer: hint.referer.flatMap(URL.init(string:)), duration: hint.duration,
+                          qualityHeight: descriptor.qualityHeight,
+                          subtitles: (hint.subtitles ?? []).compactMap { track in
+                              URL(string: track.url).map { SubtitleTrack(label: track.label, url: $0) }
+                          }), downloadItemID: record?.id, watchTogether: true)
     }
 
     /// Where a shared video starts for everyone: the current spot when this video is already
@@ -133,26 +170,60 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    /// Resolve the public identity independently, checking cancellation before installation.
-    func resolveWatchMedia(_ descriptor: WatchMedia) async throws {
+    /// Preparation has no player or history side effects, so offers can start it immediately.
+    func prepareWatchMedia(_ descriptor: WatchMedia, allowHint: Bool = true) async throws -> (StreamItem, Bool) {
         try descriptor.validate()
-        guard let url = descriptor.pageURL else { throw WatchFailure("Нет карточки видео.") }
-        let spec = DownloadSpec(pageURL: url, title: descriptor.title, year: descriptor.year ?? "",
-                                folderTitles: descriptor.folderTitles ?? [], voiceTitle: descriptor.voiceTitle,
-                                qualityHeight: descriptor.qualityHeight ?? 0)
-        let catalog = try await provider.catalog(at: url)
-        let source = try await provider.source(catalog: catalog, voice: spec.voice(in: catalog))
-        guard let quality = source.quality(closestTo: spec.qualityHeight) else { throw WatchFailure("Нет доступного качества видео.") }
-        try Task.checkCancellation()
-        // The same card in this Mac's history keeps its bookmark («Продолжить») while watching together.
-        let record = downloadVM.downloadHistory.first { item in
-            guard let saved = item.spec else { return false }
-            return saved.pageURL == spec.pageURL && saved.folderTitles == spec.folderTitles
-                && (saved.voiceTitle ?? "") == (spec.voiceTitle ?? "") && saved.qualityHeight == spec.qualityHeight
+        let start = ProcessInfo.processInfo.systemUptime
+        do {
+            if allowHint, let hint = descriptor.stream {
+                let probeAt = ProcessInfo.processInfo.systemUptime
+                let ok = await WatchHintProbe.check(hint)
+                try Task.checkCancellation()
+                WatchLog.shared.write("hint-probe", ["ok": ok, "ms": (ProcessInfo.processInfo.systemUptime - probeAt) * 1000])
+                if ok, let url = URL(string: hint.url) {
+                    let item = StreamItem(id: "watch:" + UUID().uuidString, title: descriptor.title, url: url,
+                                          referer: hint.referer.flatMap(URL.init(string:)), duration: hint.duration,
+                                          qualityHeight: descriptor.qualityHeight,
+                                          subtitles: (hint.subtitles ?? []).compactMap { track in
+                                              URL(string: track.url).map { SubtitleTrack(label: track.label, url: $0) }
+                                          })
+                    WatchLog.shared.write("prepare", ["ok": true, "hint": true, "ms": (ProcessInfo.processInfo.systemUptime - start) * 1000])
+                    return (item, true)
+                }
+            }
+            let resolveAt = ProcessInfo.processInfo.systemUptime
+            defer { WatchLog.shared.write("resolve", ["ms": (ProcessInfo.processInfo.systemUptime - resolveAt) * 1000]) }
+            guard let spec = descriptor.downloadSpec else { throw WatchFailure("Нет карточки видео.") }
+            let catalog = try await provider.catalog(at: spec.pageURL)
+            let source = try await provider.source(catalog: catalog, voice: spec.voice(in: catalog))
+            guard let quality = source.quality(closestTo: spec.qualityHeight) else { throw WatchFailure("Нет доступного качества видео.") }
+            try Task.checkCancellation()
+            let item = StreamItem(id: "watch:" + UUID().uuidString, title: descriptor.title,
+                                  url: quality.url, referer: source.referer, duration: source.duration,
+                                  qualityHeight: quality.height, subtitles: source.subtitles)
+            WatchLog.shared.write("prepare", ["ok": true, "hint": false, "ms": (ProcessInfo.processInfo.systemUptime - start) * 1000])
+            return (item, false)
+        } catch {
+            if !Task.isCancelled { WatchLog.shared.write("prepare", ["ok": false, "hint": false, "ms": (ProcessInfo.processInfo.systemUptime - start) * 1000]) }
+            throw error
         }
-        stream(StreamItem(id: "watch:" + UUID().uuidString, title: descriptor.title,
-                          url: quality.url, referer: source.referer, duration: source.duration,
-                          qualityHeight: quality.height, subtitles: source.subtitles), downloadItemID: record?.id, watchTogether: true)
+    }
+
+    func installWatchMedia(_ source: StreamItem, descriptor: WatchMedia) {
+        let record = recordWatchMedia(descriptor)
+        if let record { downloadVM.updateStreamURLs(record.id, url: source.url, referer: source.referer) }
+        stream(source, downloadItemID: record?.id, watchTogether: true)
+    }
+
+    func resolveWatchMedia(_ descriptor: WatchMedia) async throws {
+        beginPlaybackRequest()
+        let requestID = playbackID
+        isRefreshingSource = true
+        defer { if playbackID == requestID { isRefreshingSource = false } }
+        let (source, _) = try await prepareWatchMedia(descriptor, allowHint: false)
+        try Task.checkCancellation()
+        guard playbackID == requestID else { throw CancellationError() }
+        installWatchMedia(source, descriptor: descriptor)
     }
 
     func chooseLocalVideo(onOpen: @escaping () -> Void) {
@@ -235,6 +306,7 @@ final class PlayerViewModel: ObservableObject {
         if !watchTogether { prepareSoloPlayback() }
         persist()
         beginPlaybackRequest()
+        if !watchTogether && !stream.url.isFileURL { openTiming = PlaybackOpenTiming(now: openNow) }
         playStream(stream, downloadItemID: downloadItemID)
     }
 
@@ -285,7 +357,7 @@ final class PlayerViewModel: ObservableObject {
         startPlayback(media: media, resumeAt: saved)
     }
 
-    /// A CDN URL is disposable. History playback resolves the durable HTML page again.
+    /// Probe the saved source first; its durable card is the bounded fallback.
     func streamItem(_ item: DownloadItem, watchTogether: Bool = false) {
         if !watchTogether { prepareSoloPlayback() }
         if downloadVM.playableFile(item) != nil { open(item, watchTogether: watchTogether); return }
@@ -294,9 +366,11 @@ final class PlayerViewModel: ObservableObject {
         let saved = resumePosition(for: current)
         persist()
         beginPlaybackRequest()
+        if !watchTogether { openTiming = PlaybackOpenTiming(now: openNow) }
         if current.spec != nil {
-            resolveStream(for: current, identity: identity, resumeAt: saved)
+            resolveStream(for: current, identity: identity, resumeAt: saved, allowStored: true)
         } else if let url = current.streamURL {
+            openTiming?.found(source: "stored", now: openNow)
             let source = StreamItem(id: current.id.uuidString, title: current.movieName, url: url,
                                     referer: current.streamReferer, duration: current.playbackDuration)
             playStream(source, downloadItemID: current.id, resumeAt: saved, forceReload: true)
@@ -319,7 +393,7 @@ final class PlayerViewModel: ObservableObject {
             let saved = resumePosition(for: record)
             persist()
             beginPlaybackRequest()
-            didRefreshAfterFailure = true
+            _ = sourceRecovery.claim()
             resolveStream(for: record, identity: identity, resumeAt: saved)
         } else if let stream {
             persist()
@@ -332,8 +406,9 @@ final class PlayerViewModel: ObservableObject {
         sourceTask?.cancel()
         sourceTask = nil
         playbackID = UUID()
+        openTiming = nil
         isRefreshingSource = false
-        didRefreshAfterFailure = false
+        sourceRecovery = PlaybackSourceRecovery()
         pendingResume = nil
         playbackError = nil
     }
@@ -346,7 +421,7 @@ final class PlayerViewModel: ObservableObject {
         return record.playbackPosition
     }
 
-    private func resolveStream(for record: DownloadItem, identity: String?, resumeAt: Double?) {
+    private func resolveStream(for record: DownloadItem, identity: String?, resumeAt: Double?, allowStored: Bool = false) {
         guard let spec = record.spec else { return }
         sourceTask?.cancel()
         player.pause()
@@ -369,18 +444,29 @@ final class PlayerViewModel: ObservableObject {
                 if self.playbackID == requestID { self.isRefreshingSource = false; self.sourceTask = nil }
             }
             do {
-                let catalog = try await provider.catalog(at: spec.pageURL)
-                let source = try await provider.source(catalog: catalog, voice: spec.voice(in: catalog))
-                guard let quality = source.quality(closestTo: spec.qualityHeight) else {
-                    throw MediaFailure("На странице нет доступного качества видео.")
-                }
-                try Task.checkCancellation()
+                let stored = allowStored ? record.streamURL.map { url in
+                    StreamItem(id: identity ?? record.id.uuidString, title: record.movieName, url: url,
+                               referer: record.streamReferer, duration: record.playbackDuration)
+                } : nil
+                let result = try await StreamSourceOpening.choose(stored: stored, probe: { source in
+                    await WatchHintProbe.check(WatchStreamHint(url: source.url.absoluteString,
+                                                              referer: source.referer?.absoluteString), timeout: 3)
+                }, resolve: {
+                    let catalog = try await provider.catalog(at: spec.pageURL)
+                    let source = try await provider.source(catalog: catalog, voice: spec.voice(in: catalog))
+                    guard let quality = source.quality(closestTo: spec.qualityHeight) else {
+                        throw MediaFailure("На странице нет доступного качества видео.")
+                    }
+                    return StreamItem(
+                        id: identity ?? "\(spec.pageURL.absoluteString)#\(spec.folderTitles.joined(separator: "/"))#\(spec.voiceTitle ?? "")#\(spec.qualityHeight)",
+                        title: record.movieName, url: quality.url, referer: source.referer,
+                        duration: source.duration ?? record.playbackDuration, qualityHeight: quality.height, subtitles: source.subtitles)
+                })
                 guard self.playbackID == requestID else { return }
-                let sourceItem = StreamItem(
-                    id: identity ?? "\(spec.pageURL.absoluteString)#\(spec.folderTitles.joined(separator: "/"))#\(spec.voiceTitle ?? "")#\(spec.qualityHeight)",
-                    title: record.movieName, url: quality.url, referer: source.referer,
-                    duration: source.duration ?? record.playbackDuration, qualityHeight: quality.height, subtitles: source.subtitles)
-                self.downloadVM.updateStreamURLs(record.id, url: quality.url, referer: source.referer)
+                let sourceItem = result.source
+                let origin = result.stored ? "stored" : (self.openTiming?.source == "stored" || self.openTiming?.source == "fallback" ? "fallback" : "resolved")
+                self.openTiming?.found(source: origin, now: self.openNow)
+                self.downloadVM.updateStreamURLs(record.id, url: sourceItem.url, referer: sourceItem.referer)
                 self.playStream(sourceItem, downloadItemID: record.id, resumeAt: resumeAt, forceReload: true)
             } catch {
                 guard !Task.isCancelled, self.playbackID == requestID else { return }
@@ -418,6 +504,7 @@ final class PlayerViewModel: ObservableObject {
     /// The player window closed: the bookmark is saved, the video stays loaded
     /// so that reopening continues from the same place instantly.
     func windowClosed() {
+        isWindowOpen = false
         if watchManaged {
             // Stepping away from a shared video: the others keep watching; reopening catches up.
             watchAway?(true); leaveFloating(); persist(); return
@@ -442,7 +529,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// The player window is shown again: rejoin the room where it is now.
-    func windowOpened() { if watchManaged { watchAway?(false) } }
+    func windowOpened() { isWindowOpen = true; if watchManaged { watchAway?(false) } }
 
     /// Back into the player window, playing on.
     func returnFromFloating() {
@@ -488,9 +575,16 @@ final class PlayerViewModel: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.playbackID == requestID, self.player.currentItem === media else { return }
                     if status == .failed { self.playbackFailed(media: media, error: media.error) }
-                    else if status == .readyToPlay { self.playbackError = nil }
+                    else if status == .readyToPlay { self.playbackError = nil; self.logFirstPlayback() }
                 }
             }
+    }
+
+    private var openNow: Double { ProcessInfo.processInfo.systemUptime * 1000 }
+    private func logFirstPlayback() {
+        guard !watchManaged, let fields = openTiming?.firstPlayback(now: openNow,
+            ready: player.currentItem?.status == .readyToPlay, playing: player.timeControlStatus == .playing) else { return }
+        WatchLog.shared.write("open", fields)
     }
 
     /// Room stalls use the same one-shot source renewal as failed AVPlayerItems.
@@ -500,17 +594,23 @@ final class PlayerViewModel: ObservableObject {
         playbackFailed(media: media, error: WatchFailure("Видео долго загружается. Проверьте интернет и откройте видео заново."))
     }
 
+    func showWatchSourceFailure() {
+        playbackError = "Источник видео недоступен. Проверьте интернет и повторите попытку."
+    }
+
     private func playbackFailed(media: AVPlayerItem, error: Error?) {
-        if stream != nil, !didRefreshAfterFailure, let activeItemID,
+        if watchManaged, isRefreshingSource { return }
+        if watchManaged, watchSourceFailed?() == true { return }
+        if stream != nil, !sourceRecovery.attempted, let activeItemID,
            let record = downloadVM.downloadHistory.first(where: { $0.id == activeItemID }), record.spec != nil {
             let identity = stream?.id
             let saved = resumePosition(for: record)
-            didRefreshAfterFailure = true
+            _ = sourceRecovery.claim()
             resolveStream(for: record, identity: identity, resumeAt: saved)
             return
         }
         let message = error?.localizedDescription ?? (stream?.url.isFileURL == true ? "Ошибка воспроизведения файла" : "Ошибка воспроизведения потока")
-        playbackError = didRefreshAfterFailure ? "Видео недоступно и после обновления ссылки. \(message)" : message
+        playbackError = sourceRecovery.attempted ? "Видео недоступно и после обновления ссылки. \(message)" : message
     }
 
     private func playbackEnded() {

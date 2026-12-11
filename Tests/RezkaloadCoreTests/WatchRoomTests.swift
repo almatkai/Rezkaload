@@ -49,12 +49,81 @@ final class WatchRoomTests: XCTestCase {
     private static let catalog: [String: Any] = ["kind": "catalog", "pageURL": "https://example.test/movie", "title": "Movie", "folderTitles": [], "qualityHeight": 1080]
     private static let local: [String: Any] = ["kind": "local", "title": "Local", "duration": 120.0, "fingerprint": String(repeating: "a", count: 64)]
 
-    func testMediaNullClearsTimelineAndReadinessHostOnly() {
+    func testMeasuredRTTControlsPlayContinueAndRateWithMinimumOfLastFour() {
+        let h = Harness(); h.prepare()
+        h.room.measuredRTT(h.host, milliseconds: 2)
+        h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 400, "unknown guest retains conservative delay")
+        h.room.measuredRTT(h.guest, milliseconds: 180)
+        h.control(h.host, "pause"); h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 330)
+        h.control(h.host, "rate", 1.25)
+        XCTAssertEqual(h.room.state.at, h.time + 330)
+        h.room.measuredRTT(h.guest, milliseconds: 20)
+        for _ in 0..<3 { h.room.measuredRTT(h.guest, milliseconds: 190) }
+        h.control(h.host, "rate", 1)
+        XCTAssertEqual(h.room.state.at, h.time + 250, "minimum of four retains fast sample")
+        h.room.measuredRTT(h.guest, milliseconds: 190)
+        h.control(h.host, "rate", 1.25)
+        XCTAssertEqual(h.room.state.at, h.time + 340, "fifth sample expires the previous minimum")
+        h.control(h.host, "pause"); h.control(h.host, "seek", 10)
+        h.control(h.host, "play")
+        XCTAssertTrue(h.room.state.paused)
+        h.ready(h.host); h.ready(h.guest)
+        XCTAssertFalse(h.room.state.paused)
+        XCTAssertEqual(h.room.state.at, h.time + 340, "continueIfReady uses the measured delay too")
+        h.control(h.host, "pause"); h.control(h.host, "rate", 1)
+        XCTAssertEqual(h.room.state.at, h.time, "paused rate never schedules a delayed start")
+    }
+    func testRTTWaitSetExcludesCatchingUpAndDisconnectedAndResumePingsAgain() {
+        let h = Harness(); var pings: [UUID] = []
+        h.room.requestPing = { pings.append($0) }
+        h.prepare()
+        XCTAssertEqual(pings, [h.host, h.guest])
+        h.room.measuredRTT(h.host, milliseconds: 2)
+        h.room.measuredRTT(h.guest, milliseconds: 300)
+        h.ready(h.guest, ready: false)
+        h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 250, "catching-up peer does not determine the delay")
+        h.room.disconnected(h.guest)
+        h.control(h.host, "pause"); h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 250)
+        let resumed = UUID(); h.resume(resumed, h.joined)
+        XCTAssertEqual(pings.last, resumed)
+        h.ready(resumed)
+        h.control(h.host, "pause"); h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 400, "resumed connection needs its own sample")
+        h.room.measuredRTT(resumed, milliseconds: 50)
+        h.control(h.host, "pause"); h.control(h.host, "play")
+        XCTAssertEqual(h.room.state.at, h.time + 250)
+    }
+
+    func testMediaSenderPersistsAfterGuestLeaveAndInWelcome() throws {
+        let h = Harness(); h.pair()
+        XCTAssertTrue(h.welcome["mediaBy"] is NSNull)
+        var descriptor = Self.catalog
+        descriptor["stream"] = ["url": "https://cdn.test/video.m3u8?token=temporary"]
+        h.send(h.guest, "media", ["descriptor": descriptor, "position": 17.5])
+        let sender = try XCTUnwrap(h.joined["participantId"] as? String)
+        XCTAssertEqual(h.room.mediaBy, sender); XCTAssertEqual(h.room.state.position, 17.5)
+        XCTAssertNotNil(h.room.media?["stream"])
+        h.send(h.guest, "leave")
+        XCTAssertEqual(h.room.snapshot()["mediaBy"] as? String, sender)
+        let next = UUID(); h.room.connected(next)
+        h.send(next, "join", ["code": h.room.code!, "name": "Next"])
+        let welcome = try XCTUnwrap(h.messages[next]?.first { $0["type"] as? String == "welcome" })
+        XCTAssertEqual(welcome["mediaBy"] as? String, sender)
+        h.send(h.host, "media", ["descriptor": NSNull()])
+        XCTAssertEqual(h.room.mediaBy, h.welcome["participantId"] as? String)
+        XCTAssertTrue(h.room.snapshot()["media"] is NSNull)
+    }
+
+    func testGuestMediaNullClearsTimelineAndReadiness() {
         let h = Harness(); h.prepare(); h.control(h.host, "seek", 40)
         let epoch = h.room.epoch, barrier = h.room.barrier
         h.send(h.guest, "media", ["descriptor": NSNull()])
-        XCTAssertEqual(h.error(h.guest), "forbidden"); XCTAssertNotNil(h.room.media)
-        h.send(h.host, "media", ["descriptor": NSNull()])
+        XCTAssertNil(h.error(h.guest))
+        XCTAssertEqual(h.room.snapshot()["mediaBy"] as? String, h.joined["participantId"] as? String)
         XCTAssertNil(h.room.media); XCTAssertEqual(h.room.epoch, epoch + 1)
         XCTAssertEqual(h.room.barrier, barrier + 1); XCTAssertTrue(h.room.state.paused)
         XCTAssertEqual(h.room.state.position, 0); XCTAssertEqual(h.room.state.reason, "media")
@@ -154,9 +223,10 @@ final class WatchRoomTests: XCTestCase {
         h.send(extra, "join", ["code": h.room.code!, "name": "Third"]); XCTAssertEqual(h.error(extra), "full")
         h.send(extra, "join", ["code": "0000-0000-0000", "name": "Third"]); XCTAssertEqual(h.error(extra), "not_found")
     }
-    func testHostOnlyMediaAndCloseAndEpochReset() {
+    func testGuestMediaHostOnlyCloseAndEpochReset() {
         let h = Harness(); h.prepare(); h.control(h.host, "rate", 1.5)
-        h.send(h.guest, "media", ["descriptor": Self.local]); XCTAssertEqual(h.error(h.guest), "forbidden")
+        h.send(h.guest, "media", ["descriptor": Self.local]); XCTAssertNil(h.error(h.guest))
+        XCTAssertEqual(h.room.snapshot()["mediaBy"] as? String, h.joined["participantId"] as? String)
         h.send(h.guest, "close"); XCTAssertEqual(h.error(h.guest), "forbidden")
         let epoch = h.room.epoch, barrier = h.room.barrier, revision = h.room.state.revision
         h.send(h.host, "media", ["descriptor": Self.local])
@@ -294,7 +364,8 @@ final class WatchRoomTests: XCTestCase {
     }
     func testHostRightsNeverTransferAndTokensAreChecked() {
         let h = Harness(); h.pair(); h.room.disconnected(h.host)
-        h.send(h.guest, "media", ["descriptor": Self.catalog]); XCTAssertEqual(h.error(h.guest), "forbidden")
+        h.send(h.guest, "media", ["descriptor": Self.catalog]); XCTAssertNil(h.error(h.guest))
+        h.send(h.guest, "close"); XCTAssertEqual(h.error(h.guest), "forbidden")
         let bad = UUID(); h.resume(bad, h.welcome, token: String(repeating: "A", count: 43)); XCTAssertEqual(h.error(bad), "forbidden")
         let foreign = UUID(); h.resume(foreign, h.welcome, token: h.joined["resumeToken"] as? String); XCTAssertEqual(h.error(foreign), "forbidden")
         let good = UUID(); h.resume(good, h.welcome)

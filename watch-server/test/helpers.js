@@ -107,8 +107,8 @@ export async function prepared(t, options = {}, descriptor = catalog) {
   return { ...env, state };
 }
 
-export function assertScheduled(snapshot, delay = 400) {
+export function assertScheduled(snapshot, delay) {
   assert.equal(snapshot.state.paused, false);
-  assert.ok(snapshot.state.at - snapshot.serverTime <= delay + 1);
-  assert.ok(snapshot.state.at - snapshot.serverTime >= delay - 50);
+  assert.ok(snapshot.state.at - snapshot.serverTime <= (delay ?? 400) + 1);
+  assert.ok(snapshot.state.at - snapshot.serverTime >= (delay ?? 250) - 50);
 }

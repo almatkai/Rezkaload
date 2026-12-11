@@ -54,10 +54,36 @@ export function roomCode(value) {
   if (!/^[0-9A-HJKMNP-TV-Z]{12}$/.test(code)) fail();
   return code;
 }
+const exact = (v, keys) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every(k => keys.includes(k));
+export function streamURL(value, max = 4096) {
+  if (typeof value !== 'string' || value.length > max || /[\s\\#]/u.test(value)) fail();
+  const u = new URL(value);
+  if (!['http:', 'https:'].includes(u.protocol) || !u.hostname || u.username || u.password) fail();
+  return value; // Preserve signed CDN queries verbatim.
+}
+export function streamHint(value) {
+  if (!exact(value, ['url', 'referer', 'duration', 'subtitles'])) fail();
+  const out = { url: streamURL(value.url) };
+  if ('referer' in value) out.referer = streamURL(value.referer, 2048);
+  if ('duration' in value) { if (!(value.duration > 0)) fail(); out.duration = finite(value.duration, 0, 604800); }
+  if ('subtitles' in value) {
+    if (!Array.isArray(value.subtitles) || value.subtitles.length > 8) fail();
+    out.subtitles = value.subtitles.map(s => {
+      if (!exact(s, ['label', 'url'])) fail();
+      return { label: boundedText(s.label, 160), url: streamURL(s.url) };
+    });
+  }
+  return out;
+}
+export const MAX_DESCRIPTOR_BYTES = 14 * 1024;
+const descriptorBytes = value => new TextEncoder().encode(JSON.stringify(value)).length;
 export function descriptor(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail();
+  // The wire budget is UTF-8 JSON before URL canonicalization can expand Unicode paths.
+  if (descriptorBytes(value) > MAX_DESCRIPTOR_BYTES) fail();
   const title = boundedText(value.title, 300);
   if (value.kind === 'local') {
+    if ('stream' in value) fail();
     if (typeof value.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(value.fingerprint)) fail();
     return {kind:'local', title, duration:finite(value.duration, .001, 604800), fingerprint:value.fingerprint};
   }
@@ -68,7 +94,9 @@ export function descriptor(value) {
   u.search = ''; u.hash = '';
   if (!Array.isArray(value.folderTitles) || value.folderTitles.length > 16) fail();
   const optional = (v, max) => v === '' || v == null ? '' : boundedText(v, max);
-  return {kind:'catalog',pageURL:u.href,title,year:optional(value.year,100),folderTitles:value.folderTitles.map(v=>boundedText(v,160)),voiceTitle:optional(value.voiceTitle,160),qualityHeight:finite(integer(value.qualityHeight),0,8640)};
+  const out = {kind:'catalog',pageURL:u.href,title,year:optional(value.year,100),folderTitles:value.folderTitles.map(v=>boundedText(v,160)),voiceTitle:optional(value.voiceTitle,160),qualityHeight:finite(integer(value.qualityHeight),0,8640)};
+  if ('stream' in value) out.stream = streamHint(value.stream);
+  return out;
 }
 export function timeline(state, now) {
   return {position:state.position + (state.paused ? 0 : Math.max(0,now-state.at)/1000*state.rate), shouldPlay:!state.paused && now >= state.at};
@@ -120,5 +148,5 @@ export function snapshot(value) {
   // The last accepted control: its sender skips intermediate states until it sees it (last action wins).
   const c = value.lastControl;
   const lastControl = c == null ? null : {by:boundedText(c.by,128),action:['play','pause','seek','rate'].includes(c.action)?c.action:fail(),revision:integer(c.revision)};
-  return {code:roomCode(value.code),serverTime:finite(value.serverTime,0,Number.MAX_SAFE_INTEGER),epoch:integer(value.epoch),barrier:integer(value.barrier),media:value.media == null?null:descriptor(value.media),state,peers,lastControl};
+  return {code:roomCode(value.code),serverTime:finite(value.serverTime,0,Number.MAX_SAFE_INTEGER),epoch:integer(value.epoch),barrier:integer(value.barrier),mediaBy:value.mediaBy == null ? null : boundedText(value.mediaBy,128),media:value.media == null?null:descriptor(value.media),state,peers,lastControl};
 }

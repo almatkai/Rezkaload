@@ -217,7 +217,7 @@ struct DownloadItem: Identifiable, Codable {
         queuePosition = position
     }
 
-    init(streamSpec: DownloadSpec, streamURL: URL, referer: URL?, directoryURL: URL?) {
+    init(streamSpec: DownloadSpec, streamURL: URL?, referer: URL?, directoryURL: URL?) {
         id = UUID()
         self.url = streamSpec.pageURL.absoluteString
         self.movieName = streamSpec.displayName

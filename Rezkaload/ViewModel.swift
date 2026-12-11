@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import SwiftUI
 import AppKit
 import UserNotifications
@@ -33,6 +34,11 @@ final class DownloadViewModel: ObservableObject {
     private var stopIntents: [UUID: StopIntent] = [:]
     private var meters: [UUID: TransferMeter] = [:]
     private var lastUIUpdate: [UUID: Date] = [:]
+    private var checkpoints = DownloadCheckpointBuffer()
+    private var checkpointTask: Task<Void, Never>?
+    private var historyWrite = HistoryWriteSchedule()
+    private var historySaveTask: Task<Void, Never>?
+    private var terminationObservation: AnyCancellable?
     private var catalogs: [URL: MediaCatalog] = [:]
     private var cacheScanID = UUID()
     private var cacheRefreshTask: Task<Void, Never>?
@@ -71,6 +77,8 @@ final class DownloadViewModel: ObservableObject {
                 return item
             }
         }
+        terminationObservation = NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.flushHistory() } }
         Task {
             await refreshCacheUsage()
             if automaticallyStart { pump() }
@@ -114,6 +122,14 @@ final class DownloadViewModel: ObservableObject {
     var hasPaused: Bool { downloadHistory.contains { $0.status == .paused } }
 
     // MARK: Queue
+
+    /// Receiving a card is synchronous and offline. Existing downloads and bookmarks
+    /// retain their state; only an explicitly supplied last-known hint is updated.
+    @discardableResult
+    func recordWatchMedia(_ media: WatchMedia) -> DownloadItem? {
+        return WatchHistory.record(media, in: &downloadHistory, directory: defaultDirectoryURL(),
+                                   format: format, subtitles: subtitles, seriesFolders: seriesFolders)
+    }
 
     /// Resolves the default download folder from user preferences if set.
     func defaultDirectoryURL() -> URL? {
@@ -258,6 +274,7 @@ final class DownloadViewModel: ObservableObject {
 
     func pause(_ item: DownloadItem) {
         guard !removingIDs.contains(item.id) else { return }
+        flushCheckpoint(item.id)
         if jobs[item.id] != nil { stopIntents[item.id] = .pause; jobs[item.id]?.cancel() }
         else if item.status == .queued { update(item.id) { $0.status = .paused } }
     }
@@ -294,7 +311,7 @@ final class DownloadViewModel: ObservableObject {
         pauseAll()
         for task in running { await task.value }
         downloadHistory = downloadHistory.map(plan.restored)
-        saveHistory()
+        flushHistory()
         // This is a termination barrier, not periodic preferences flushing.
         defaults.synchronize()
     }
@@ -310,6 +327,7 @@ final class DownloadViewModel: ObservableObject {
     /// Stops a job and takes it out of the queue. Received data is kept so it can
     /// be continued; deleting the record removes it.
     func cancel(_ item: DownloadItem) {
+        flushCheckpoint(item.id)
         if jobs[item.id] != nil { stopIntents[item.id] = .cancel; jobs[item.id]?.cancel(); return }
         guard item.status == .queued || item.status == .paused else { return }
         update(item.id) { $0.status = .cancelled; $0.stage = nil }
@@ -492,25 +510,31 @@ final class DownloadViewModel: ObservableObject {
         guard !removingIDs.contains(id),
               let index = downloadHistory.firstIndex(where: { $0.id == id }),
               downloadHistory[index].status == .downloading,
-              progress.resume.segmentsDone >= downloadHistory[index].resume?.segmentsDone ?? 0 || downloadHistory[index].resume?.fingerprint != progress.resume.fingerprint
+              checkpoints.record(id, resume: progress.resume, persisted: downloadHistory[index].resume)
         else { return }
         meters[id]?.add(bytes: progress.bytesDone, at: Date().timeIntervalSinceReferenceDate)
         let estimate = progress.estimatedBytes
         let remaining = meters[id]?.remainingSeconds(total: estimate, done: progress.bytesDone)
         let speed = meters[id]?.speed
-        // Persist every checkpoint, but repaint at most twice a second.
+        // Checkpoints are batched independently of the progress UI and JSON encoding.
+        if checkpointTask == nil {
+            checkpointTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let self else { return }
+                self.checkpointTask = nil
+                self.flushCheckpoints()
+            }
+        }
         let now = Date()
         let repaint = now.timeIntervalSince(lastUIUpdate[id] ?? .distantPast) > 0.5 || progress.segmentsDone == progress.segmentCount
-        if repaint { lastUIUpdate[id] = now }
+        guard repaint else { return }
+        lastUIUpdate[id] = now
         update(id) {
-            $0.resume = progress.resume
-            if repaint {
-                $0.progress = Int(progress.fraction * 100)
-                $0.bytesDone = progress.bytesDone
-                $0.estimatedBytes = estimate
-                $0.speed = speed
-                $0.remainingSeconds = remaining
-            }
+            $0.progress = Int(progress.fraction * 100)
+            $0.bytesDone = progress.bytesDone
+            $0.estimatedBytes = estimate
+            $0.speed = speed
+            $0.remainingSeconds = remaining
         }
     }
 
@@ -549,6 +573,13 @@ final class DownloadViewModel: ObservableObject {
     func setWatched(_ item: DownloadItem, _ watched: Bool) { update(item.id) { $0.watched = watched ? true : nil } }
 
     // MARK: Posters
+
+    /// Offers use only an already cached cover; receiving a card performs no network I/O.
+    func cachedWatchPoster(_ media: WatchMedia) -> NSImage? {
+        guard let page = media.pageURL,
+              let link = downloadHistory.first(where: { $0.spec?.pageURL == page && $0.spec?.posterURL != nil })?.spec?.posterURL else { return nil }
+        return NSImage(contentsOf: posters.file(for: link))
+    }
 
     /// The row cover from disk, downloaded once per page. Records saved before
     /// covers were kept find the link on the page and remember it.
@@ -754,7 +785,7 @@ final class DownloadViewModel: ObservableObject {
         cacheAccessWarning = unavailable.isEmpty ? nil : "Часть временных данных недоступна. Подключите диск или заново выберите папку."
     }
 
-    func updateStreamURLs(_ id: UUID, url: URL, referer: URL) {
+    func updateStreamURLs(_ id: UUID, url: URL, referer: URL?) {
         update(id) {
             $0.streamURL = url
             $0.streamReferer = referer
@@ -763,7 +794,10 @@ final class DownloadViewModel: ObservableObject {
 
     private func update(_ id: UUID, change: (inout DownloadItem) -> Void) {
         guard let index = downloadHistory.firstIndex(where: { $0.id == id }) else { return }
-        change(&downloadHistory[index])
+        var item = downloadHistory[index]
+        change(&item)
+        if item.status != .downloading, let resume = checkpoints.take(id), item.status != .completed { item.resume = resume }
+        downloadHistory[index] = item
     }
     private func setStage(_ id: UUID, _ stage: String?) {
         update(id) { item in
@@ -771,8 +805,48 @@ final class DownloadViewModel: ObservableObject {
             item.stage = stage
         }
     }
+    private func flushCheckpoint(_ id: UUID) {
+        guard let resume = checkpoints.take(id) else { return }
+        update(id) { $0.resume = resume }
+    }
+    private func flushCheckpoints() {
+        let pending = checkpoints.takeAll()
+        guard !pending.isEmpty else { return }
+        var history = downloadHistory
+        for index in history.indices {
+            if let resume = pending[history[index].id] { history[index].resume = resume }
+        }
+        downloadHistory = history
+    }
     private func saveHistory() {
-        if let data = try? JSONEncoder().encode(downloadHistory) {
+        historyWrite.changed(now: ProcessInfo.processInfo.systemUptime)
+        guard historySaveTask == nil else { return }
+        historySaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            self.historySaveTask = nil
+            if self.historyWrite.take(now: ProcessInfo.processInfo.systemUptime) { self.writeHistory() }
+            else { self.saveHistory() }
+        }
+    }
+    /// Termination and updater barrier: include the last checkpoint and write synchronously.
+    private func flushHistory() {
+        checkpointTask?.cancel(); checkpointTask = nil
+        flushCheckpoints()
+        historySaveTask?.cancel(); historySaveTask = nil
+        _ = historyWrite.take(now: ProcessInfo.processInfo.systemUptime, force: true)
+        writeHistory()
+        defaults.synchronize()
+    }
+    private func writeHistory() {
+        // Include un-published checkpoints in the disk snapshot: the 2 s UI batch plus
+        // the 1 s write delay must not add up to a 3 s crash recovery gap.
+        let snapshot = downloadHistory.map { item in
+            var item = item
+            if let resume = checkpoints.pending[item.id] { item.resume = resume }
+            return item
+        }
+        if let data = try? JSONEncoder().encode(snapshot) {
             defaults.set(data, forKey: "downloadHistory")
         }
     }

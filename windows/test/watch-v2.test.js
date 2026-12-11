@@ -51,14 +51,14 @@ function link(t) {
 const host = { id: 'h', name: 'Алмат', isHost: true, connected: true, ready: false, buffering: false };
 const me = { id: 'g', name: 'Winda', isHost: false, connected: true, ready: false, buffering: false };
 
-test('watch v2 partner link: quiet join retries with 5 s → 5 min backoff, reset on success, stop cancels', t => {
+test('watch v2 partner link: quiet join retries with 5 s → 30 s backoff, reset on success, stop cancels', t => {
   const { session, partner, timers, fire } = link(t);
   partner.start({ endpoint: 'ws://100.64.1.2:47631/ws', name: 'Winda', code: 'ABCDEFGHJKMN', hostName: 'Алмат' });
   assert.deepEqual(session.connects[0], { endpoint: 'ws://100.64.1.2:47631/ws', name: 'Winda', code: 'ABCDEFGHJKMN' });
   assert.equal(partner.view().connecting, true);
   const delays = [];
   for (let i = 0; i < 9; i++) { session.set({ status: 'error', errorCode: 'unreachable' }); delays.push(fire()); }
-  assert.deepEqual(delays, [5000, 10000, 20000, 40000, 80000, 160000, 300000, 300000, 300000]);
+  assert.deepEqual(delays, [5000, 10000, 20000, 30000, 30000, 30000, 30000, 30000, 30000]);
   assert.equal(session.connects.length, 10);
   const view = partner.view();
   assert.equal(view.online, false); assert.equal(view.hostName, 'Алмат'); assert.ok(view.failures > 0);

@@ -25,13 +25,25 @@ export function normalizeCode(code) {
   return code.replaceAll('-', '').toUpperCase();
 }
 
+function streamURL(value, max = 4096) {
+  if (typeof value !== 'string' || value.length > max || /[\s\\#]/u.test(value)) return false;
+  try { const u = new URL(value); return ['http:', 'https:'].includes(u.protocol) && !!u.hostname && !u.username && !u.password; } catch { return false; }
+}
+export function validateStream(value) {
+  return exact(value, ['url', 'referer', 'duration', 'subtitles']) && streamURL(value.url)
+    && (value.referer === undefined || streamURL(value.referer, 2048))
+    && (value.duration === undefined || duration(value.duration))
+    && (value.subtitles === undefined || Array.isArray(value.subtitles) && value.subtitles.length <= 8
+      && value.subtitles.every(s => exact(s, ['label', 'url']) && text(s.label, 160) && streamURL(s.url)));
+}
 export function validateDescriptor(value) {
   if (!object(value) || !text(value.title, 300)) return false;
   if (value.kind === 'local') {
     return exact(value, ['kind', 'title', 'duration', 'fingerprint']) && duration(value.duration)
       && typeof value.fingerprint === 'string' && /^[0-9a-f]{64}$/u.test(value.fingerprint);
   }
-  if (value.kind !== 'catalog' || !exact(value, ['kind', 'pageURL', 'title', 'year', 'folderTitles', 'voiceTitle', 'qualityHeight'])) return false;
+  if (value.kind !== 'catalog' || !exact(value, ['kind', 'pageURL', 'title', 'year', 'folderTitles', 'voiceTitle', 'qualityHeight', 'stream'])) return false;
+  if (value.stream !== undefined && !validateStream(value.stream)) return false;
   if (typeof value.pageURL !== 'string' || value.pageURL.length > 2048 || /[\s\\]/u.test(value.pageURL)) return false;
   try {
     const url = new URL(value.pageURL);
@@ -72,6 +84,16 @@ function validMessage(message) {
     case 'leave': case 'close': return keys();
     default: return false;
   }
+}
+
+export function startDelay(rtts, upper = 400) {
+  if (!rtts.length || rtts.some(rtt => !Number.isFinite(rtt) || rtt < 0)) return Math.min(upper, 400);
+  return Math.min(upper, Math.max(250, Math.min(400, Math.max(...rtts) + 150)));
+}
+export function recordRTT(samples, value) {
+  samples.push(Math.max(0, value));
+  if (samples.length > 4) samples.shift();
+  return Math.min(...samples);
 }
 
 function positive(value, fallback, label, allowZero = false) {
@@ -166,7 +188,7 @@ export function createWatchServer(options = {}) {
   }
   function snapshot(room, type = 'snapshot', peer = null) {
     const result = { type, code: room.code, serverTime: now(), epoch: room.epoch, barrier: room.barrier,
-      media: room.media, state: { ...room.state }, lastControl: room.lastControl ?? null, peers: room.peers.map(item => ({
+      media: room.media, mediaBy: room.mediaBy, state: { ...room.state }, lastControl: room.lastControl ?? null, peers: room.peers.map(item => ({
         id: item.id, name: item.name, isHost: item.isHost, connected: item.socket !== null,
         ready: item.ready, buffering: item.buffering, catchingUp: !!item.catchingUp, ...(item.duration === undefined ? {} : { duration: item.duration }),
       })) };
@@ -207,8 +229,18 @@ export function createWatchServer(options = {}) {
     const values = room.peers.map(peer => peer.duration).filter(duration);
     return values.length > 1 && Math.max(...values) - Math.min(...values) > 2;
   }
+  function roomDelay(room) {
+    return startDelay(room.peers.filter(peer => peer.socket?.readyState === WebSocket.OPEN && !peer.catchingUp)
+      .map(peer => connections.get(peer.socket)?.rtt ?? null), config.startDelayMs);
+  }
+  function ping(connection) {
+    if (connection.socket.readyState !== WebSocket.OPEN) return;
+    connection.pingAt = now();
+    connection.alive = false;
+    connection.socket.ping(String(connection.pingAt));
+  }
   function continueIfReady(room) {
-    if (room.state.paused && room.desiredPlaying && allReady(room)) update(room, { paused: false, at: now() + config.startDelayMs, reason: 'play' });
+    if (room.state.paused && room.desiredPlaying && allReady(room)) update(room, { paused: false, at: now() + roomDelay(room), reason: 'play' });
   }
   function closeRoom(room, reason) {
     if (!rooms.delete(room.key)) return;
@@ -245,6 +277,7 @@ export function createWatchServer(options = {}) {
     else { barrier(room); update(room, { paused: true, reason: 'empty' }); }
     send(connection.socket, snapshot(room, 'welcome', peer));
     broadcast(room);
+    ping(connection);
   }
   function makePeer(name, isHost) {
     return { id: randomUUID(), token: randomBytes(32).toString('base64url'), name: name.trim(), isHost,
@@ -257,7 +290,7 @@ export function createWatchServer(options = {}) {
       if (rooms.size >= config.maxRooms) { error(connection.socket, 'capacity'); return; }
       let key;
       do { key = [...randomBytes(12)].map(value => ALPHABET[value & 31]).join(''); } while (rooms.has(key));
-      const room = { key, code: key.match(/.{4}/gu).join('-'), epoch: 0, barrier: 0, media: null, peers: [],
+      const room = { key, code: key.match(/.{4}/gu).join('-'), epoch: 0, barrier: 0, media: null, mediaBy: null, peers: [],
         desiredPlaying: false, createdAt: now(), lastSnapshot: now(),
         state: { revision: 0, paused: true, position: 0, rate: 1, at: now(), reason: 'empty' } };
       const peer = makePeer(message.name, true);
@@ -357,7 +390,7 @@ export function createWatchServer(options = {}) {
           if (room.state.reason !== 'waiting') update(room, { paused: true, reason: 'waiting' });
         } else {
           room.desiredPlaying = true;
-          update(room, { paused: false, at: now() + config.startDelayMs, reason: 'play' });
+          update(room, { paused: false, at: now() + roomDelay(room), reason: 'play' });
         }
         break;
       }
@@ -368,7 +401,7 @@ export function createWatchServer(options = {}) {
         update(room, { paused: true, position: message.position, reason: 'seek' });
         break;
       case 'rate':
-        update(room, { rate: message.rate, at: now() + (room.state.paused ? 0 : config.startDelayMs), reason: 'rate' });
+        update(room, { rate: message.rate, at: now() + (room.state.paused ? 0 : roomDelay(room)), reason: 'rate' });
         break;
     }
     // Always broadcast, even without a state change: it carries the sender's acknowledgement.
@@ -397,8 +430,8 @@ export function createWatchServer(options = {}) {
     if (expireRoom(room, time)) return;
     switch (message.type) {
       case 'media':
-        if (!peer.isHost) { error(socket, 'forbidden'); return; }
         room.media = message.descriptor;
+        room.mediaBy = peer.id;
         room.epoch++;
         barrier(room);
         room.desiredPlaying = false;
@@ -439,13 +472,22 @@ export function createWatchServer(options = {}) {
     wss.handleUpgrade(request, socket, head, ws => wss.emit('connection', ws, ip));
   });
   wss.on('connection', (socket, ip) => {
+    // Explicit as well as ws's setSocket default: tiny state/pong frames must not wait for ACKs.
+    socket._socket?.setNoDelay?.(true);
     counters.connections_total++;
     ipCounts.set(ip, (ipCounts.get(ip) ?? 0) + 1);
     const connection = { socket, ip, room: null, peer: null, tokens: config.messageBurst, lastMessage: now(), alive: true, closeTimer: null };
     connections.set(socket, connection);
     connection.authTimer = setTimeout(() => closeSocket(socket, 1008, 'Authentication timeout'), config.authTimeoutMs);
     connection.authTimer.unref();
-    socket.on('pong', () => { connection.alive = true; });
+    connection.rttSamples = [];
+    socket.on('pong', data => {
+      connection.alive = true;
+      if (connection.pingAt !== undefined && data.toString() === String(connection.pingAt)) {
+        connection.rtt = recordRTT(connection.rttSamples, now() - connection.pingAt);
+        connection.pingAt = undefined;
+      }
+    });
     socket.on('message', (data, binary) => receive(connection, data, binary));
     socket.on('error', () => {}); // ws protocol errors are isolated to this connection.
     socket.on('close', () => {
@@ -477,9 +519,12 @@ export function createWatchServer(options = {}) {
     }, config.maintenanceMs);
     heartbeat = setInterval(() => {
       for (const connection of connections.values()) {
-        if (!connection.alive) { connection.socket.terminate(); continue; }
-        connection.alive = false;
-        if (connection.socket.readyState === WebSocket.OPEN) connection.socket.ping();
+        if (!connection.alive) {
+          // The ping sent right after join/resume gets a full interval to come back, like on the Mac host.
+          if (connection.pingAt === undefined || now() - connection.pingAt >= config.heartbeatMs) connection.socket.terminate();
+          continue;
+        }
+        ping(connection);
       }
     }, config.heartbeatMs);
     maintenance.unref(); heartbeat.unref();

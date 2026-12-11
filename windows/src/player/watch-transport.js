@@ -13,8 +13,8 @@ export const LOCAL_SEEK_THRESHOLD = .3;
 // Media events report readiness, NEVER infer play/pause/seek intent.
 export class WatchTransport {
   constructor({ video, api, now = Date.now, onError = () => {}, onStatus = () => {}, log = () => {}, interval = 100,
-    schedule = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id) }) {
-    Object.assign(this, { video, api, now, onError, onStatus, log, schedule, cancel, snapshot: { status: 'idle' }, generation: 0, listeners: [],
+    schedule = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id), fastNetwork = () => false }) {
+    Object.assign(this, { video, api, now, onError, onStatus, log, schedule, cancel, fastNetwork, snapshot: { status: 'idle' }, generation: 0, listeners: [],
       buffering: false, mediaError: false, playLatency: 0, error: null, correcting: false, lastSample: 0, seekLead: .1, lastLocalSeek: -Infinity, catchUpLead: null });
     const listen = (event, fn) => { video.addEventListener(event, fn); this.listeners.push([event, fn]); };
     for (const event of ['loadedmetadata', 'durationchange', 'canplay', 'canplaythrough', 'playing', 'seeked']) listen(event, () => {
@@ -148,6 +148,7 @@ export class WatchTransport {
     this.readiness = watchReadiness(this.readiness, {
       playable: !this.mediaError && !this.recovering && !v.error && !v.seeking && v.readyState >= 3,
       position: v.currentTime, duration: v.duration, ranges: bufferedRanges(v), now: this.now(),
+      fast: this.snapshot.media?.kind !== 'local' && this.fastNetwork(),
     });
     if (this.readiness.ready) this.buffering = false;
     return this.readiness.ready;

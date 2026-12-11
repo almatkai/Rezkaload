@@ -20,6 +20,95 @@ final class WatchTogetherTests: XCTestCase {
         return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: root.appendingPathComponent("shared/watch-fixtures.json")))
     }
 
+    func testSharedStreamHintsAndStrictWireValidation() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let values = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("shared/watch-fixtures.json"))) as? [String: Any])
+        for key in ["catalogStreamDescriptor", "catalogStreamMinimal"] {
+            let object = try XCTUnwrap(values[key] as? [String: Any])
+            XCTAssertTrue(WatchRoom.validDescriptor(object), key)
+            let descriptor = try JSONDecoder().decode(WatchMedia.self, from: JSONSerialization.data(withJSONObject: object))
+            try descriptor.validate()
+            XCTAssertEqual(try JSONDecoder().decode(WatchMedia.self, from: descriptor.encoded()), descriptor)
+        }
+        let invalid = try XCTUnwrap(values["invalidStreamHints"] as? [Any]) + [NSNull(), true, 3]
+        for (index, hint) in invalid.enumerated() {
+            var object = try XCTUnwrap(values["catalogDescriptor"] as? [String: Any]); object["stream"] = hint
+            XCTAssertFalse(WatchRoom.validDescriptor(object), "hint \(index)")
+            XCTAssertThrowsError(try JSONDecoder().decode(WatchMedia.self, from: JSONSerialization.data(withJSONObject: object)).validate(), "hint \(index)")
+            var local = try XCTUnwrap(values["localDescriptor"] as? [String: Any]); local["stream"] = hint
+            XCTAssertFalse(WatchRoom.validDescriptor(local))
+            XCTAssertThrowsError(try JSONDecoder().decode(WatchMedia.self, from: JSONSerialization.data(withJSONObject: local)).validate())
+        }
+        var local = try fixtures().localDescriptor
+        local.stream = WatchStreamHint(url: "https://cdn.test/video.m3u8")
+        XCTAssertThrowsError(try local.validate())
+    }
+
+    func testDescriptorBudgetDropsSubtitlesThenStream() throws {
+        var descriptor = try fixtures().catalogDescriptor
+        let longURL = "https://cdn.test/" + String(repeating: "a", count: 4000)
+        descriptor.stream = WatchStreamHint(url: longURL, subtitles: (0..<8).map {
+            WatchStreamHint.Subtitle(label: "S\($0)", url: longURL)
+        })
+        XCTAssertThrowsError(try descriptor.validate())
+        let withoutSubtitles = try descriptor.fittingWireBudget()
+        XCTAssertNotNil(withoutSubtitles.stream); XCTAssertNil(withoutSubtitles.stream?.subtitles)
+        descriptor.folderTitles = Array(repeating: String(repeating: "界", count: 160), count: 16)
+        descriptor.voiceTitle = String(repeating: "界", count: 160)
+        descriptor.year = String(repeating: "界", count: 100)
+        descriptor.stream?.referer = "https://cdn.test/" + String(repeating: "a", count: 2000)
+        XCTAssertNil(try descriptor.fittingWireBudget().stream)
+    }
+
+    func testHintPlaylistSignatureAndPathClassification() {
+        for text in ["#EXTM3U\n", "\u{feff} \n\t#EXTM3U\n"] {
+            XCTAssertTrue(WatchHintProbe.hasPlaylistSignature(Data(text.utf8)))
+        }
+        for text in ["<html>#EXTM3U", "#EXT", "", "#EXTM3X"] {
+            XCTAssertFalse(WatchHintProbe.hasPlaylistSignature(Data(text.utf8)))
+        }
+        XCTAssertTrue(WatchHintProbe.isPlaylist(URL(string: "https://cdn.test/a.M3U8?token=secret")!))
+        XCTAssertFalse(WatchHintProbe.isPlaylist(URL(string: "https://cdn.test/a.mp4?token=secret")!))
+    }
+
+    func testReceivingHistoryKeepsBookmarkAndDoesNotNeedAStream() throws {
+        let media = try fixtures().catalogDescriptor
+        var items: [DownloadItem] = []
+        let record = try XCTUnwrap(WatchHistory.record(media, in: &items, directory: nil))
+        XCTAssertEqual(record.status, .streamed); XCTAssertNil(record.streamURL)
+        XCTAssertEqual(record.spec?.pageURL, media.pageURL)
+        XCTAssertEqual(items.count, 1)
+        items[0].playbackPosition = 987
+        items[0].watched = true
+        var withHint = media
+        withHint.stream = WatchStreamHint(url: "https://cdn.test/video.m3u8?token=temporary", referer: "https://site.test/embed")
+        let updated = try XCTUnwrap(WatchHistory.record(withHint, in: &items, directory: nil))
+        XCTAssertEqual(updated.id, record.id); XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(updated.playbackPosition, 987); XCTAssertEqual(updated.watched, true)
+        XCTAssertEqual(updated.streamURL?.absoluteString, withHint.stream?.url)
+        XCTAssertEqual(updated.streamReferer?.absoluteString, withHint.stream?.referer)
+        items[0].status = .completed
+        XCTAssertEqual(WatchHistory.record(media, in: &items, directory: nil)?.status, .completed)
+        XCTAssertEqual(items[0].streamURL?.absoluteString, withHint.stream?.url, "A missing hint must not erase a known URL")
+        XCTAssertNil(WatchHistory.record(try fixtures().localDescriptor, in: &items, directory: nil))
+        XCTAssertEqual(items.count, 1)
+        let restored = try JSONDecoder().decode([DownloadItem].self, from: JSONEncoder().encode(items))
+        XCTAssertEqual(restored[0].id, record.id); XCTAssertEqual(restored[0].playbackPosition, 987)
+    }
+
+    func testHintProbeHTTPStatusSignatureRefererAndRange() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [WatchProbeProtocol.self]
+        for path in ["good.m3u8", "bom.m3u8", "range.mp4", "whole.mp4", "stored.m3u8"] {
+            let ok = await WatchHintProbe.check(WatchStreamHint(url: "https://cdn.test/\(path)", referer: "https://site.test/embed?mode=1"), configuration: configuration, timeout: path == "stored.m3u8" ? 3 : 5)
+            XCTAssertTrue(ok, path)
+        }
+        for path in ["html.m3u8", "partial.m3u8", "missing.m3u8", "missing.mp4"] {
+            let ok = await WatchHintProbe.check(WatchStreamHint(url: "https://cdn.test/\(path)", referer: "https://site.test/embed?mode=1"), configuration: configuration)
+            XCTAssertFalse(ok, path)
+        }
+    }
+
     func testSharedTimelineAndScheduledStart() throws {
         let fixture = try fixtures()
         XCTAssertEqual(fixture.version, 1)
@@ -160,4 +249,25 @@ final class WatchTogetherTests: XCTestCase {
         XCTAssertFalse(WatchTimeline(revision: 1, paused: false, position: .nan, rate: 1, at: 0, reason: "play").isValid)
         XCTAssertFalse(WatchTimeline(revision: 1, paused: false, position: 0, rate: 3, at: 0, reason: "play").isValid)
     }
+}
+
+private final class WatchProbeProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Referer"), "https://site.test/embed?mode=1")
+        XCTAssertLessThanOrEqual(request.timeoutInterval, 5)
+        let name = url.lastPathComponent
+        if name == "stored.m3u8" { XCTAssertEqual(request.timeoutInterval, 3) }
+        if url.pathExtension == "mp4" { XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=0-0") }
+        else { XCTAssertNil(request.value(forHTTPHeaderField: "Range")) }
+        let status = name.hasPrefix("missing") ? 403 : name == "partial.m3u8" || name == "range.mp4" ? 206 : 200
+        let text = name == "bom.m3u8" ? "\u{feff} \n#EXTM3U\n" : name == "html.m3u8" ? "<html>expired</html>" : "#EXTM3U\n"
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(text.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

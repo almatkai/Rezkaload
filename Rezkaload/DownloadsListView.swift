@@ -332,9 +332,9 @@ private struct DownloadRow: View {
         }
     }
 
-    /// Offered while this Mac hosts the watch-together room and the video has a card to share.
+    /// A saved partner or an active room is sufficient, including when this Mac is a guest.
     private var canWatchTogether: Bool {
-        watchRoom.hostsRoom && item.spec != nil && item.displayState != .unavailable
+        watchRoom.canShare && item.spec != nil && item.displayState != .unavailable
             && (item.status == .completed || item.status == .streamed)
     }
 

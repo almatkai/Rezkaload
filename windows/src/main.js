@@ -9,6 +9,7 @@ import {
   Menu,
   screen,
   safeStorage,
+  powerMonitor,
 } from "electron";
 import { createReadStream } from "node:fs";
 import { readFile, writeFile, rename, mkdir, stat } from "node:fs/promises";
@@ -26,7 +27,11 @@ import * as watchWire from "./core/watch-protocol.js";
 import { PartnerLink } from "./core/watch-partner.js";
 import { readInvite, InviteError } from "./core/watch-invite.js";
 import { WatchLog } from "./core/watch-log.js";
+import { shareDescriptor, resolveOfferedSource, claimHintFallback, sameCatalog, waitForConnection, playlistPath } from './core/watch-source.js';
 
+import { SourceCache, OfferPreparation, historySource, selectQuality, claimStoredFallback, autoStart, cacheInterval } from './core/watch-speed.js';
+
+const sourceCache = new SourceCache(), offerPreparation = new OfferPreparation(), autoStarted = new Set();
 if (process.env.REZKALOAD_DATA_DIR)
   app.setPath("userData", path.resolve(process.env.REZKALOAD_DATA_DIR));
 // Windows promotes <video> to a DirectComposition overlay plane. The page under it then stops
@@ -82,6 +87,8 @@ const partnerLink = new PartnerLink({ session: watch });
 let activePlayer = null, watchPlayer = null, pendingShare = null, pendingJoin = null;
 let watchMediaKey = '', watchSourceError = '', watchResolve = null;
 let offerDismissed = '', offerOpening = false, partnerNote = '';
+let watchTiming = null;
+const hintFallbackEpochs = new Set();
 const WATCH_SOURCE_ERROR = 'Не удалось открыть источник. Проверьте интернет и нажмите «Повторить».';
 function partnerView() {
   return { ...partnerLink.view(), note: partnerNote };
@@ -89,12 +96,12 @@ function partnerView() {
 // The offer card: room media that no local player shows yet. Never auto-opens a player.
 function offerView() {
   const s = watch.snapshot();
-  if (s.status !== 'connected' || !s.media || !watchMediaKey) return null;
+  if (s.status !== 'connected' || !s.media || !watchMediaKey || s.mediaBy === s.participantId) return null;
   if (watchPlayer !== null && players.has(watchPlayer)) return null;
   if (offerDismissed === watchMediaKey) return null;
-  const host = s.peers.find(peer => peer.isHost && peer.id !== s.participantId);
-  return { key: watchMediaKey, media: s.media, isHost: s.isHost,
-    hostName: host?.name ?? partnerLink.partner?.hostName ?? '', opening: offerOpening, error: watchSourceError };
+  const sender = s.peers.find(peer => peer.id === s.mediaBy);
+  return { key: watchMediaKey, media: s.media,
+    hostName: sender?.name ?? 'Собеседник', opening: offerOpening, error: watchSourceError };
 }
 // A film that a room is showing belongs in the library even while its player is open:
 // the row says who is watching with you and reopens the window instead of streaming twice.
@@ -126,6 +133,7 @@ function unbindWatchPlayer() {
   }
 }
 function activatePlayer(id) {
+  offerPreparation.cancel();
   activePlayer = id;
   unbindWatchPlayer(); // Pause the room too, not just the previously bound window.
   broadcastWatch();
@@ -190,6 +198,10 @@ watch.on('change', (s) => {
       partnerLink.adopt(partner);
     }
   } else if (pendingJoin && ['idle', 'closed', 'error'].includes(s.status)) pendingJoin = null;
+  if (s.status !== 'connected') {
+    offerPreparation.cancel();
+    watchResolve?.abort(); watchResolve = null; offerOpening = false;
+  }
   if (['idle', 'closed', 'error'].includes(s.status)) {
     watchResolve?.abort(); watchResolve = null;
     watchMediaKey = ''; watchPlayer = null; pendingShare = null; watchSourceError = ''; offerOpening = false;
@@ -197,20 +209,60 @@ watch.on('change', (s) => {
     // v2 media null («Смотреть одному»): hide the offer and unbind any synced player.
     if (watchMediaKey) {
       watchResolve?.abort(); watchResolve = null;
+      offerPreparation.cancel();
       watchMediaKey = ''; watchPlayer = null; watchSourceError = ''; offerOpening = false;
     }
   } else if (s.status === 'connected' && s.media) {
     const key = `${s.code}:${s.epoch}`;
     if (key !== watchMediaKey) {
       watchMediaKey = key;
+      offerPreparation.cancel();
       watchResolve?.abort(); watchResolve = null;
       watchPlayer = null; watchSourceError = ''; offerOpening = false;
       const shared = pendingShare; pendingShare = null;
-      if (s.isHost && shared && players.has(shared)) bindWatchPlayer(shared);
+      watchTiming = null;
+      hintFallbackEpochs.clear();
+      if (s.mediaBy === s.participantId && shared && players.has(shared)) bindWatchPlayer(shared);
+      else if (s.mediaBy !== s.participantId) {
+        // A film already downloaded here stays one row: no second «Онлайн» entry for it.
+        const downloaded = s.media.kind === 'catalog' && queue.items.some(entry => entry.status === 'completed' && sameCatalog(entry.spec, s.media));
+        if (s.media.kind === 'catalog' && !downloaded) {
+          // No provider requests here: preserve the normal history identity and bookmark.
+          queue.recordStream({ ...s.media, format: 'mp4' }, s.media.stream ?? {}).catch(() => {
+            if (watchMediaKey === key) { watchSourceError = 'Не удалось сохранить фильм в истории.'; broadcastWatch(); }
+          });
+        }
+        if (s.media.kind === 'catalog') {
+          const existing = [...players].find(([, p]) => sameCatalog(p.spec, s.media));
+          if (existing) bindWatchPlayer(existing[0]);
+        }
+        if (watchPlayer === null) {
+          logWatch('session', { event: 'offer' });
+          if (s.media.kind === 'catalog' && offerDismissed !== key) prepareOffer(s.media, key).catch(() => {});
+        }
+      }
     }
   }
   broadcastWatch();
 });
+function prepareOffer(media, key) {
+  return offerPreparation.get(key, async signal => {
+    const started = Date.now();
+    try {
+      const result = await resolveOfferedSource(provider.http, media, () => resolve(media, signal, true),
+        { signal, validateURL: webURL, skipHint: hintFallbackEpochs.has(key), log: event => logWatch('session', event) });
+      logWatch('session', { event: 'prepare', ok: true, hint: Boolean(result.hint), ms: Date.now() - started });
+      return result;
+    } catch (error) {
+      logWatch('session', { event: 'prepare', ok: false, hint: false, ms: Date.now() - started });
+      throw error;
+    }
+  });
+}
+function startAccepted(key) {
+  if (key !== watchMediaKey) return;
+  autoStart(watch.snapshot(), key, autoStarted, command => watch.control(command));
+}
 // «Подключиться» on the offer card: open the same card/episode/voice via our own provider.
 async function acceptOffer(owner) {
   const s = watch.snapshot(), key = watchMediaKey;
@@ -220,13 +272,24 @@ async function acceptOffer(owner) {
     if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.focus(); }
     return;
   }
+  if (offerOpening) return;
+  watchTiming = { key, accepted: Date.now(), ready: false, started: false };
+  logWatch('session', { event: 'accept' });
   if (s.media.kind === 'local') { await chooseLocalCopy(owner); return; }
   watchResolve?.abort();
   const controller = watchResolve = new AbortController();
   offerOpening = true; watchSourceError = ''; offerDismissed = '';
   broadcastWatch();
   try {
-    await streamPlayer({ ...s.media, format: 'mp4' }, { signal: controller.signal, watchKey: key });
+    let resolved;
+    try { resolved = await prepareOffer(s.media, key); }
+    catch (error) {
+      controller.signal.throwIfAborted();
+      if (key !== watchMediaKey || watch.snapshot().status !== 'connected') throw error;
+      resolved = await prepareOffer(s.media, key);
+    }
+    const id = await streamPlayer({ ...s.media, format: 'mp4' }, { signal: controller.signal, watchKey: key, resolved });
+    if (id) startAccepted(key);
   } catch (error) {
     if (!controller.signal.aborted && watchMediaKey === key) watchSourceError = sourceErrorText(error);
   } finally {
@@ -243,7 +306,11 @@ async function chooseLocalCopy(owner) {
   });
   if (result.canceled || watch.snapshot().code !== s.code || watch.snapshot().epoch !== s.epoch) return;
   const id = await localPlayer(result.filePaths[0], null, { watchKey: watchMediaKey });
-  if (id && watch.snapshot().code === s.code && watch.snapshot().epoch === s.epoch) bindWatchPlayer(id);
+  if (id && watch.snapshot().code === s.code && watch.snapshot().epoch === s.epoch) {
+    bindWatchPlayer(id);
+    startAccepted(watchMediaKey);
+    if (watchTiming?.key === watchMediaKey) logWatch('session', { event: 'player-open', msSinceAccept: Date.now() - watchTiming.accepted });
+  }
 }
 let updateState = { status: "idle", message: "" };
 const autoUpdater = updater.autoUpdater;
@@ -376,6 +443,7 @@ function secureWindow(role, options = {}) {
   });
   win.on("closed", () => {
     windows.delete(windowId);
+    sourceCache.delete(windowId);
     const p = players.get(windowId);
     if (p) {
       clearTimeout(p.geometryTimer);
@@ -425,6 +493,9 @@ async function localPlayer(file, entry, { watchKey } = {}) {
   players.set(win.webContents.id, {
     key,
     itemId: entry?.id,
+    spec: entry?.spec,
+    streamURL: entry?.url,
+    streamReferer: entry?.referer,
     file,
     title: entry?.movieName ?? path.basename(file),
     url: grant(file, win.webContents.id),
@@ -461,7 +532,9 @@ function specValidate(spec) {
   };
 }
 // Refresh the catalog for a durable selection instead of trusting renderer-supplied stream URLs.
-async function resolve(spec, signal) {
+async function resolve(spec, signal, timing = false) {
+  const started = Date.now();
+  try {
   const catalog = await provider.catalog(webURL(spec.pageURL), { signal });
   let nodes = catalog.nodes;
   for (const title of spec.folderTitles) {
@@ -474,20 +547,26 @@ async function resolve(spec, signal) {
   const voice = nodes.find((n) => !n.folder && n.title === spec.voiceTitle);
   if (!catalog.directURL && !voice) throw Error("Озвучка больше недоступна");
   const source = await provider.source(catalog, voice, { signal });
-  const sorted = [...source.qualities].sort((a, b) => b.height - a.height);
-  const quality =
-    sorted.find((q) => q.height <= spec.qualityHeight) ?? sorted.at(-1);
-  if (!quality) throw Error("Нет доступного качества");
+  const quality = selectQuality(source, spec.qualityHeight);
   return { catalog, source, quality };
+  } finally { if (timing) logWatch('session', { event: 'resolve', ms: Date.now() - started }); }
 }
-async function streamPlayer(spec, { signal, watchKey } = {}) {
+async function openHistory(entry) {
+  return streamPlayer(entry.spec, { historyEntry: entry });
+}
+async function streamPlayer(spec, { signal, watchKey, resolved, historyEntry } = {}) {
+  const openedAt = Date.now();
   spec = specValidate(spec);
-  const { source, quality } = await resolve(spec, signal);
+  resolved ??= historyEntry ? await historySource(provider.http, historyEntry, () => resolve(spec, signal), { signal, validateURL: webURL })
+    : { ...await resolve(spec, signal, Boolean(watchKey)), openSource: 'resolved' };
+  const { source, quality } = resolved;
+  const msToSource = Date.now() - openedAt;
+  const hint = resolved?.hint ? source : null;
   if (signal?.aborted || watchKey && watchKey !== watchMediaKey) return;
   const key = `stream:${createHash("sha256")
     .update(JSON.stringify([spec.pageURL, spec.folderTitles, spec.voiceTitle]))
     .digest("hex")}`;
-  const history = await queue.recordStream(spec, source);
+  const history = await queue.recordStream(spec, { ...source, url: quality.url });
   if (signal?.aborted || watchKey && watchKey !== watchMediaKey) return;
   const win = secureWindow("player", {
     width: 1000,
@@ -506,11 +585,20 @@ async function streamPlayer(spec, { signal, watchKey } = {}) {
     url: webURL(quality.url),
     referer: source.referer,
     subtitles: source.subtitles ?? [],
+    duration: source.duration,
+    hintKey: hint ? watchKey : null,
+    stored: Boolean(resolved.stored),
+    openTiming: !watchKey ? { openedAt, msToSource, source: resolved.openSource ?? 'resolved' } : null,
+    directToken: (hint || resolved.stored) && !playlistPath(quality.url) ? randomUUID() : null,
+    firstReady: false,
     requests: new Map(),
-    position: history.playbackPosition ?? prefs.positions[key]?.position ?? 0,
+    position: historyEntry?.playbackPosition ?? history.playbackPosition ?? prefs.positions[key]?.position ?? 0,
   });
   activatePlayer(win.webContents.id);
-  if (watchKey === watchMediaKey && watchKey) bindWatchPlayer(win.webContents.id);
+  if (watchKey === watchMediaKey && watchKey) {
+    bindWatchPlayer(win.webContents.id);
+    if (watchTiming?.key === watchKey) logWatch('session', { event: 'player-open', msSinceAccept: Date.now() - watchTiming.accepted });
+  }
   return win.webContents.id;
 }
 async function boundedFetch(
@@ -661,6 +749,7 @@ async function checkUpdaterConfig() {
 function installIPC() {
   const roles = ['main', 'player'];
   handle('watchState', roles, (e) => watchView(e.sender.id));
+  handle('watchDialogOpened', roles, () => { partnerLink.retryNow(); });
   const busyStatuses = ['connecting', 'connected', 'reconnecting'];
   // Leaving an offline/retrying partner link is implied by a fresh explicit connect.
   const releaseForConnect = () => {
@@ -707,14 +796,15 @@ function installIPC() {
   handle('watchAccept', ['main'], (e) => acceptOffer(e.sender.id));
   handle('watchDismiss', ['main'], () => {
     offerDismissed = watchMediaKey;
+    offerPreparation.cancel();
     watchResolve?.abort(); watchResolve = null; offerOpening = false;
     broadcastWatch();
   });
-  // Player gear «Смотреть одному»: the host takes the media out of the room (media null);
-  // a guest only detaches this window and keeps watching on its own.
+  // The sender takes their media out of the room; a receiver only detaches this window.
   handle('watchDetach', ['player'], (e) => {
+    offerPreparation.cancel();
     const s = watch.snapshot();
-    if (s.status === 'connected' && s.isHost && s.media && watchPlayer === e.sender.id) {
+    if (s.status === 'connected' && s.mediaBy === s.participantId && s.media && watchPlayer === e.sender.id) {
       watch.share(null);
       return;
     }
@@ -738,22 +828,43 @@ function installIPC() {
   });
   handle('watchLeave', roles, () => { partnerLink.stop(); pendingJoin = null; watch.leave(); });
   handle('watchClose', roles, () => watch.close());
-  handle('watchShare', roles, async (e) => {
+  handle('watchShare', roles, async (e, selection) => {
+    let id = windows.get(e.sender.id).role === 'player' ? e.sender.id : activePlayer;
+    if (selection !== undefined) {
+      if (windows.get(e.sender.id).role !== 'main') throw Error('Действие доступно в списке видео');
+      const entry = item(text(selection, 128));
+      if (!entry.spec || !['streamed', 'completed'].includes(entry.status)) throw Error('Видео недоступно для совместного просмотра');
+      if (watch.snapshot().status !== 'connected' && !partnerLink.partner) return { needsPartner: true };
+      // The room already shows this film: rejoin it instead of restarting it for both.
+      const current = watch.snapshot();
+      if (current.status === 'connected' && current.media?.kind === 'catalog' && sameCatalog(entry.spec, current.media)) {
+        if (watchPlayer !== null && players.has(watchPlayer)) {
+          const win = windows.get(watchPlayer)?.win;
+          if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.focus(); }
+          return;
+        }
+        if (current.mediaBy !== current.participantId) { offerDismissed = ''; await acceptOffer(e.sender.id); return; }
+      }
+      // Retry at the click, concurrently with opening the normal solo player.
+      const connection = waitForConnection(watch, () => partnerLink.retryNow());
+      const opened = entry.status === 'completed' && entry.filePath ? localPlayer(entry.filePath, entry) : openHistory(entry);
+      [id] = await Promise.all([opened, connection]);
+    }
     const s = watch.snapshot();
-    if (s.status !== 'connected' || !s.isHost) throw Error('Выбор видео доступен создателю комнаты');
-    const id = windows.get(e.sender.id).role === 'player' ? e.sender.id : activePlayer;
+    if (s.status !== 'connected') throw Error('Нет связи с собеседником. Откройте «Смотреть вместе» и повторите попытку.');
     const p = players.get(id);
     if (!p) throw Error('Сначала откройте видео в плеере');
     let descriptor;
-    if (p.file) {
+    if (p.spec) descriptor = shareDescriptor(p.file ? { ...p, url: p.streamURL, referer: p.streamReferer, subtitles: [] } : p);
+    else if (p.file) {
       if (!(p.duration > 0)) throw Error('Дождитесь загрузки длительности видео');
       descriptor = watchWire.descriptor({ kind: 'local', title: p.title, duration: p.duration,
         fingerprint: await localFingerprint(p.file) });
-    } else if (p.spec) descriptor = watchWire.descriptor({ ...p.spec, kind: 'catalog' });
-    else throw Error('Откройте карточку или одинаковые локальные файлы');
+    } else throw Error('Откройте карточку или одинаковые локальные файлы');
     if (watch.snapshot().code !== s.code || watch.snapshot().epoch !== s.epoch || !players.has(id)) return;
     pendingShare = id;
-    try { watch.share(descriptor); } catch (error) { pendingShare = null; throw error; }
+    logWatch('session', { event: 'share', kind: descriptor.kind, hint: Boolean(descriptor.stream) });
+    try { watch.share(descriptor, Math.min(604800, p.position ?? 0)); } catch (error) { pendingShare = null; throw error; }
   });
   handle('watchControl', ['player'], (e, value) => {
     if (watchPlayer !== e.sender.id) throw Error('Это видео не связано с комнатой');
@@ -763,7 +874,22 @@ function installIPC() {
     watch.control(value);
   });
   handle('watchLog', ['player'], (e, value) => {
-    if (watchPlayer === e.sender.id) logWatch('player', value);
+    const p = player(e);
+    if (value?.event === 'open') {
+      p.firstReady = true;
+      if (p.openTiming && !p.openTiming.logged && watchPlayer !== e.sender.id) {
+        p.openTiming.logged = true;
+        logWatch('player', { event: 'open', source: p.openTiming.source, msToSource: p.openTiming.msToSource,
+          msToFirstFrame: Date.now() - p.openTiming.openedAt });
+      }
+      return;
+    }
+    if (watchPlayer !== e.sender.id) return;
+    if (value?.event === 'start') {
+      if (watchTiming?.key !== watchMediaKey || watchTiming.started) return;
+      watchTiming.started = true;
+      logWatch('player', { event: 'start', msSinceAccept: Date.now() - watchTiming.accepted });
+    } else logWatch('player', value);
   });
   handle('watchReady', ['player'], async (e, value) => {
     const p = player(e);
@@ -789,6 +915,13 @@ function installIPC() {
     const previousError = watchSourceError;
     if (validationError) watchSourceError = validationError;
     else if (checked && /^(Файл не совпадает|Длительности видео)/.test(watchSourceError)) watchSourceError = '';
+    if (r.ready) {
+      p.firstReady = true;
+      if (watchTiming?.key === watchMediaKey && !watchTiming.ready) {
+        watchTiming.ready = true;
+        logWatch('session', { event: 'first-ready', msSinceAccept: Date.now() - watchTiming.accepted });
+      }
+    }
     watch.ready(r);
     if (watchSourceError !== previousError) broadcastWatch();
   });
@@ -831,6 +964,7 @@ function installIPC() {
   const catalogs = new Map();
   handle("catalog", ["main"], async (e, url) =>
     run(e, "catalog", async (signal) => {
+      sourceCache.delete(e.sender.id);
       const c = await provider.catalog(webURL(url), { signal });
       catalogs.set(e.sender.id, c);
       return {
@@ -858,7 +992,10 @@ function installIPC() {
         (n) => n.id === voiceId && !Array.isArray(n.folder),
       );
       if (!c.directURL && !voice) throw Error("Озвучка не найдена");
-      return provider.source(c, voice, { signal });
+      const source = await provider.source(c, voice, { signal });
+      signal.throwIfAborted();
+      sourceCache.set(e.sender.id, { pageURL: c.pageURL, folderTitles, voiceTitle: voice?.title ?? '' }, source);
+      return source;
     }),
   );
   handle("enqueue", ["main"], async (_e, specs) => {
@@ -966,15 +1103,16 @@ function installIPC() {
     });
     if (!r.canceled) await localPlayer(r.filePaths[0]);
   });
-  handle("play", ["main"], async (_e, selection) => {
+  handle("play", ["main"], async (e, selection) => {
     if (typeof selection === "string") {
       const i = item(selection);
       if (i.status === "completed" && i.filePath)
         return localPlayer(i.filePath, i);
-      if (i.spec) return streamPlayer(i.spec);
+      if (i.spec) return openHistory(i);
       throw Error("Видео недоступно");
     }
-    return streamPlayer(selection);
+    const spec = specValidate(selection);
+    return streamPlayer(spec, { resolved: sourceCache.get(e.sender.id, spec) });
   });
   handle("reveal", ["main"], async (_e, id) => {
     const i = item(id);
@@ -986,8 +1124,11 @@ function installIPC() {
     const p = player(e);
     return {
       title: p.title,
-      url: p.url,
+      url: p.directToken ? `rezka-media://remote/${p.directToken}` : p.url,
+      direct: Boolean(p.directToken),
       local: Boolean(p.file),
+      hint: Boolean(p.hintKey),
+      stored: Boolean(p.stored),
       subtitles: p.subtitles,
       position: p.position,
       preferences: prefs.player,
@@ -1032,14 +1173,30 @@ function installIPC() {
   });
   handle("playerRefresh", ["player"], async (e) => {
     const p = player(e);
-    if (!p.spec || p.refreshed)
+    if (!p.spec || p.refreshed || p.stored && !p.firstReady && !claimStoredFallback(p))
       throw Error("Источник необходимо открыть заново");
     p.refreshed = true;
-    const { source, quality } = await resolve(p.spec);
-    p.url = webURL(quality.url);
-    p.referer = source.referer;
-    p.subtitles = source.subtitles ?? [];
-    return { url: p.url, subtitles: p.subtitles };
+    const storedFallback = p.stored && !p.firstReady;
+    const key = p.hintKey;
+    if (key && !claimHintFallback(p, watchMediaKey, hintFallbackEpochs)) throw Error('Источник необходимо открыть заново');
+    const controller = key ? new AbortController() : null;
+    if (controller) { watchResolve?.abort(); watchResolve = controller; }
+    try {
+      const { source, quality } = await resolve(p.spec, controller?.signal, Boolean(key));
+      if (key && (key !== watchMediaKey || watchPlayer !== e.sender.id)) throw Error('Фильм в комнате изменился');
+      p.url = webURL(quality.url);
+      p.referer = source.referer;
+      p.subtitles = source.subtitles ?? [];
+      p.hintKey = null; p.directToken = null; p.stored = false;
+      await queue.recordStream(p.spec, { ...source, url: quality.url });
+      if (p.openTiming) { p.openTiming.source = storedFallback ? 'fallback' : 'resolved'; p.openTiming.msToSource = Date.now() - p.openTiming.openedAt; }
+      return { url: p.url, subtitles: p.subtitles, hint: false, stored: false, direct: false };
+    } catch (error) {
+      if (key && key === watchMediaKey) {
+        unbindWatchPlayer(); watchSourceError = sourceErrorText(error); offerDismissed = ''; broadcastWatch();
+      }
+      throw error;
+    } finally { if (controller && watchResolve === controller) watchResolve = null; }
   });
   handle("playerCancel", ["player"], (e, id) =>
     player(e).requests.get(text(id, 100))?.abort(),
@@ -1260,6 +1417,7 @@ async function start() {
     ffmpegPath: ffmpegPath?.replace(/app\.asar([\\/])/, "app.asar.unpacked$1"),
   });
   await queue.init();
+  for (const event of ['resume', 'unlock-screen']) powerMonitor.on(event, () => partnerLink.retryNow());
   queue.on("change", () => send(state()));
   queue.on("warning", (message) => send({ ...state(), warning: message }));
   queue.on("completed", (i) => {
@@ -1294,6 +1452,49 @@ async function start() {
   protocol.handle("rezka-media", async (request) => {
     try {
       const u = new URL(request.url);
+      if (u.hostname === 'remote') {
+        const p = [...players.values()].find(p => p.directToken && p.directToken === u.pathname.slice(1));
+        if (!p || p.requests.size >= 4) return new Response(null, { status: 403 });
+        const c = new AbortController(), id = randomUUID();
+        p.requests.set(id, c);
+        // An inactivity budget, not a whole-movie deadline. Stream without accumulating bytes.
+        let timer;
+        const arm = () => { clearTimeout(timer); timer = setTimeout(() => c.abort(), 45000); timer.unref?.(); };
+        arm();
+        const signal = AbortSignal.any([request.signal, c.signal]);
+        let response, reader;
+        const release = () => { clearTimeout(timer); p.requests.delete(id); };
+        try {
+          let url = webURL(p.url);
+          const range = request.headers.get('range');
+          if (range && !/^bytes=\d+-\d*$/.test(range)) throw Error('range');
+          for (let hop = 0; ; hop++) {
+            const cookies = await provider.http.cookieJar.getCookieString(url);
+            response = await provider.http.fetch(url, { signal, redirect: 'manual', headers: {
+              ...(cookies ? { Cookie: cookies } : {}), ...(p.referer ? { Referer: webURL(p.referer) } : {}),
+              ...(range ? { Range: range } : {}),
+            } });
+            await provider.http.storeResponseCookies(response, url);
+            if (![301, 302, 303, 307, 308].includes(response.status)) break;
+            const next = response.headers.get('location'); await response.body?.cancel();
+            if (!next || hop >= 5) throw Error('redirect');
+            url = webURL(new URL(next, url).href);
+          }
+          if (![200, 206].includes(response.status) || !response.body) throw Error('source');
+          const headers = new Headers();
+          for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges'])
+            if (response.headers.has(name)) headers.set(name, response.headers.get(name));
+          reader = response.body.getReader();
+          const body = new ReadableStream({
+            async pull(controller) {
+              try { const { done, value } = await reader.read(); if (done) { release(); controller.close(); } else { arm(); controller.enqueue(value); } }
+              catch (error) { release(); controller.error(error); }
+            },
+            async cancel() { c.abort(); release(); await reader.cancel().catch(() => {}); },
+          });
+          return new Response(body, { status: response.status, headers });
+        } catch { release(); await response?.body?.cancel().catch(() => {}); return new Response(null, { status: 502 }); }
+      }
       const f = files.get(u.pathname.slice(1));
       if (u.hostname !== "local" || !f)
         return new Response(null, { status: 403 });
@@ -1359,16 +1560,17 @@ async function start() {
   // v2: the remembered partner reconnects in the background; failures retry quietly.
   const partner = loadPartner();
   if (partner) partnerLink.start(partner);
+  let lastCacheRefresh = Date.now();
   cacheTimer = setInterval(async () => {
-    if (cacheRefreshing || quitting) return;
+    if (cacheRefreshing || quitting || Date.now() - lastCacheRefresh < cacheInterval(queue.items)) return;
+    lastCacheRefresh = Date.now();
     cacheRefreshing = true;
     try {
-      const previous = queue.snapshot();
+      const previousBytes = queue.cacheBytes, previousWarning = queue.cacheWarning;
       await queue.refreshUsage();
-      const next = queue.snapshot();
       if (
-        previous.cacheBytes !== next.cacheBytes ||
-        previous.cacheWarning !== next.cacheWarning
+        previousBytes !== queue.cacheBytes ||
+        previousWarning !== queue.cacheWarning
       )
         send(state());
     } catch (error) {

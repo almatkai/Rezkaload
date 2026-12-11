@@ -105,7 +105,8 @@ export function installWatchDialog(api, opener, { presence = null } = {}) {
     }
     get('media').textContent = s.media ? `«${s.media.title}»${mediaSummary(s.media) ? ' · ' + mediaSummary(s.media) : ''}`
       : 'Видео ещё не выбрано. Создатель может открыть его и показать обоим.';
-    get('share').hidden = get('end').hidden = !s.isHost;
+    get('share').hidden = false;
+    get('end').hidden = !s.isHost;
     get('share').title = s.currentTitle ? `Текущее видео: ${s.currentTitle}` : 'Сначала откройте видео в плеере';
     get('local').hidden = get('local-hint').hidden = s.media?.kind !== 'local';
     // Messages: never raw transport/IPC text.
@@ -208,7 +209,7 @@ export function installWatchDialog(api, opener, { presence = null } = {}) {
     if (!field('endpoint').value && s.preferences?.endpoint && !/^ws:/.test(s.preferences.endpoint)) field('endpoint').value = s.preferences.endpoint;
     render();
   }
-  const open = () => { localError = ''; formError = ''; render(); if (!dialog.open) dialog.showModal(); };
+  const open = () => { localError = ''; formError = ''; api.watchDialogOpened?.().catch(() => {}); render(); if (!dialog.open) dialog.showModal(); };
   opener.onclick = open;
   const unsubscribe = api.subscribe(value => { if (value.watch) update(value.watch); });
   api.watchState().then(update).catch(error => { localError = humanMessage(error); render(); });

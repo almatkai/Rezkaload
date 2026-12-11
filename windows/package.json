@@ -1,7 +1,7 @@
 {
   "name": "rezkaload-windows",
   "productName": "Rezkaload",
-  "version": "2.8.16",
+  "version": "2.9.0",
   "private": true,
   "description": "Rezkaload для Windows — загрузки и просмотр видео с субтитрами",
   "author": "Almat Kairatov",
