@@ -316,7 +316,8 @@ final class WatchTogetherController: ObservableObject {
             let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard WatchProtocol.validText(displayName, maximum: 80) else { throw WatchFailure("Введите имя (до 80 символов, без управляющих знаков).") }
             let room = try invitation.code ?? input.map(WatchProtocol.roomCode)
-            self.endpoint = endpoint
+            // Our own room is reached over loopback; the invitation keeps the Tailscale address.
+            self.endpoint = roomHost?.ownerURL ?? endpoint
             defaults.set(endpoint.absoluteString, forKey: "watch.server")
             defaults.set(displayName, forKey: "watch.name")
             name = displayName; server = endpoint.absoluteString
@@ -1149,7 +1150,7 @@ final class WatchTogetherController: ObservableObject {
         connected = false; lastReadiness = nil; alignedBarrier = -1
         status = "Связь потеряна"
         guard let code, let participantID, let resumeToken, attempts < 5 else {
-            let connectionError = endpoint?.host.map(WatchProtocol.isTailscaleHost) == true
+            let connectionError = URL(string: server)?.host.map(WatchProtocol.isTailscaleHost) == true
                 ? "Не удаётся подключиться. Проверьте, что Tailscale включён на обоих компьютерах и вы в одной сети"
                 : "Не удалось подключиться к серверу."
             finish(message: code == nil ? connectionError : "Связь потеряна. Повторы исчерпаны; подключитесь заново.")

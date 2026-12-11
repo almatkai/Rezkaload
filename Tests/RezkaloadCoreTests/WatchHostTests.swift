@@ -131,6 +131,47 @@ final class WatchHostTests: XCTestCase {
         let url = try await host.start(); XCTAssertEqual(url.port, Int(port))
         let client = Client(url); try await client.send("ping", ["t0": 1]); _ = try await client.next("pong")
     }
+    func testOwnerEntersOwnRoomThroughSeparateLoopbackListener() async throws {
+        // Production binds partners to the Tailscale address and the creator to loopback;
+        // here both listeners are loopback so the shared room can be checked end to end.
+        var configuration = WatchRoom.Configuration(); configuration.persistentCode = "ABCDEFGHJKMN"
+        let host = WatchHost(address: "127.0.0.1", port: 0, addresses: { ["127.0.0.1"] }, roomConfiguration: configuration,
+                             monitorAddress: false, ownerLoopback: true, hostName: "Mac")
+        let url = try await host.start()
+        let ownerURL = try XCTUnwrap(host.ownerURL)
+        XCTAssertEqual(ownerURL.host, "127.0.0.1"); XCTAssertEqual(ownerURL.path, "/ws")
+        XCTAssertNotEqual(ownerURL.port, url.port)
+        let owner = Client(ownerURL), guest = Client(url)
+        try await owner.send(try XCTUnwrap(host.ownerCredentials?["type"]), try XCTUnwrap(host.ownerCredentials).filter { $0.key != "type" })
+        let welcome = try await owner.next("welcome")
+        XCTAssertEqual(welcome["isHost"] as? Bool, true)
+        try await guest.send("join", ["name": "Windows", "code": welcome["code"]!])
+        let joined = try await guest.next("welcome")
+        XCTAssertEqual((joined["peers"] as? [Any])?.count, 2)
+        // The loopback entrance closes with the room.
+        host.stop()
+        _ = try await guest.next("closed")
+        let late = Client(ownerURL)
+        do { try await late.send("ping", ["t0": 1]); _ = try await late.next("pong"); XCTFail("Loopback listener outlived the room") }
+        catch {}
+    }
+    func testProductionOwnerReachesRoomOnRealTailnet() async throws {
+        // Opt-in: needs Tailscale up on this Mac. REZKALOAD_TAILSCALE_TEST=1 swift test --filter ...
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["REZKALOAD_TAILSCALE_TEST"] == "1", "Set REZKALOAD_TAILSCALE_TEST=1")
+        let host = WatchHost(persistentCode: "ABCDEFGHJKMN", hostName: "Mac"); defer { host.stop() }
+        let url = try await host.start()
+        XCTAssertTrue(WatchProtocol.isTailscaleHost(try XCTUnwrap(url.host)))
+        let ownerURL = try XCTUnwrap(host.ownerURL); XCTAssertEqual(ownerURL.host, "127.0.0.1")
+        let owner = Client(ownerURL), credentials = try XCTUnwrap(host.ownerCredentials)
+        try await owner.send(credentials["type"]!, credentials.filter { $0.key != "type" })
+        let welcome = try await owner.next("welcome")
+        XCTAssertEqual(welcome["isHost"] as? Bool, true)
+    }
+    func testLoopbackTestHostUsesOneListenerForOwner() async throws {
+        let host = WatchHost(loopbackPort: 0); defer { host.stop() }
+        let url = try await host.start()
+        XCTAssertEqual(host.ownerURL, url)
+    }
     func testStopBeforeStartAndMissingTailnetNeverListen() async throws {
         let missing = WatchHost(address: nil, port: nil, addresses: { [] })
         do { _ = try await missing.start(); XCTFail("Missing tailnet accepted") }
