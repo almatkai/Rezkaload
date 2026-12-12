@@ -54,6 +54,23 @@ test('speed: offered source is shared by speculative and accepted work, reused w
   assert.equal(refreshed, true);
 });
 
+test('an accepted offer observes the in-flight lookup without a second request', async () => {
+  const preparation = new OfferPreparation(), seen = [];
+  let notify, finish;
+  const prepared = preparation.get('one', (signal, phase) => {
+    notify = phase;
+    phase('check');
+    return new Promise(resolve => { finish = resolve; });
+  });
+  await Promise.resolve();
+  const accepted = preparation.get('one', () => assert.fail('duplicate request'), stage => seen.push(stage));
+  notify('refresh');
+  finish(source);
+  assert.equal(await accepted, await prepared);
+  assert.deepEqual(seen, ['check', 'refresh']);
+  await preparation.get('one', () => assert.fail('uncached'), () => assert.fail('stale progress'));
+});
+
 test('speed: all online history opens first probe main-owned stored URL, with saved subtitles and no card request', async () => {
   let requests = 0, resolutions = 0;
   const http = new HTTPClient({ fetch: async (url, options) => {

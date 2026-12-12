@@ -45,6 +45,10 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
       const fake = async (value, options = {}) => {
         const url = new URL(value);
         if (globalThis.__offlineMedia && url.hostname === 'media.fixture.test') return new Response('', { status: 503 });
+        if (url.pathname.endsWith('.ts') && globalThis.__holdVideo) {
+          globalThis.__firstChunk ??= url.pathname;
+          await globalThis.__holdVideo;
+        }
         let body, mime = 'text/plain';
         if (url.pathname.endsWith('/api/playlist/load')) {
           body = JSON.stringify({ success: true, data: { file: 'https://media.fixture.test/master.m3u8', duration: 20 } }); mime = 'application/json';
@@ -171,12 +175,24 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await capture(guestApp, guestMain, 'offer-card.png');
     await guestMain.getByRole('button', { name: 'Не сейчас', exact: true }).click();
     await guestMain.locator('#watch-offer').waitFor({ state: 'hidden' });
+    await hostPlayer.evaluate(() => window.rezka.playerSave(8, 20, {}));
+    await guestApp.evaluate(() => {
+      globalThis.__holdVideo = new Promise(resolve => { globalThis.__releaseVideo = resolve; });
+    });
     await hostMain.evaluate(() => window.rezka.watchShare()); // media changes → offer again
     await guestMain.locator('#watch-offer').waitFor();
     const guestOpened = guestApp.waitForEvent('window');
     await guestMain.locator('#offer-accept').click();
     let guestPlayer = await guestOpened;
+    await guestPlayer.locator('#startup').getByText('Позиция комнаты · 00:08').waitFor({ timeout: 5000 });
+    assert.equal(await guestPlayer.locator('#current').textContent(), '00:08');
+    assert.equal(Number(await guestPlayer.locator('#seek').inputValue()), 8);
+    await capture(guestApp, guestPlayer, 'startup-room.png');
+    await guestApp.evaluate(() => globalThis.__releaseVideo());
     await ready(guestPlayer);
+    const firstChunk = await guestApp.evaluate(() => globalThis.__firstChunk);
+    assert.match(firstChunk, /^\/seg00[34]\.ts$/, 'start near the room playhead, not at segment zero');
+    await guestPlayer.locator('#startup').waitFor({ state: 'hidden', timeout: 5000 });
     await guestMain.locator('#watch-offer').waitFor({ state: 'hidden' });
     for (const main of [hostMain, guestMain]) await bothReady([main]);
     for (const player of [hostPlayer, guestPlayer]) {

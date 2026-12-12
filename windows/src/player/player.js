@@ -1,4 +1,5 @@
 import Hls from "hls.js";
+import { startupPosition, startupDuration, startupText } from "./startup.js";
 import { parseSubtitles, preferredSubtitle } from "../core/subtitles.js";
 import { time } from "../renderer/model.js";
 import { createLoader, Prefetcher } from "./loader.js";
@@ -36,10 +37,82 @@ let config,
   watchState = { status: "idle" },
   statusTimer = null,
   idleTimer = null;
+let startup = null, loading = true, frameReady = false, initResolved = false;
+let startupTimer = null, frameCallback = null, startupRevision = 0;
+let queuedPosition = null, queuedPlay = false;
+function displayPosition() {
+  return seekTarget ?? queuedPosition ?? (resumePending ? resumePosition : !frameReady
+    ? startupPosition(watchState.bound ? watchState : startup?.watch, startup?.position ?? config?.position ?? 0)
+    : video.currentTime);
+}
+function renderStartup() {
+  const duration = startupDuration(video.duration) ?? startupDuration(config?.duration) ?? startupDuration(startup?.duration);
+  const position = displayPosition();
+  $('current').textContent = startup || config ? time(position) : '--:--';
+  $('duration').textContent = duration == null ? '--:--' : time(duration);
+  $('seek').max = String(duration ?? Math.max(1, position));
+  if (seekTarget == null) $('seek').value = String(position);
+  $('seek').disabled = duration == null || (!initResolved && startup?.watch?.bound === true);
+  $('seek').style.visibility = duration == null ? 'hidden' : '';
+  document.body.classList.toggle('loading', loading);
+  if (!loading) {
+    clearTimeout(startupTimer); startupTimer = null;
+    $('startup').classList.remove('visible');
+    return;
+  }
+  const label = startupText(startup?.phase);
+  if ($('startup-text').textContent !== label) $('startup-text').textContent = label;
+  const inRoom = watchState.bound || startup?.watch?.bound;
+  const context = queuedPosition != null ? 'Переход к' : inRoom ? 'Позиция комнаты ·' : 'Продолжение с';
+  const detail = !frameReady && position > 0 ? `${context} ${time(position)}` : '';
+  if ($('startup-detail').textContent !== detail) $('startup-detail').textContent = detail;
+  if (!$('error').hidden) {
+    clearTimeout(startupTimer); startupTimer = null;
+    $('startup').classList.remove('visible');
+  } else if (!startupTimer && !$('startup').classList.contains('visible')) {
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
+      if (loading && $('error').hidden) $('startup').classList.add('visible');
+    }, 300);
+  }
+}
+function buffering(phase = 'buffer') {
+  loading = true;
+  startup = { ...startup, phase };
+  document.body.classList.remove('idle');
+  renderStartup();
+}
+function observeFrame() {
+  const generation = sourceGeneration;
+  if (!loading) return;
+  const ready = () => {
+    if (generation !== sourceGeneration || !loading || video.readyState < 2 || video.seeking || video.error) return;
+    frameReady = true;
+    loading = false;
+    renderStartup();
+    renderPlaying();
+  };
+  if (video.requestVideoFrameCallback && frameCallback == null) {
+    frameCallback = video.requestVideoFrameCallback(() => {
+      frameCallback = null;
+      ready();
+    });
+  }
+  // A paused seek may present its only frame before Chromium fires seeked.
+  // HAVE_CURRENT_DATA plus a paint cycle covers that case without waiting for play.
+  if ((!video.requestVideoFrameCallback || video.paused) && video.readyState >= 2 && !video.seeking)
+    requestAnimationFrame(() => requestAnimationFrame(ready));
+}
+for (const event of ['loadeddata', 'playing', 'canplay', 'seeked']) video.addEventListener(event, observeFrame);
+for (const event of ['waiting', 'stalled']) video.addEventListener(event, () => {
+  if (!video.ended && !video.error && (event !== 'stalled' || !video.paused && video.readyState < 3)) { buffering(); observeFrame(); }
+});
+setInterval(() => { if (loading) renderStartup(); }, 250);
 const IDLE_MS = 3000;
 function error(e) {
   $("error").textContent = e ? humanMessage(e) : "";
   $("error").hidden = !$("error").textContent;
+  if (loading) renderStartup();
 }
 // Room status plaque (top right): visible with the controls, or 3 s after it changes.
 function showStatus(value) {
@@ -101,7 +174,7 @@ function renderCues() {
   }
 }
 async function save() {
-  if (!config || saving || (!mediaReady && !closing)) return;
+  if (!config || saving || !frameReady) return;
   saving = true;
   try {
     await api.playerSave(
@@ -190,6 +263,10 @@ function pickPreferred() {
 }
 function begin(url, position = 0, autoplay = false) {
   const generation = ++sourceGeneration;
+  if (frameCallback != null) video.cancelVideoFrameCallback?.(frameCallback);
+  frameCallback = null;
+  startup = { ...startup, position: startupPosition(transport.snapshot, position) };
+  frameReady = false; error(''); buffering();
   position = startPosition(transport.snapshot, position);
   fragmentSpeed = new FragmentSpeed();
   recovery?.dispose(); recovery = null;
@@ -203,6 +280,7 @@ function begin(url, position = 0, autoplay = false) {
   video.load();
   transport.setRecovering(false);
   mediaReady = false;
+  observeFrame();
   if (config.local || config.direct) {
     video.src = url;
     video.load();
@@ -211,12 +289,16 @@ function begin(url, position = 0, autoplay = false) {
       refreshUsed = true;
       transport.setRecovering(true);
       try {
+        buffering('refresh');
         const refreshed = await api.playerRefresh();
         if (generation !== sourceGeneration || closing) return;
         config = { ...config, ...refreshed };
         tracks = config.subtitles ?? []; renderTracks(); pickPreferred();
         begin(config.url, mediaReady && video.currentTime > 0 ? video.currentTime : position, true);
-      } catch { transport.setRecovering(false); transport.failed(); error(new Error(STREAM_FAILURE)); }
+      } catch {
+        if (generation !== sourceGeneration || closing) return;
+        transport.setRecovering(false); transport.failed(); error(new Error(STREAM_FAILURE));
+      }
     }, { once: true });
   } else if (Hls.isSupported()) {
     prefetch = new Prefetcher(api);
@@ -230,7 +312,7 @@ function begin(url, position = 0, autoplay = false) {
     recovery = new HlsRecovery({
       hls, url,
       onRecovering: value => {
-        if (value) recoveryReadiness = {};
+        if (value) { recoveryReadiness = {}; buffering(); observeFrame(); }
         else error('');
         transport.setRecovering(value);
       },
@@ -254,6 +336,7 @@ function begin(url, position = 0, autoplay = false) {
         hls.stopLoad(); transport.setRecovering(true);
         (async () => {
           try {
+            buffering('refresh');
             const refreshed = await api.playerRefresh();
             if (generation !== sourceGeneration || closing) return;
             config = { ...config, ...refreshed };
@@ -280,19 +363,39 @@ function begin(url, position = 0, autoplay = false) {
   const loaded = () => {
     if (generation !== sourceGeneration) return;
     mediaReady = true;
-    if (!transport.roomMode && position > 0 && Number.isFinite(video.duration)) {
+    const explicit = queuedPosition != null;
+    position = queuedPosition ?? position;
+    queuedPosition = null;
+    if (!transport.roomMode && (explicit || position > 0) && Number.isFinite(video.duration)) {
       const target = Math.min(position, Math.max(0, video.duration - 1));
-      if (needsInitialSeek(video.currentTime, target)) video.currentTime = target;
+      if (explicit || needsInitialSeek(video.currentTime, target)) video.currentTime = target;
     }
-    if (autoplay && !transport.roomMode) transport.dispatch({ action: 'play' }).catch(error);
+    if ((queuedPlay || autoplay && !resumePending) && !transport.roomMode)
+      transport.dispatch({ action: 'play' }).catch(error);
+    queuedPlay = false;
     transport.tick();
   };
   video.addEventListener("loadedmetadata", loaded, { once: true });
 }
+// A click during the URL lookup must survive loadedmetadata, which would
+// otherwise restore the original bookmark on top of the user's choice.
+async function seekTo(position) {
+  if (transport.roomMode) return transport.dispatch({ action: 'seek', position });
+  if (!initResolved && startup?.watch?.bound) return;
+  resumePending = false;
+  $('resume').hidden = true;
+  if (!mediaReady) {
+    queuedPosition = position;
+    renderStartup();
+    return;
+  }
+  if (!frameReady) startup = { ...startup, position };
+  await transport.dispatch({ action: 'seek', position });
+}
 function seekBy(delta) {
-  const duration = Number.isFinite(video.duration) ? video.duration : video.currentTime + Math.abs(delta);
-  const base = seekTarget ?? video.currentTime;
-  return action(() => transport.dispatch({ action: 'seek', position: Math.max(0, Math.min(duration, base + delta)) }));
+  const base = displayPosition();
+  const duration = startupDuration(video.duration) ?? startupDuration(startup?.duration) ?? base + Math.abs(delta);
+  return action(() => seekTo(Math.max(0, Math.min(duration, base + delta))));
 }
 function setLabel(id, label, hint = label) {
   $(id).setAttribute("aria-label", label);
@@ -302,7 +405,7 @@ function setLabel(id, label, hint = label) {
 // user input); a pause does, because the paused player always shows its controls.
 let shownPlaying = null;
 function renderPlaying() {
-  const playing = transport.intendsToPlay;
+  const playing = loading && watchState.bound ? watchState.state?.paused === false : queuedPlay || transport.intendsToPlay;
   $("toggle").classList.toggle("playing", playing);
   setLabel("toggle", playing ? "Пауза" : "Воспроизвести", (playing ? "Пауза" : "Воспроизвести") + " (пробел)");
   if (playing === shownPlaying) return;
@@ -311,10 +414,20 @@ function renderPlaying() {
   else wake();
 }
 function renderClock() {
-  $("current").textContent = time(seekTarget ?? video.currentTime);
-  $("duration").textContent = time(video.duration);
+  renderStartup();
 }
-$('toggle').onclick = () => action(() => transport.toggle());
+async function togglePlayback() {
+  if (!initResolved && startup?.watch?.bound) return;
+  if (resumePending) await seekTo(resumePosition);
+  if (!mediaReady && !transport.roomMode) {
+    queuedPlay = !queuedPlay;
+    renderPlaying();
+    return;
+  }
+  if (loading && watchState.bound && watchState.state?.paused) return transport.dispatch({ action: 'play' });
+  return transport.toggle();
+}
+$('toggle').onclick = () => action(togglePlayback);
 $('back').onclick = () => seekBy(-10);
 $('forward').onclick = () => seekBy(10);
 let suppressClick = false;
@@ -323,7 +436,7 @@ video.onclick = () => {
   if (suppressClick) { suppressClick = false; return; }
   // Wait briefly so a double click (fullscreen) does not also toggle play/pause.
   clearTimeout(clickTimer);
-  clickTimer = setTimeout(() => { clickTimer = null; action(() => transport.toggle()); }, 220);
+  clickTimer = setTimeout(() => { clickTimer = null; action(togglePlayback); }, 220);
 };
 video.ondblclick = () => {
   clearTimeout(clickTimer);
@@ -340,17 +453,16 @@ video.onpause = () => {
   save();
 };
 video.ontimeupdate = () => {
-  if (seekTarget == null) $('seek').value = String(video.currentTime);
   renderClock();
   renderCues();
 };
 video.ondurationchange = () => {
-  $("seek").max = String(Number.isFinite(video.duration) ? video.duration : 0);
   renderClock();
 };
 video.onerror = () => {
   // hls.js owns MSE errors and its bounded media/network recovery, including the banner.
   if (hls) return;
+  if (config?.direct && (config.hint || config.stored) && !hintReady && !refreshUsed) return;
   transport.failed();
   error(new Error(config?.local
     ? 'Не удалось декодировать этот файл. Кодеки TS/MKV могут не поддерживаться встроенным плеером. Откройте файл во внешнем плеере.'
@@ -358,14 +470,19 @@ video.onerror = () => {
 };
 $('seek').oninput = () => {
   if (transport.roomMode) { seekTarget = Number($('seek').value); renderClock(); }
-  else action(() => transport.dispatch({ action: 'seek', position: Number($('seek').value) }));
+  else {
+    const position = Number($('seek').value);
+    action(() => seekTo(position));
+  }
 };
-$('seek').onchange = () => action(async () => {
+$('seek').onchange = () => {
   const position = seekTarget ?? Number($('seek').value);
   seekTarget = null;
-  if (transport.roomMode) await transport.dispatch({ action: 'seek', position });
-  await save();
-});
+  return action(async () => {
+    if (transport.roomMode) await transport.dispatch({ action: 'seek', position });
+    await save();
+  });
+};
 $('seek').addEventListener('pointercancel', () => { seekTarget = null; });
 $("volume").oninput = () => {
   video.volume = Number($("volume").value);
@@ -430,7 +547,7 @@ for (const node of document.querySelectorAll("#controls .bar button"))
 // (the panel disappearing, subtitles moving, fullscreen, the window moving), so a move counts
 // only when the cursor changed position inside the window.
 function shouldStayVisible() {
-  return !$("menu").hidden || drag || seekTarget != null ||
+  return loading || !$("menu").hidden || drag || seekTarget != null ||
     document.querySelector("dialog[open]") ||
     // The panel hides only when the pointer is away from it: it used to vanish from
     // under a cursor resting on a button, and the button could not be pressed.
@@ -438,6 +555,7 @@ function shouldStayVisible() {
     $("controls").contains(document.activeElement) && document.activeElement !== document.body && document.activeElement.matches(":focus-visible");
 }
 function setIdle(idle) {
+  if (loading) idle = false;
   if (document.body.classList.contains("idle") === idle) return;
   document.body.classList.toggle("idle", idle);
   $("watch-status").classList.toggle("faded", idle);
@@ -584,9 +702,9 @@ function renderWatchMenu(s) {
 }
 for (const [id, position] of [['resume-yes', () => resumePosition], ['resume-no', () => 0]])
   $(id).onclick = () => action(async () => {
-    resumePending = false; $('resume').hidden = true;
-    await transport.dispatch({ action: 'seek', position: position() });
-    await transport.dispatch({ action: 'play' });
+    await seekTo(position());
+    if (mediaReady) await transport.dispatch({ action: 'play' });
+    else { queuedPlay = true; renderPlaying(); }
   });
 document.addEventListener("keydown", (e) => {
   if (document.querySelector('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -603,7 +721,7 @@ document.addEventListener("keydown", (e) => {
   if (![" ", "arrowleft", "arrowright", "arrowup", "arrowdown", "f", "m", "а", "ь"].includes(k)) return;
   e.preventDefault();
   wake();
-  if (k === ' ') action(() => transport.toggle());
+  if (k === ' ') action(togglePlayback);
   if (k === 'arrowleft' || k === 'arrowright') seekBy(k === 'arrowleft' ? -10 : 10);
   if (k === "arrowup" || k === "arrowdown") {
     video.muted = false;
@@ -622,9 +740,11 @@ window.addEventListener("beforeunload", () => {
   if (hls) hls.destroy();
 });
 api.subscribe((state) => {
+  if (state.startup && !initResolved) { ++startupRevision; startup = state.startup; renderStartup(); }
   if (state.watch) {
     const wasBound = watchState.bound;
     watchState = state.watch;
+    if (startup && initResolved) startup = { ...startup, watch: state.watch };
     transport.update(state.watch);
     renderPlaying();
     renderWatchMenu(state.watch);
@@ -632,6 +752,7 @@ api.subscribe((state) => {
     if (transport.roomMode) { resumePending = false; $('resume').hidden = true; }
     if (state.watch.bound && state.watch.state) $('speed').value = String(state.watch.state.rate);
     else if (!transport.roomMode && prefs.speed) $('speed').value = String(prefs.speed);
+    renderStartup();
   }
   if (state.playerError) error(state.playerError);
   const external = state.items?.find((i) => i.id === externalId);
@@ -651,9 +772,16 @@ api.onPlayerClose(async () => {
   await save();
   await api.playerWindow("close");
 });
+renderStartup();
+const initialStartupRevision = startupRevision;
+const startupRequest = api.playerStartup();
+Promise.resolve(startupRequest).then(value => {
+  if (!initResolved && value && startupRevision === initialStartupRevision) { startup = value; renderStartup(); }
+}).catch(error);
 api
   .playerInit()
   .then((value) => {
+    initResolved = true;
     config = value;
     prefs = {
       speed: 1,
@@ -671,7 +799,8 @@ api
     $("language").value = prefs.subtitleLanguage ?? "";
     $("speed").value = String(prefs.speed);
     video.playbackRate = transport.soloRate = prefs.speed;
-    watchState = config.watch ?? { status: 'idle' };
+    watchState = watchState.bound ? watchState : config.watch ?? { status: 'idle' };
+    if (startup) startup = { ...startup, watch: watchState };
     transport.update(watchState);
     renderWatchMenu(watchState);
     $("external").textContent = config.local
@@ -682,8 +811,8 @@ api
       : "Видео будет скачано и открыто в системном плеере";
     $("download").hidden = !config.canDownload;
     resumePosition = config.position ?? 0;
-    resumePending = !transport.roomMode && resumePosition > 5;
-    begin(config.url, resumePosition);
+    resumePending = !transport.roomMode && queuedPosition == null && !queuedPlay && resumePosition > 5;
+    begin(config.url, queuedPosition ?? resumePosition);
     renderPlaying();
     if (resumePending) {
       $("resume-label").textContent =

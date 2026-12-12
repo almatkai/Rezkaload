@@ -41,8 +41,9 @@ try {
       "0:v:0",
       "-map",
       "0:a:0?",
-      "-c",
-      "copy",
+      // Re-encode the loop so each two-second segment begins with a decodable keyframe.
+      "-c:v", "libx264", "-preset", "ultrafast", "-g", "48",
+      "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "aac",
       "-f",
       "hls",
       "-hls_time",
@@ -85,6 +86,16 @@ try {
       globalThis.__rezkaloadTestRequests = [];
       const fake = async (value, options = {}) => {
         const url = new URL(value);
+        if (url.pathname === '/media.m3u8' && globalThis.__holdProbe) {
+          const probe = globalThis.__holdProbe;
+          globalThis.__holdProbe = null;
+          await probe;
+          return new Response('Expired', { status: 403 });
+        }
+        if (url.hostname === 'fixture.test' && globalThis.__holdLookup) await globalThis.__holdLookup;
+        if (url.pathname.endsWith('.ts') && globalThis.__holdFragment) {
+          await globalThis.__holdFragment;
+        }
         let body,
           mime = "text/plain";
         if (url.pathname === "/search/") {
@@ -248,6 +259,57 @@ try {
     "subtitles saved next to downloaded clip",
   );
   assert.ok(completed.actualStart >= 0 && completed.actualStart <= 3);
+  // Hold each network stage independently. The window must be usable even
+  // before the stored URL is checked and the fallback catalog lookup finishes.
+  await player.evaluate(() => window.rezka.playerSave(8, 12, {}));
+  await app.evaluate(() => {
+    globalThis.__holdProbe = new Promise(resolve => { globalThis.__releaseProbe = resolve; });
+    globalThis.__holdLookup = new Promise(resolve => { globalThis.__releaseLookup = resolve; });
+    globalThis.__holdFragment = new Promise(resolve => { globalThis.__releaseFragment = resolve; });
+  });
+  const nextPlayer = app.waitForEvent('window', { timeout: 5000 });
+  const opening = main.evaluate(id => window.rezka.play(id), online.id);
+  const resuming = await nextPlayer;
+  resuming.on('pageerror', error => errors.push(error.message));
+  const checkStage = async label => {
+    await resuming.locator('#startup').getByText(label, { exact: true }).waitFor({ timeout: 4000 });
+    assert.equal(await resuming.locator('#current').textContent(), '00:08');
+    assert.equal(Number(await resuming.locator('#seek').inputValue()), 8);
+    assert.equal(await resuming.locator('#duration').textContent(), '00:12');
+  };
+  await checkStage('Проверяем ссылку…');
+  await app.evaluate(() => globalThis.__releaseProbe());
+  await checkStage('Обновляем ссылку…');
+  if (process.env.REZKALOAD_SCREENSHOTS) {
+    await mkdir(process.env.REZKALOAD_SCREENSHOTS, { recursive: true });
+    await resuming.screenshot({ path: path.join(process.env.REZKALOAD_SCREENSHOTS, 'startup.png') });
+  }
+  await app.evaluate(() => globalThis.__releaseLookup());
+  await opening;
+  await checkStage('Загрузка видео…');
+  await app.evaluate(() => globalThis.__releaseFragment());
+  await resuming.waitForFunction(() => document.querySelector('video').readyState >= 2, undefined, { timeout: 8000 });
+  await resuming.locator('#startup').waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await resuming.locator('#current').textContent(), '00:08');
+  await resuming.locator('#resume-yes').click();
+  await resuming.waitForFunction(() => {
+    const video = document.querySelector('video');
+    return !video.paused && video.currentTime > 8.1 && video.currentTime < 10;
+  }, undefined, {timeout: 5000});
+  await resuming.close();
+  // Closing a pending lookup must not resurrect the window or reset history.
+  await app.evaluate(() => {
+    globalThis.__holdProbe = new Promise(resolve => { globalThis.__releaseProbe = resolve; });
+  });
+  const pendingWindow = app.waitForEvent('window', { timeout: 5000 });
+  const pendingOpen = main.evaluate(id => window.rezka.play(id), online.id);
+  const pending = await pendingWindow;
+  await pending.locator('#startup').getByText('Проверяем ссылку…').waitFor({timeout: 4000});
+  await pending.close();
+  await app.evaluate(() => globalThis.__releaseProbe());
+  await pendingOpen;
+  const history = (await main.evaluate(() => window.rezka.snapshot())).items.find(i => i.id === online.id);
+  assert.ok(history.playbackPosition >= 8, 'pending window left the bookmark intact');
   assert.deepEqual(errors, []);
   await main.locator("#query").fill("https://fixture.test/series.html");
   await main.locator("#find").click();

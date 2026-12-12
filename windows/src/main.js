@@ -141,8 +141,12 @@ function reportViewing() {
 }
 function broadcastWatch() {
   reportViewing();
-  for (const [id, entry] of windows)
-    if (!entry.win.isDestroyed()) entry.win.webContents.send('rezka:change', { watch: watchView(id) });
+  for (const [id, entry] of windows) {
+    if (entry.win.isDestroyed()) continue;
+    // Follow a moving room, including seeks made during a slow URL lookup.
+    const change = entry.startup?.watchKey ? { startup: startupView(id) } : { watch: watchView(id) };
+    entry.win.webContents.send('rezka:change', change);
+  }
 }
 function unbindWatchPlayer() {
   const previous = watchPlayer, s = watch.snapshot();
@@ -266,11 +270,16 @@ watch.on('change', (s) => {
   }
   broadcastWatch();
 });
-function prepareOffer(media, key) {
-  return offerPreparation.get(key, async signal => {
+function prepareOffer(media, key, onPhase) {
+  return offerPreparation.get(key, async (signal, phase) => {
+    const checking = media.stream && !hintFallbackEpochs.has(key);
+    phase(checking ? 'check' : 'search');
     const started = Date.now();
     try {
-      const result = await resolveOfferedSource(provider.http, media, () => resolve(media, signal, true),
+      const result = await resolveOfferedSource(provider.http, media, () => {
+        if (checking) phase('refresh');
+        return resolve(media, signal, true);
+      },
         { signal, validateURL: webURL, skipHint: hintFallbackEpochs.has(key), log: event => logWatch('session', event) });
       logWatch('session', { event: 'prepare', ok: true, hint: Boolean(result.hint), ms: Date.now() - started });
       return result;
@@ -278,7 +287,7 @@ function prepareOffer(media, key) {
       logWatch('session', { event: 'prepare', ok: false, hint: false, ms: Date.now() - started });
       throw error;
     }
-  });
+  }, onPhase);
 }
 function startAccepted(key) {
   if (key !== watchMediaKey) return;
@@ -302,14 +311,7 @@ async function acceptOffer(owner) {
   offerOpening = true; watchSourceError = ''; offerDismissed = '';
   broadcastWatch();
   try {
-    let resolved;
-    try { resolved = await prepareOffer(s.media, key); }
-    catch (error) {
-      controller.signal.throwIfAborted();
-      if (key !== watchMediaKey || watch.snapshot().status !== 'connected') throw error;
-      resolved = await prepareOffer(s.media, key);
-    }
-    const id = await streamPlayer({ ...s.media, format: 'mp4' }, { signal: controller.signal, watchKey: key, resolved });
+    const id = await streamPlayer({ ...s.media, format: 'mp4' }, { controller, watchKey: key });
     if (id) startAccepted(key);
   } catch (error) {
     if (!controller.signal.aborted && watchMediaKey === key) watchSourceError = sourceErrorText(error);
@@ -463,7 +465,9 @@ function secureWindow(role, options = {}) {
     }
   });
   win.on("closed", () => {
+    const startup = windows.get(windowId)?.startup;
     windows.delete(windowId);
+    startup?.controller.abort();
     sourceCache.delete(windowId);
     const p = players.get(windowId);
     if (p) {
@@ -523,6 +527,7 @@ async function localPlayer(file, entry, { watchKey } = {}) {
     subtitles,
     requests: new Map(),
     position: entry?.playbackPosition ?? prefs.positions[key]?.position ?? 0,
+    duration: entry?.playbackDuration ?? prefs.positions[key]?.duration,
   });
   activatePlayer(win.webContents.id);
   return win.webContents.id;
@@ -575,52 +580,105 @@ async function resolve(spec, signal, timing = false) {
 async function openHistory(entry) {
   return streamPlayer(entry.spec, { historyEntry: entry });
 }
-async function streamPlayer(spec, { signal, watchKey, resolved, historyEntry } = {}) {
+// A window can show the bookmark before a source exists. Only ready players go
+// into players: file grants, media requests and sharing all assume a valid URL.
+function startupView(id) {
+  const startup = windows.get(id)?.startup;
+  const p = players.get(id);
+  if (!startup && !p) return null;
+  const watchState = watchView(id);
+  if (startup?.watchKey && startup.watchKey === watchMediaKey) watchState.bound = true;
+  const room = watchState.bound && watchState.state;
+  return {
+    phase: startup?.phase ?? 'buffer',
+    position: room ? watchWire.timeline(room, Date.now() + (watchState.clockOffset ?? 0)).position
+      : startup?.position ?? p.position,
+    duration: (room && (watchState.media?.stream?.duration ?? watchState.peers.find(peer => peer.duration)?.duration))
+      || startup?.duration || p?.duration || null,
+    watch: watchState,
+  };
+}
+async function streamPlayer(spec, { controller = new AbortController(), watchKey, resolved, historyEntry } = {}) {
   const openedAt = Date.now();
   spec = specValidate(spec);
-  resolved ??= historyEntry ? await historySource(provider.http, historyEntry, () => resolve(spec, signal), { signal, validateURL: webURL })
-    : { ...await resolve(spec, signal, Boolean(watchKey)), openSource: 'resolved' };
-  const { source, quality } = resolved;
-  const msToSource = Date.now() - openedAt;
-  const hint = resolved?.hint ? source : null;
-  if (signal?.aborted || watchKey && watchKey !== watchMediaKey) return;
   const key = `stream:${createHash("sha256")
     .update(JSON.stringify([spec.pageURL, spec.folderTitles, spec.voiceTitle]))
     .digest("hex")}`;
-  const history = await queue.recordStream(spec, { ...source, url: quality.url });
-  if (signal?.aborted || watchKey && watchKey !== watchMediaKey) return;
+  const previous = historyEntry ?? queue.items.find(i => i.status === 'streamed' && sameCatalog(i.spec, spec));
   const win = secureWindow("player", {
-    width: 1000,
-    height: 680,
-    minWidth: 420,
-    minHeight: 300,
-    backgroundColor: "#000000",
+    width: 1000, height: 680, minWidth: 420, minHeight: 300, backgroundColor: "#000000",
   });
-  players.set(win.webContents.id, {
-    key,
-    itemId: history.id,
-    spec,
-    title: [spec.title, ...spec.folderTitles, spec.voiceTitle]
-      .filter(Boolean)
-      .join(" — "),
-    url: webURL(quality.url),
-    referer: source.referer,
-    subtitles: source.subtitles ?? [],
-    duration: source.duration,
-    hintKey: hint ? watchKey : null,
-    stored: Boolean(resolved.stored),
-    openTiming: !watchKey ? { openedAt, msToSource, source: resolved.openSource ?? 'resolved' } : null,
-    directToken: (hint || resolved.stored) && !playlistPath(quality.url) ? randomUUID() : null,
-    firstReady: false,
-    requests: new Map(),
-    position: historyEntry?.playbackPosition ?? history.playbackPosition ?? prefs.positions[key]?.position ?? 0,
-  });
-  activatePlayer(win.webContents.id);
-  if (watchKey === watchMediaKey && watchKey) {
-    bindWatchPlayer(win.webContents.id);
-    if (watchTiming?.key === watchKey) logWatch('session', { event: 'player-open', msSinceAccept: Date.now() - watchTiming.accepted });
+  const id = win.webContents.id, entry = windows.get(id);
+  const { signal } = controller;
+  const ready = Promise.withResolvers();
+  const checking = historyEntry?.url || (watchKey && watch.snapshot().media?.stream);
+  const startup = entry.startup = {
+    controller, watchKey, ready: ready.promise,
+    position: previous?.playbackPosition ?? prefs.positions[key]?.position ?? 0,
+    duration: resolved?.source.duration ?? previous?.playbackDuration ?? prefs.positions[key]?.duration,
+    phase: resolved ? 'buffer' : checking ? 'check' : 'search',
+  };
+  const phase = value => {
+    if (signal.aborted || win.isDestroyed() || entry.startup !== startup || startup.phase === value) return;
+    startup.phase = value;
+    win.webContents.send('rezka:change', { startup: startupView(id) });
+  };
+  const cancel = () => {
+    if (watchKey && watchResolve === controller) offerPreparation.cancel();
+    if (!win.isDestroyed()) win.destroy();
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    if (watchKey) {
+      const media = watch.snapshot().media;
+      try { resolved = await prepareOffer(media, watchKey, phase); }
+      catch (error) {
+        signal.throwIfAborted();
+        if (watchKey !== watchMediaKey || watch.snapshot().status !== 'connected') throw error;
+        resolved = await prepareOffer(media, watchKey, phase);
+      }
+    } else if (historyEntry) {
+      resolved = await historySource(provider.http, historyEntry, () => {
+        if (historyEntry.url) phase('refresh');
+        return resolve(spec, signal);
+      }, { signal, validateURL: webURL });
+    } else if (!resolved) {
+      resolved = { ...await resolve(spec, signal), openSource: 'resolved' };
+    }
+    signal.throwIfAborted();
+    const { source, quality } = resolved;
+    const msToSource = Date.now() - openedAt;
+    startup.duration = source.duration ?? startup.duration;
+    phase('buffer');
+    const history = await queue.recordStream(spec, { ...source, url: quality.url });
+    signal.throwIfAborted();
+    if (watchKey && watchKey !== watchMediaKey) return;
+    players.set(id, {
+      key, itemId: history.id, spec,
+      title: [spec.title, ...spec.folderTitles, spec.voiceTitle].filter(Boolean).join(" — "),
+      url: webURL(quality.url), referer: source.referer, subtitles: source.subtitles ?? [],
+      duration: source.duration ?? history.playbackDuration,
+      hintKey: resolved.hint ? watchKey : null,
+      stored: Boolean(resolved.stored) || resolved.openSource === 'cached',
+      openTiming: !watchKey ? { openedAt, msToSource, source: resolved.openSource ?? 'resolved' } : null,
+      directToken: (resolved.hint || resolved.stored) && !playlistPath(quality.url) ? randomUUID() : null,
+      firstReady: false, requests: new Map(), position: startup.position,
+    });
+    entry.startup = null;
+    activatePlayer(id);
+    if (watchKey) {
+      bindWatchPlayer(id);
+      if (watchTiming?.key === watchKey) logWatch('session', { event: 'player-open', msSinceAccept: Date.now() - watchTiming.accepted });
+    }
+    return id;
+  } catch (error) {
+    if (!signal.aborted) throw error;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    entry.startup = null;
+    if (!players.has(id) && !win.isDestroyed()) win.destroy();
+    ready.resolve();
   }
-  return win.webContents.id;
 }
 async function boundedFetch(
   url,
@@ -1141,7 +1199,10 @@ function installIPC() {
       throw Error("Готовый файл не найден");
     shell.showItemInFolder(i.filePath);
   });
-  handle("playerInit", ["player"], (e) => {
+  handle("playerStartup", ["player"], (e) => startupView(e.sender.id));
+  handle("playerInit", ["player"], async (e) => {
+    const startup = windows.get(e.sender.id)?.startup;
+    if (startup) await startup.ready;
     const p = player(e);
     return {
       title: p.title,
@@ -1152,6 +1213,7 @@ function installIPC() {
       stored: Boolean(p.stored),
       subtitles: p.subtitles,
       position: p.position,
+      duration: p.duration ?? null,
       preferences: prefs.player,
       canDownload: Boolean(p.spec),
       watch: watchView(e.sender.id),

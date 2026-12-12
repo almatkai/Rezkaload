@@ -11,6 +11,7 @@ struct PlayerStateHarness {
     @MainActor static func main() async {
         do {
             let server = URL(string: CommandLine.arguments[1])!
+            try await testRoomStartup(server)
             try await testHistoryRefresh(server)
             try await testAutomaticRecovery(server)
             try await testFailureDuringPlayback(server)
@@ -257,10 +258,39 @@ struct PlayerStateHarness {
         }
     }
 
+    @MainActor static func testRoomStartup(_ server: URL) async throws {
+        let env = try Environment(server)
+        defer { env.cleanup() }
+        let descriptor = WatchMedia(kind: "local", title: "Room video", duration: 90, fingerprint: "fixture")
+        env.player.setWatchManaged(true)
+        env.player.beginWatchOpening(descriptor, position: 42, checking: false)
+        try require(env.player.startupPosition == 42 && env.player.duration == 90, "Room target and known duration appear before item")
+        env.player.updateRoomStartupPosition(44)
+        try require(env.player.startupPosition == 44, "Room target remains current during resolution")
+        try require(env.player.startupCaption == "Позиция комнаты · 00:44", "Room caption takes priority over bookmark")
+        let source = StreamItem(id: "room-test", title: descriptor.title, url: server.appendingPathComponent("video.m3u8"), duration: 90)
+        env.player.stream(source, downloadItemID: env.record.id, watchTogether: true)
+        try require(env.player.startupPosition == 44, "The room takes priority over the 20s bookmark")
+        try await wait("HLS positioned at room time before playback") {
+            let av = env.player.player
+            return av.currentItem?.status == .readyToPlay && abs(av.currentTime().seconds - 44) < 0.2
+                && (av.currentItem?.loadedTimeRanges.contains { CMTimeRangeContainsTime($0.timeRangeValue, time: av.currentTime()) } ?? false)
+        }
+        try require(env.player.player.rate == 0, "Preparation cannot start a paused room")
+        env.player.displayedFirstFrame()
+        try require(env.player.startupStage == nil, "A frame at the target clears the loading indicator")
+        env.player.showWatchSourceFailure()
+        env.player.displayedFirstFrame()
+        try require(env.player.playbackError != nil, "First frame cannot dismiss a source error")
+    }
+
     @MainActor static func testHistoryRefresh(_ server: URL) async throws {
         let env = try Environment(server)
         defer { env.cleanup() }
         env.player.streamItem(env.record)
+        try require(env.player.startupPosition == 20, "History exposes bookmark before source resolution")
+        try require(env.player.startupStage != nil, "History exposes its real loading stage")
+        try require(env.downloads.downloadHistory[0].playbackPosition == 20, "Opening preserves bookmark")
         try require(env.player.isRefreshingSource, "History must resolve its durable page, not trust the stored CDN URL")
         try await wait("fresh stream resumes at saved bookmark") {
             env.player.player.currentItem?.status == .readyToPlay && env.player.player.currentTime().seconds >= 19

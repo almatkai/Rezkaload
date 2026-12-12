@@ -10,6 +10,9 @@ struct PlayerView: View {
     @ObservedObject var watch: WatchTogetherController
     @Environment(\.openWindow) private var openWindow
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showsStartup = false
+
     var body: some View {
         Group {
             if player.isFloating {
@@ -22,12 +25,44 @@ struct PlayerView: View {
                 ZStack {
                     if player.hasVideo { PlayerStage(player: player, watch: watch) }
                     else { Color.black }
-                    if player.isRefreshingSource {
-                        VStack(spacing: 12) {
-                            ProgressView().controlSize(.large)
-                            Text("Обновляем ссылку на видео…").foregroundStyle(.secondary)
-                        }
-                    } else if let error = player.playbackError {
+                    if player.playbackError == nil, let stage = player.startupStage {
+                        VStack(spacing: 10) {
+                            Group {
+                                if reduceMotion {
+                                    Image(systemName: "hourglass").font(.system(size: 16))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                } else {
+                                    ProgressView().controlSize(.regular)
+                                        .environment(\.colorScheme, .dark)
+                                        .tint(.white.opacity(0.85))
+                                }
+                            }.frame(width: 20, height: 20)
+                            VStack(spacing: 4) {
+                                Text(stage)
+                                    .font(.system(size: 13)).foregroundStyle(.white.opacity(0.9))
+                                if let caption = player.startupCaption {
+                                    Text(caption).font(.system(size: 12)).foregroundStyle(.white.opacity(0.55))
+                                }
+                            }
+                        }.frame(maxWidth: 360).opacity(showsStartup ? 1 : 0)
+                            .allowsHitTesting(false).transition(.opacity)
+                    }
+                    if player.startupStage != nil, player.playbackError == nil {
+                        VStack {
+                            Spacer()
+                            HStack(spacing: 12) {
+                                Text(player.startupPosition.map(PlaybackResume.clock) ?? "--:--")
+                                if let duration = player.duration, duration.isFinite, duration > 0 {
+                                    ProgressView(value: min(max(player.startupPosition ?? 0, 0), duration), total: duration)
+                                        .progressViewStyle(.linear).tint(.white.opacity(0.45))
+                                } else { Spacer() }
+                                Text(player.duration.flatMap { $0.isFinite && $0 > 0 ? PlaybackResume.clock($0) : nil } ?? "--:--")
+                            }.font(.system(size: 12).monospacedDigit()).foregroundStyle(.white.opacity(0.7))
+                                .padding(.horizontal, 24).padding(.bottom, 16)
+                        }.allowsHitTesting(false)
+                            .transaction { $0.animation = nil }
+                    }
+                    if let error = player.playbackError {
                         VStack(spacing: 12) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 36))
@@ -62,6 +97,14 @@ struct PlayerView: View {
             Button { watch.showsSheet = true } label: { Label("Смотреть вместе", systemImage: "person.2") }
         }
         .sheet(isPresented: $watch.showsSheet) { WatchTogetherView(watch: watch) }
+        .task(id: player.startupStage != nil) {
+            showsStartup = false
+            guard player.startupStage != nil else { return }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { showsStartup = true }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: player.startupStage == nil)
         .navigationTitle(player.title)
         .onAppear {
             player.windowOpened()
@@ -83,7 +126,7 @@ private struct PlayerStage: View {
     @State private var hideButton: Task<Void, Never>?
 
     var body: some View {
-        PlayerSurface(player: player.player, subtitles: player.subtitles, watch: watch)
+        PlayerSurface(player: player.player, subtitles: player.subtitles, watch: watch, isStarting: player.startupStage != nil, onFirstFrame: { player.displayedFirstFrame() })
             .overlay(alignment: .topLeading) {
                 Button { player.enterFloating() } label: {
                     Image(systemName: "pip.enter")
@@ -123,12 +166,28 @@ struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
     var subtitles: SubtitleController?
     var watch: WatchTogetherController?
+    var isStarting = false
+    var onFirstFrame: (() -> Void)?
 
     @MainActor final class Coordinator {
         let pinch = PinchToFullScreen()
         var menu: SubtitleMenu?
         var roomMenu: WatchGearMenu?
         var overlay: SubtitleOverlayView?
+        var frameObservation: NSKeyValueObservation?
+        var frameTask: Task<Void, Never>?
+        var needsFirstFrame = false
+        var onFirstFrame: (() -> Void)?
+
+        func signalFirstFrameIfNeeded(_ view: AVPlayerView) {
+            guard needsFirstFrame, view.isReadyForDisplay, frameTask == nil else { return }
+            frameTask = Task { @MainActor [weak self, weak view] in
+                guard let self else { return }
+                defer { self.frameTask = nil }
+                guard !Task.isCancelled, self.needsFirstFrame, view?.isReadyForDisplay == true else { return }
+                self.onFirstFrame?()
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -136,10 +195,15 @@ struct PlayerSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> AVPlayerView {
         let view = PlayerSurfaceView()
         view.player = player
+        context.coordinator.needsFirstFrame = isStarting
+        context.coordinator.onFirstFrame = onFirstFrame
+        context.coordinator.frameObservation = view.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak coordinator = context.coordinator] view, _ in
+            Task { @MainActor [weak view] in if let view { coordinator?.signalFirstFrameIfNeeded(view) } }
+        }
 
         // The default/inline controls add a full-frame dimming scrim on macOS 26.
         // Floating controls keep their own background without darkening the movie.
-        view.controlsStyle = .floating
+        view.controlsStyle = isStarting ? .none : .floating
         view.videoGravity = .resizeAspect
         view.allowsPictureInPicturePlayback = false
         context.coordinator.pinch.attach(to: view)
@@ -149,8 +213,12 @@ struct PlayerSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        if nsView.controlsStyle != .floating { nsView.controlsStyle = .floating }
+        let style: AVPlayerViewControlsStyle = isStarting ? .none : .floating
+        if nsView.controlsStyle != style { nsView.controlsStyle = style }
+        context.coordinator.needsFirstFrame = isStarting
+        context.coordinator.onFirstFrame = onFirstFrame
         context.coordinator.roomMenu?.refresh()
+        context.coordinator.signalFirstFrameIfNeeded(nsView)
     }
 
     /// Between the picture and AVKit's panel, so the panel stays clickable.
@@ -167,6 +235,8 @@ struct PlayerSurface: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: AVPlayerView, coordinator: Coordinator) {
+        coordinator.frameTask?.cancel()
+        coordinator.frameObservation?.invalidate()
         coordinator.pinch.detach()
         coordinator.overlay?.detach()
         coordinator.menu = nil
