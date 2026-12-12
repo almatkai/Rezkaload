@@ -44,6 +44,7 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
       const { HTTPClient } = require(data.module);
       const fake = async (value, options = {}) => {
         const url = new URL(value);
+        if (globalThis.__offlineMedia && url.hostname === 'media.fixture.test') return new Response('', { status: 503 });
         let body, mime = 'text/plain';
         if (url.pathname.endsWith('/api/playlist/load')) {
           body = JSON.stringify({ success: true, data: { file: 'https://media.fixture.test/master.m3u8', duration: 20 } }); mime = 'application/json';
@@ -67,7 +68,7 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
       const env = { ...process.env, REZKALOAD_DATA_DIR: path.join(temp, profile), REZKALOAD_SMOKE: '1' };
       delete env.ELECTRON_RUN_AS_NODE;
       const app = await electron.launch({ args: [appDir], env, timeout: 30000 }); apps.add(app);
-      app.on('window', win => win.on('pageerror', e => errors.push(e.message)));
+      app.on('window', win => win.on('pageerror', e => errors.push(e.stack ?? e.message)));
       const main = await app.firstWindow();
       await main.locator('#watch-open').waitFor();
       await fakeProvider(app);
@@ -204,7 +205,9 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
       catch (e) { return e.message; }
     });
     assert.equal(oldRevision, '');
-    await hostMain.waitForFunction(() => window.__watch?.state.reason === 'seek');
+    // Auto-start may immediately replace the seek reason with play; the resulting
+    // playhead, rather than a transient reason, is the observable outcome.
+    await hostPlayer.waitForFunction(() => document.querySelector('video').currentTime < 2);
     await bothReady([hostMain, guestMain]);
     const stale = await hostPlayer.evaluate(async () => {
       const s = await window.rezka.watchState();
@@ -212,6 +215,13 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
       catch (e) { return e.message; }
     });
     assert.equal(stale, 'Состояние обновилось. Повторите действие.');
+    // Accepting an offer can auto-start playback. Establish the paused state that
+    // the subtitle/panel checks and the following toggle explicitly exercise.
+    await hostPlayer.evaluate(async () => {
+      const s = await window.rezka.watchState();
+      await window.rezka.watchControl({ action: 'pause', epoch: s.epoch, revision: s.state.revision });
+    });
+    for (const player of [hostPlayer, guestPlayer]) await player.waitForFunction(() => document.querySelector('video').paused);
     // Paused panel + subtitles lifted above it.
     await guestApp.evaluate(({ dialog }, file) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }); }, srt);
     await wake(guestPlayer);
@@ -317,7 +327,7 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     // Opening another player unbinds and pauses the old one; the replacement plays solo, and the
     // guest keeps watching the room's video (a viewer who steps away never stops the others).
     const replaced = hostApp.waitForEvent('window');
-    await hostMain.evaluate(spec => window.rezka.play(spec), spec);
+    await hostMain.evaluate(spec => window.rezka.play(spec), { ...spec, pageURL: 'https://fixture.test/replacement.html' });
     const replacement = await replaced;
     await ready(replacement);
     await hostPlayer.waitForFunction(() => document.querySelector('video').paused);
@@ -340,8 +350,6 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     const guestPlayer2 = await second;
     await ready(guestPlayer2); await muted(guestPlayer2);
     await bothReady([hostMain, guestMain]);
-    await wake(replacement);
-    await replacement.locator('#toggle').click();
     for (const player of [replacement, guestPlayer2]) await player.waitForFunction(() => !document.querySelector('video').paused);
     // v2 media null: host «Смотреть одному» → the guest player unbinds and stops syncing.
     await wake(replacement);
@@ -391,8 +399,6 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     assert.deepEqual(Object.keys(localState.media).sort(), ['duration', 'fingerprint', 'kind', 'title']);
     assert.equal(localState.sourceError, '');
     for (const player of [hostLocal, guestLocal]) await muted(player);
-    await wake(hostLocal);
-    await hostLocal.locator('#toggle').click();
     for (const player of [hostLocal, guestLocal]) await player.waitForFunction(() => !document.querySelector('video').paused && document.querySelector('video').currentTime > .3);
     await wake(guestLocal);
     await guestLocal.locator('#toggle').click();
@@ -405,11 +411,13 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await guestApp.evaluate(async (_electron, module) => {
       const require = process.getBuiltinModule('module').createRequire(module);
       const { Provider } = require(module);
+      globalThis.__offlineMedia = true;
       globalThis.__catalog = Provider.prototype.catalog;
       Provider.prototype.catalog = async () => { throw Error('Fixture source unavailable'); };
     }, path.join(root, 'src/core/provider.js'));
+    const finalSpec = { ...spec, pageURL: 'https://fixture.test/final.html' };
     const finalOpened = hostApp.waitForEvent('window');
-    await hostMain.evaluate(spec => window.rezka.play(spec), spec);
+    await hostMain.evaluate(spec => window.rezka.play(spec), finalSpec);
     const finalPlayer = await finalOpened;
     await ready(finalPlayer); await muted(finalPlayer);
     await hostMain.evaluate(() => window.rezka.watchShare());
@@ -424,6 +432,7 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await capture(guestApp, guestMain, 'offer-card-error.png');
     await guestApp.evaluate(async (_electron, module) => {
       const require = process.getBuiltinModule('module').createRequire(module);
+      globalThis.__offlineMedia = false;
       require(module).Provider.prototype.catalog = globalThis.__catalog;
     }, path.join(root, 'src/core/provider.js'));
     const retried = guestApp.waitForEvent('window');
@@ -432,9 +441,41 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     await ready(guestPlayer);
     await bothReady([hostMain, guestMain]);
 
+    await finalPlayer.waitForFunction(() => !document.querySelector('video').paused);
+    await wake(finalPlayer);
+    await finalPlayer.locator('#toggle').click();
+    await guestPlayer.waitForFunction(() => document.querySelector('video').paused);
+    // Save a resumable point below the end of the short fixture.
+    await wake(finalPlayer);
+    await finalPlayer.locator('#seek').evaluate(input => { input.value = '8'; input.dispatchEvent(new Event('change')); });
+    for (const player of [finalPlayer, guestPlayer]) await player.waitForFunction(() => {
+      const v = document.querySelector('video'); return !v.seeking && Math.abs(v.currentTime - 8) < .2;
+    });
+
+    // Close the guest window normally so the player saves its last frame before quitting.
+    const guestData = path.join(temp, 'profile1');
+    const guestClosed = guestPlayer.waitForEvent('close');
+    const guestWindow = await guestApp.browserWindow(guestPlayer);
+    await guestWindow.evaluate(win => win.close());
+    await guestClosed;
+    await hostMain.waitForFunction(() => window.__watch.media && window.__watch.peers.some(p => !p.isHost && p.viewing === false));
+    const savedFilm = JSON.parse(await readFile(path.join(guestData, 'queue.json'), 'utf8')).items.find(i => i.spec.pageURL === finalSpec.pageURL);
+    assert.ok(Math.abs(savedFilm.playbackPosition - 8) < .2, 'position on close: ' + savedFilm.playbackPosition);
+    // Reopen while the host is still watching. A crash with an open player must
+    // not leave the guest marked as watching after the next launch.
+    const reopened = guestApp.waitForEvent('window');
+    await guestMain.locator('#offer-accept').click();
+    const reopenedPlayer = await reopened;
+    // With this fixture the next HLS fragment starts at 8.125s. A seek to
+    // 8s must have data on the near side of that boundary even while paused.
+    await ready(reopenedPlayer);
+    await reopenedPlayer.waitForFunction(() => {
+      const v = document.querySelector('video');
+      return v.paused && !v.seeking && Math.abs(v.currentTime - 8) < .1;
+    });
+    await bothReady([hostMain, guestMain]);
     // Guest crashes (no leave): its reservation stays disconnected. On the next start the
     // remembered partner reconnects by itself and the join replaces that reservation.
-    const guestData = path.join(temp, 'profile1');
     const mark = await hostMain.evaluate(() => window.__watch.state.revision);
     guestApp.process().kill('SIGKILL');
     apps.delete(guestApp);
@@ -446,6 +487,40 @@ test('watch v2 Electron: invite join, remembered partner, offer card → Под�
     assert.equal(await guestMain.locator('#watch-presence').textContent(), 'Вместе с Создатель');
     await guestMain.locator('#watch-offer').waitFor();
     assert.equal(guestApp.windows().length, 1, 'reconnect never auto-opens a player');
+
+    // After restart the guest has no player. Closing the last host player removes
+    // the offer, but keeps the guest's online film and progress across the restart.
+    await finalPlayer.close();
+    for (const main of [hostMain, guestMain]) {
+      await main.waitForFunction(() => window.__watch?.status === 'connected' && window.__watch.media === null && !window.__watch.offer && !window.__watch.session);
+      await main.locator('#watch-offer').waitFor({ state: 'hidden' });
+      await main.locator('#watch-session').waitFor({ state: 'hidden' });
+    }
+    const online = (await guestMain.evaluate(() => window.rezka.snapshot())).items.filter(item => item.status === 'streamed' && item.spec?.pageURL === finalSpec.pageURL);
+    assert.equal(online.length, 1, 'guest keeps one online film after both players close');
+    assert.equal(online[0].playbackPosition, savedFilm.playbackPosition, 'bookmark survives restart');
+    assert.ok(online[0].playbackDuration > 8, 'guest duration: ' + online[0].playbackDuration);
+    assert.equal(await guestMain.locator('#mode').inputValue(), 'all');
+    for (const key of ['title', 'year', 'folderTitles', 'voiceTitle', 'qualityHeight'])
+      assert.deepEqual(online[0].spec[key], finalSpec[key], key);
+    const onlineRow = guestMain.locator(`.item[data-id="${online[0].id}"]`);
+    await onlineRow.getByText(/Смотрели до/).waitFor();
+    await guestMain.locator('#mode').selectOption('online');
+    await onlineRow.getByText('Онлайн-просмотр', { exact: true }).waitFor();
+    const resumed = guestApp.waitForEvent('window');
+    await onlineRow.getByRole('button', { name: 'Продолжить', exact: true }).click();
+    const resumedPlayer = await resumed;
+    await muted(resumedPlayer);
+    await ready(resumedPlayer);
+    assert.equal((await resumedPlayer.evaluate(() => window.rezka.playerInit())).position, savedFilm.playbackPosition);
+    await resumedPlayer.locator('#resume-yes').click();
+    await resumedPlayer.waitForFunction(position => {
+      const video = document.querySelector('video');
+      return !video.paused && video.currentTime > position + .2 && video.currentTime < position + 1.5;
+    }, online[0].playbackPosition, { timeout: 8000 });
+    assert.equal((await resumedPlayer.evaluate(() => window.rezka.watchState())).bound, false);
+    await resumedPlayer.close();
+    assert.equal(await guestMain.locator('#watch-offer').isHidden(), true);
 
     // Partner offline: quiet status, no popups; «Забыть собеседника» removes the data.
     const closed = createWatchServer({ host: '127.0.0.1', port: 0 });

@@ -29,7 +29,8 @@ export function hlsConfig(defaults) {
 // produces neither success nor another fatal error. Timers never outlive begin().
 export class HlsRecovery {
   constructor({ hls, url, onRecovering, onFailure, hasRecovered,
-    schedule = setTimeout, cancel = clearTimeout, random = Math.random }) {
+    // Chromium rejects native timer functions invoked with HlsRecovery as their receiver.
+    schedule = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id), random = Math.random }) {
     Object.assign(this, { hls, url, onRecovering, onFailure, hasRecovered, schedule, cancel, random });
     this.networkAttempts = 0;
     this.mediaAttempts = 0;
