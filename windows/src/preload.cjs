@@ -14,6 +14,7 @@ const methods = [
   "reveal",
   "remove",
   "clearHistory",
+  "playerStartup",
   "playerInit",
   "playerRequest",
   "playerCancel",

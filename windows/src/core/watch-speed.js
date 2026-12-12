@@ -22,15 +22,29 @@ export class SourceCache {
 export class OfferPreparation {
   constructor(now = Date.now) { this.now = now; this.entry = null; }
   cancel() { this.entry?.controller.abort(); this.entry = null; }
-  get(key, prepare) {
+  get(key, prepare, onPhase) {
     let entry = this.entry;
-    if (entry?.key === key && this.now() - entry.at <= SOURCE_TTL) return entry.promise;
+    if (entry?.key === key && this.now() - entry.at <= SOURCE_TTL) {
+      // Acceptance can attach before the probe starts, or during its fallback.
+      if (onPhase && !entry.finished) {
+        entry.onPhase = onPhase;
+        if (entry.phase) onPhase(entry.phase);
+      }
+      return entry.promise;
+    }
     this.cancel();
-    entry = { key, at: this.now(), controller: new AbortController() };
+    entry = { key, at: this.now(), controller: new AbortController(), onPhase };
     this.entry = entry;
-    entry.promise = Promise.resolve().then(() => prepare(entry.controller.signal)).then(result => {
+    const phase = value => {
+      if (entry !== this.entry) return;
+      entry.phase = value;
+      entry.onPhase?.(value);
+    };
+    entry.promise = Promise.resolve().then(() => prepare(entry.controller.signal, phase)).then(result => {
       entry.controller.signal.throwIfAborted();
       entry.at = this.now();
+      entry.onPhase = null;
+      entry.finished = true;
       return result;
     }).catch(error => { if (this.entry === entry) this.entry = null; throw error; });
     return entry.promise;

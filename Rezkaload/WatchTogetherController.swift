@@ -31,6 +31,7 @@ final class WatchTogetherController: ObservableObject {
     private var acceptedAt: Double?
     private var firstReady = false
     private var firstStart = false
+    private var expiredHintEpoch: Int?
     private var usingHint = false
     private var hintFallbackUsed = false
     private var offerRequestID = UUID()
@@ -437,6 +438,7 @@ final class WatchTogetherController: ObservableObject {
             let newBarrier = newMedia || nextBarrier != barrier
             let newRevision = newMedia || state.revision != timeline?.revision
             if newMedia {
+                expiredHintEpoch = nil
                 preparation.cancel(); acceptAutostart.cancel()
                 pendingControl = nil; catchUpLead = message.media?.kind == "local" ? 1 : 4
                 playerGeneration = UUID()
@@ -579,6 +581,7 @@ final class WatchTogetherController: ObservableObject {
         if connected, now - connectedAt >= 10_000 { attempts = 0 }
         defer { reportViewing() }
         guard player.watchManaged, connected, let timeline, let media else { return }
+        player.updateRoomStartupPosition(timeline.position(at: serverNow))
         // A recorded catalog source can renew its expiring CDN URL in place. Its
         // durable card identity remains the same while AVPlayerItem changes.
         if acceptedItem !== av.currentItem, let current = av.currentItem, media.kind == "catalog",
@@ -1048,7 +1051,14 @@ final class WatchTogetherController: ObservableObject {
     }
 
     private func prepareOffer(_ descriptor: WatchMedia) -> Task<(StreamItem, Bool), Error> {
-        preparation.prepare(key: epoch) { [player] in try await player.prepareWatchMedia(descriptor) }
+        let preparingEpoch = epoch
+        return preparation.prepare(key: preparingEpoch) { [weak self, player] in
+            try await player.prepareWatchMedia(descriptor) {
+                guard let self, self.epoch == preparingEpoch else { return }
+                self.expiredHintEpoch = preparingEpoch
+                self.player.updatingWatchLink()
+            }
+        }
     }
 
     private func autostartAcceptedPlayer() {
@@ -1064,6 +1074,8 @@ final class WatchTogetherController: ObservableObject {
             return
         }
         sourceTask?.cancel()
+        player.beginWatchOpening(descriptor, position: timeline?.position(at: serverNow) ?? 0, checking: allowHint && expiredHintEpoch != mediaEpoch && descriptor.stream != nil)
+        openedOfferedPlayer()
         let request = UUID(); offerRequestID = request
         acceptedItem = nil; lastReadiness = nil; readiness = WatchReadiness()
         if mediaBy != participantID { offerOpening = true; offerError = nil }
@@ -1081,7 +1093,6 @@ final class WatchTogetherController: ObservableObject {
                 self.player.installWatchMedia(source, descriptor: descriptor)
                 self.acceptedItem = self.player.player.currentItem
                 self.alignedBarrier = -1; self.lastReadiness = nil; self.readiness = WatchReadiness()
-                self.openedOfferedPlayer()
                 self.autostartAcceptedPlayer()
                 self.tick()
             } catch {
@@ -1089,6 +1100,7 @@ final class WatchTogetherController: ObservableObject {
                 self.offerOpening = false
                 self.offerError = "Не удалось открыть видео. Проверьте интернет и повторите попытку."
                 self.error = self.offerError
+                self.player.showWatchSourceFailure()
                 self.reportReady(false, buffering: false)
             }
         }

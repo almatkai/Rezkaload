@@ -44,7 +44,50 @@ final class PlayerViewModel: ObservableObject {
     private var sourceTask: Task<Void, Never>?
     private var playbackID = UUID()
     private var sourceRecovery = PlaybackSourceRecovery()
-    private var pendingResume: Double?
+    @Published private(set) var startupPosition: Double?
+    @Published private(set) var startupStage: String?
+    private var startupTitle: String?
+    private var roomStartupPosition: Double?
+    private var startupSeekInFlight = false
+    @Published private var pendingResume: Double?
+
+    var startupCaption: String? {
+        guard let position = startupPosition, position > 0 else { return nil }
+        return (watchManaged ? "Позиция комнаты · " : "Продолжение с ") + PlaybackResume.clock(position)
+    }
+
+    func updateRoomStartupPosition(_ position: Double) {
+        guard position.isFinite else { return }
+        roomStartupPosition = max(0, position)
+        if startupStage != nil { startupPosition = roomStartupPosition }
+    }
+
+    func beginWatchOpening(_ descriptor: WatchMedia, position: Double, checking: Bool) {
+        persist()
+        beginPlaybackRequest()
+        player.remotePause()
+        player.replaceCurrentItem(with: nil)
+        activeItemID = nil; item = nil; stream = nil
+        startupTitle = descriptor.title
+        roomStartupPosition = max(0, position)
+        startupPosition = roomStartupPosition
+        duration = descriptor.duration ?? descriptor.stream?.duration
+        startupStage = checking ? "Проверяем ссылку…" : "Ищем видео…"
+        if !checking, descriptor.stream != nil { startupStage = "Обновляем ссылку…" }
+        isRefreshingSource = true
+    }
+
+    func updatingWatchLink() {
+        if watchManaged, isRefreshingSource { startupStage = "Обновляем ссылку…" }
+    }
+
+    func displayedFirstFrame() {
+        guard startupStage != nil, player.currentItem != nil, pendingResume == nil, playbackError == nil else { return }
+        if watchManaged, let target = startupPosition, abs(player.currentTime().seconds - target) > 1 { return }
+        startupStage = nil
+        startupPosition = nil
+    }
+
     // Security scopes stay open for the session: reopening an already loaded
     // video must keep working after its window was closed.
     private var scopes: Set<URL> = []
@@ -97,7 +140,7 @@ final class PlayerViewModel: ObservableObject {
         for scope in scopes { scope.stopAccessingSecurityScopedResource() }
     }
 
-    var title: String { stream?.title ?? item?.movieName ?? "Плеер" }
+    var title: String { stream?.title ?? item?.movieName ?? startupTitle ?? "Плеер" }
     var hasVideo: Bool { player.currentItem != nil }
     var isStreaming: Bool { stream.map { !$0.url.isFileURL } ?? false }
 
@@ -171,7 +214,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// Preparation has no player or history side effects, so offers can start it immediately.
-    func prepareWatchMedia(_ descriptor: WatchMedia, allowHint: Bool = true) async throws -> (StreamItem, Bool) {
+    func prepareWatchMedia(_ descriptor: WatchMedia, allowHint: Bool = true, onExpiredHint: () -> Void = {}) async throws -> (StreamItem, Bool) {
         try descriptor.validate()
         let start = ProcessInfo.processInfo.systemUptime
         do {
@@ -190,6 +233,7 @@ final class PlayerViewModel: ObservableObject {
                     WatchLog.shared.write("prepare", ["ok": true, "hint": true, "ms": (ProcessInfo.processInfo.systemUptime - start) * 1000])
                     return (item, true)
                 }
+                onExpiredHint()
             }
             let resolveAt = ProcessInfo.processInfo.systemUptime
             defer { WatchLog.shared.write("resolve", ["ms": (ProcessInfo.processInfo.systemUptime - resolveAt) * 1000]) }
@@ -269,8 +313,10 @@ final class PlayerViewModel: ObservableObject {
     func open(_ item: DownloadItem, forceReload: Bool = false, watchTogether: Bool = false) {
         if !forceReload && !watchTogether { prepareSoloPlayback() }
         guard let file = downloadVM.playableFile(item) else { streamItem(item, watchTogether: watchTogether); return }
+        let reopeningPosition = self.item?.id == item.id ? pendingResume : nil
         persist()
         beginPlaybackRequest()
+        pendingResume = reopeningPosition
         leaveFloating()
         activeItemID = item.id
         if !forceReload, self.item?.id == item.id, self.stream == nil,
@@ -279,7 +325,8 @@ final class PlayerViewModel: ObservableObject {
             if finishedCurrent {
                 finishedCurrent = false
                 startPlayback(media: media, resumeAt: 0)
-            } else if !watchManaged { player.play() }
+            } else if let pendingResume { startPlayback(media: media, resumeAt: pendingResume) }
+            else if !watchManaged { player.play() }
             return
         }
         player.replaceCurrentItem(with: nil)
@@ -304,8 +351,10 @@ final class PlayerViewModel: ObservableObject {
     /// Plays a source just resolved by the card; failures can renew it from its saved page.
     func stream(_ stream: StreamItem, downloadItemID: UUID? = nil, watchTogether: Bool = false) {
         if !watchTogether { prepareSoloPlayback() }
+        let reopeningPosition = self.stream?.id == stream.id ? pendingResume : nil
         persist()
         beginPlaybackRequest()
+        pendingResume = reopeningPosition
         if !watchTogether && !stream.url.isFileURL { openTiming = PlaybackOpenTiming(now: openNow) }
         playStream(stream, downloadItemID: downloadItemID)
     }
@@ -319,7 +368,8 @@ final class PlayerViewModel: ObservableObject {
             if finishedCurrent {
                 finishedCurrent = false
                 startPlayback(media: media, resumeAt: 0)
-            } else if !watchManaged { player.play() }
+            } else if let pendingResume { startPlayback(media: media, resumeAt: pendingResume) }
+            else if !watchManaged { player.play() }
             return
         }
         player.replaceCurrentItem(with: nil)
@@ -410,6 +460,10 @@ final class PlayerViewModel: ObservableObject {
         isRefreshingSource = false
         sourceRecovery = PlaybackSourceRecovery()
         pendingResume = nil
+        startupPosition = nil
+        startupStage = nil
+        startupTitle = nil
+        startupSeekInFlight = false
         playbackError = nil
     }
 
@@ -435,6 +489,9 @@ final class PlayerViewModel: ObservableObject {
         fileStart = 0
         duration = record.playbackDuration
         pendingResume = resumeAt
+        startupPosition = watchManaged ? roomStartupPosition : resumeAt
+        if !allowStored { startupStage = "Обновляем ссылку…" }
+        else { startupStage = record.streamURL == nil ? "Ищем видео…" : "Проверяем ссылку…" }
         playbackError = nil
         isRefreshingSource = true
         let requestID = playbackID
@@ -452,6 +509,8 @@ final class PlayerViewModel: ObservableObject {
                     await WatchHintProbe.check(WatchStreamHint(url: source.url.absoluteString,
                                                               referer: source.referer?.absoluteString), timeout: 3)
                 }, resolve: {
+                    guard self.playbackID == requestID, !Task.isCancelled else { throw CancellationError() }
+                    if stored != nil { self.startupStage = "Обновляем ссылку…" }
                     let catalog = try await provider.catalog(at: spec.pageURL)
                     let source = try await provider.source(catalog: catalog, voice: spec.voice(in: catalog))
                     guard let quality = source.quality(closestTo: spec.qualityHeight) else {
@@ -478,18 +537,36 @@ final class PlayerViewModel: ObservableObject {
     /// Delayed seeks and duration loads must never start or update another movie.
     private func startPlayback(media: AVPlayerItem, resumeAt: Double?) {
         let requestID = playbackID
-        pendingResume = watchManaged ? nil : resumeAt
-        if let saved = resumeAt, !watchManaged {
-            Task { [weak self] in
-                guard let self, self.playbackID == requestID, self.player.currentItem === media else { return }
-                let succeeded = await self.player.seek(to: CMTime(seconds: saved, preferredTimescale: 600),
-                                                      toleranceBefore: .zero, toleranceAfter: .zero)
-                guard self.playbackID == requestID, self.player.currentItem === media else { return }
-                if succeeded { self.pendingResume = nil }
-                if !self.watchManaged { self.player.play() }
-            }
+        pendingResume = watchManaged || (resumeAt ?? 0) <= 0 ? nil : resumeAt
+        startupPosition = watchManaged ? roomStartupPosition : resumeAt
+        startupStage = "Загрузка видео…"
+        // AVFoundation accepts a pending seek before readiness. This lets HLS load
+        // the desired segment first; readiness supplies one bounded exact retry.
+        if let target = startupPosition, target > 0 {
+            seekStartup(media: media, target: target, requestID: requestID)
         } else if !watchManaged { player.play() }
         loadDuration(media: media, requestID: requestID)
+    }
+
+    private func seekStartup(media: AVPlayerItem, target: Double, requestID: UUID, retry: Bool = false) {
+        guard !startupSeekInFlight else { return }
+        startupSeekInFlight = true
+        player.remoteSeek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self, weak media] success in
+            guard let self, let media, self.playbackID == requestID, self.player.currentItem === media else { return }
+            self.startupSeekInFlight = false
+            if success {
+                self.pendingResume = nil
+                if !self.watchManaged { self.player.play() }
+            } else if self.watchManaged {
+                // Room alignment owns subsequent seeks, including a new barrier during startup.
+                return
+            } else if media.status == .readyToPlay, !retry {
+                self.seekStartup(media: media, target: target, requestID: requestID, retry: true)
+            } else if media.status == .readyToPlay, !self.watchManaged {
+                // A rejected seek must not play from zero or overwrite the bookmark.
+                self.playbackError = "Не удалось перейти к сохранённой позиции. Повторите попытку."
+            }
+        }
     }
 
     private func loadDuration(media: AVPlayerItem, requestID: UUID) {
@@ -515,7 +592,7 @@ final class PlayerViewModel: ObservableObject {
         sourceTask = nil
         playbackID = UUID()
         isRefreshingSource = false
-        pendingResume = nil
+        startupSeekInFlight = false
         endObservation = nil; statusObservation = nil; failureObservation = nil
         player.pause()
         if watchManaged, let media = player.currentItem { loadDuration(media: media, requestID: playbackID) }
@@ -575,7 +652,13 @@ final class PlayerViewModel: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.playbackID == requestID, self.player.currentItem === media else { return }
                     if status == .failed { self.playbackFailed(media: media, error: media.error) }
-                    else if status == .readyToPlay { self.playbackError = nil; self.logFirstPlayback() }
+                    else if status == .readyToPlay {
+                        self.playbackError = nil
+                        if let target = self.pendingResume, !self.startupSeekInFlight {
+                            self.seekStartup(media: media, target: target, requestID: requestID)
+                        }
+                        self.logFirstPlayback()
+                    }
                 }
             }
     }
@@ -595,6 +678,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func showWatchSourceFailure() {
+        isRefreshingSource = false
         playbackError = "Источник видео недоступен. Проверьте интернет и повторите попытку."
     }
 
@@ -626,7 +710,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func persist(position: Double? = nil) {
-        guard !isRefreshingSource, pendingResume == nil, player.currentItem?.status != .failed else { return }
+        guard !isRefreshingSource, pendingResume == nil, (!watchManaged || startupStage == nil), player.currentItem?.status == .readyToPlay else { return }
         let position = position ?? player.currentTime().seconds
         guard position.isFinite, position > 0 else { return }
         if finishedCurrent {
