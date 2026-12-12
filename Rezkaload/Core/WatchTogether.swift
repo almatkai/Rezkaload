@@ -400,6 +400,25 @@ struct WatchPeer: Codable, Equatable, Sendable {
     var duration: Double?
     /// Joining, rejoining or stepped away: the room does not wait for this viewer.
     var catchingUp: Bool?
+    /// The video is open on this device. Hosts before 2.9.2 do not say.
+    var viewing: Bool?
+    /// Connected and, as far as the room knows, still has the video open.
+    var watching: Bool { connected && viewing != false }
+}
+
+/// Tells the room whether the video is open here, once per change. The room drops the video
+/// when the last viewer closes it, so this must reflect the window, not the loading state.
+struct WatchViewingReport {
+    private var sent: Bool?
+    mutating func reset() { sent = nil }
+    /// `known` is what the last snapshot said about this device; nil means an older host
+    /// that would reject the message. Returns the value to send, if any.
+    mutating func next(viewing: Bool, known: Bool?) -> Bool? {
+        guard let known else { return nil }
+        guard viewing != (sent ?? known) else { return nil }
+        sent = viewing
+        return viewing
+    }
 }
 
 /// Lowest-RTT sample from a bounded window avoids queueing-delay bias.

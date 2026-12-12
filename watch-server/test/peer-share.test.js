@@ -25,7 +25,8 @@ test('v3 guest sends media, mediaBy survives welcome/resume/departure, null allo
   const cleared = await guest.request('media', { descriptor: null });
   assert.equal(cleared.mediaBy, joined.participantId); assert.equal(cleared.media, null);
   await guest.fail('close', {}, 'forbidden');
-  await guest.request('media', { descriptor: fixtures.catalogStreamMinimal });
+  const shown = await guest.request('media', { descriptor: fixtures.catalogStreamMinimal });
+  await host.ready(shown); // The host keeps watching, so the film outlives its sender.
   guest.send('leave');
   const departed = await host.wait('snapshot', s => s.mediaBy === joined.participantId && !s.peers.some(p => p.id === joined.participantId));
   assert.equal(departed.mediaBy, joined.participantId);

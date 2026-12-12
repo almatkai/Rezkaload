@@ -81,6 +81,7 @@ function validMessage(message) {
       && ['play', 'pause', 'seek', 'rate'].includes(message.action)
       && (message.action === 'seek' ? number(message.position) && message.position >= 0 : message.position === undefined)
       && (message.action === 'rate' ? number(message.rate) && message.rate >= 0.5 && message.rate <= 2 : message.rate === undefined);
+    case 'viewing': return keys('epoch', 'viewing') && integer(message.epoch) && typeof message.viewing === 'boolean';
     case 'leave': case 'close': return keys();
     default: return false;
   }
@@ -190,7 +191,7 @@ export function createWatchServer(options = {}) {
     const result = { type, code: room.code, serverTime: now(), epoch: room.epoch, barrier: room.barrier,
       media: room.media, mediaBy: room.mediaBy, state: { ...room.state }, lastControl: room.lastControl ?? null, peers: room.peers.map(item => ({
         id: item.id, name: item.name, isHost: item.isHost, connected: item.socket !== null,
-        ready: item.ready, buffering: item.buffering, catchingUp: !!item.catchingUp, ...(item.duration === undefined ? {} : { duration: item.duration }),
+        ready: item.ready, buffering: item.buffering, catchingUp: !!item.catchingUp, viewing: item.viewing, ...(item.duration === undefined ? {} : { duration: item.duration }),
       })) };
     if (peer) Object.assign(result, { participantId: peer.id, resumeToken: peer.token, isHost: peer.isHost });
     return result;
@@ -242,6 +243,27 @@ export function createWatchServer(options = {}) {
   function continueIfReady(room) {
     if (room.state.paused && room.desiredPlaying && allReady(room)) update(room, { paused: false, at: now() + roomDelay(room), reason: 'play' });
   }
+  function setMedia(room, descriptor, by, position = 0) {
+    room.media = descriptor;
+    room.mediaBy = by;
+    room.epoch++;
+    barrier(room);
+    room.desiredPlaying = false;
+    room.pauseUndo = null;
+    // A new video waits for everyone; only its sender has it open so far.
+    for (const item of room.peers) {
+      item.buffering = false; item.duration = undefined; item.catchingUp = false;
+      item.viewing = descriptor !== null && item.id === by;
+    }
+    update(room, { paused: true, position, rate: 1, reason: 'media' });
+  }
+  // The last viewer closed the video: there is nobody to join, so it leaves the room. A dropped
+  // viewer still counts until their reservation expires.
+  function clearIfAbandoned(room) {
+    if (!room.media || room.peers.some(peer => peer.viewing)) return false;
+    setMedia(room, null, null);
+    return true;
+  }
   function closeRoom(room, reason) {
     if (!rooms.delete(room.key)) return;
     for (const peer of room.peers) {
@@ -261,7 +283,7 @@ export function createWatchServer(options = {}) {
       closeRoom(room, 'host_timeout'); return true;
     }
     const survivors = room.peers.filter(peer => peer.socket || time < peer.expiresAt);
-    if (survivors.length !== room.peers.length) { room.peers = survivors; broadcast(room); }
+    if (survivors.length !== room.peers.length) { room.peers = survivors; clearIfAbandoned(room); broadcast(room); }
     if (!room.peers.length) { closeRoom(room, 'empty'); return true; }
     return false;
   }
@@ -281,7 +303,7 @@ export function createWatchServer(options = {}) {
   }
   function makePeer(name, isHost) {
     return { id: randomUUID(), token: randomBytes(32).toString('base64url'), name: name.trim(), isHost,
-      socket: null, ready: false, buffering: false, duration: undefined, expiresAt: Infinity };
+      socket: null, ready: false, buffering: false, viewing: false, duration: undefined, expiresAt: Infinity };
   }
   function authenticate(connection, message) {
     if (connection.room) { error(connection.socket, 'forbidden'); return; }
@@ -341,6 +363,7 @@ export function createWatchServer(options = {}) {
     // A viewer who was ready and drops out catches up instead of stopping everyone.
     if (peer.ready && !reportsReady && !message.buffering) peer.catchingUp = true;
     if (reportsReady) peer.catchingUp = false;
+    if (reportsReady || message.buffering) peer.viewing = true; // Clients before 2.9.2 never send `viewing`.
     peer.buffering = message.buffering;
     // Omission means "no new measurement", not permission to forget a known mismatch.
     if (message.duration !== undefined) peer.duration = message.duration;
@@ -354,6 +377,18 @@ export function createWatchServer(options = {}) {
       update(room, { paused: true, reason: peer.buffering ? 'buffering' : 'waiting' });
     } else if (room.state.paused) {
       continueIfReady(room);
+    }
+    broadcast(room);
+  }
+  // The video is open on this device (true) or its window was closed (false).
+  function viewing(connection, message) {
+    const { room, peer } = connection;
+    if (!room.media || message.epoch !== room.epoch || peer.viewing === message.viewing) return;
+    peer.viewing = message.viewing;
+    if (!peer.viewing) {
+      // The others do not wait for someone who closed it; reopening catches up.
+      peer.ready = false; peer.buffering = false; peer.catchingUp = true;
+      if (!clearIfAbandoned(room)) continueIfReady(room);
     }
     broadcast(room);
   }
@@ -430,19 +465,13 @@ export function createWatchServer(options = {}) {
     if (expireRoom(room, time)) return;
     switch (message.type) {
       case 'media':
-        room.media = message.descriptor;
-        room.mediaBy = peer.id;
-        room.epoch++;
-        barrier(room);
-        room.desiredPlaying = false;
-        room.pauseUndo = null;
-        // A new video waits for everyone.
-        for (const item of room.peers) { item.buffering = false; item.duration = undefined; item.catchingUp = false; }
-        // The host shares where it is (or its bookmark), so the room does not restart from 00:00.
-        update(room, { paused: true, position: room.media ? Math.min(message.position ?? 0, room.media.kind === 'local' ? room.media.duration : Infinity) : 0, rate: 1, reason: 'media' });
+        // The sender shares where it is (or its bookmark), so the room does not restart from 00:00.
+        setMedia(room, message.descriptor, peer.id, message.descriptor
+          ? Math.min(message.position ?? 0, message.descriptor.kind === 'local' ? message.descriptor.duration : Infinity) : 0);
         broadcast(room);
         break;
       case 'ready': ready(connection, message); break;
+      case 'viewing': viewing(connection, message); break;
       case 'control': control(connection, message); break;
       case 'close':
         if (peer.isHost) closeRoom(room, 'host_closed'); else error(socket, 'forbidden');
@@ -451,7 +480,7 @@ export function createWatchServer(options = {}) {
         if (peer.isHost) { closeRoom(room, 'host_left'); return; }
         connection.room = null; connection.peer = null; peer.socket = null;
         room.peers = room.peers.filter(item => item !== peer);
-        continueIfReady(room);
+        if (!clearIfAbandoned(room)) continueIfReady(room);
         send(socket, { type: 'closed', reason: 'left' });
         closeSocket(socket);
         broadcast(room);

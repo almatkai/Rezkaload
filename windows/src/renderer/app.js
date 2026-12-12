@@ -11,6 +11,7 @@ import {
   preferredQuality,
   makeSpec,
   filterItems,
+  resumePoint,
   groupItems,
 } from "./model.js";
 const api = window.rezka,
@@ -425,7 +426,7 @@ function renderQueue() {
     [...selected].filter((id) => state.items.some((i) => i.id === id)),
   );
   $("counts").textContent =
-    `${state.items.filter((i) => !finished(i)).length} в очереди · ${state.items.filter((i) => i.status === "completed").length} готово`;
+    `${state.items.filter((i) => !finished(i)).length} в очереди · ${state.items.filter((i) => i.status === "completed").length} готово · ${state.items.filter((i) => i.status === "streamed").length} онлайн`;
   if (!items.length)
     nodes.push(
       el(
@@ -498,12 +499,22 @@ function renderQueue() {
     metrics.append(el("span", statuses[item.status] ?? item.status));
     if (item.stage && item.status === "downloading")
       metrics.append(el("span", item.stage));
-    metrics.append(
-      el(
-        "span",
-        `${bytes(item.bytesDone ?? 0)} / ${bytes(item.estimatedBytes)}`,
-      ),
-    );
+    // An online film has no file: what matters is where the viewer stopped.
+    if (item.status !== "streamed")
+      metrics.append(
+        el(
+          "span",
+          `${bytes(item.bytesDone ?? 0)} / ${bytes(item.estimatedBytes)}`,
+        ),
+      );
+    const resumeAt = resumePoint(item);
+    if (resumeAt !== null)
+      metrics.append(
+        el(
+          "span",
+          `Смотрели до ${time(resumeAt)}${item.playbackDuration > 0 ? ` из ${time(item.playbackDuration)}` : ""}`,
+        ),
+      );
     if (item.speed > 0) metrics.append(el("span", bytes(item.speed) + "/с"));
     if (item.remainingSeconds > 0)
       metrics.append(el("span", "Осталось " + time(item.remainingSeconds)));
@@ -564,11 +575,20 @@ function renderQueue() {
     }
     if (item.status === "completed") {
       actions.append(
-        button("Смотреть", () => api.play(item.id)),
+        button(resumeAt === null ? "Смотреть" : "Продолжить", () =>
+          api.play(item.id),
+        ),
         button("Показать в папке", () => api.reveal(item.id)),
       );
     } else if (item.spec)
-      actions.append(button("Смотреть онлайн", () => api.play(item.id)));
+      actions.append(
+        button(
+          item.status === "streamed" && resumeAt !== null
+            ? "Продолжить"
+            : "Смотреть онлайн",
+          () => api.play(item.id),
+        ),
+      );
     if (item.spec && ['streamed', 'completed'].includes(item.status))
       actions.append(button('Смотреть вместе', async () => {
         try {
