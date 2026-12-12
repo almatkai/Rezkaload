@@ -64,6 +64,24 @@ if (tailscale) {
     console.log('TAILSCALE SMOKE: production address discovery, requiredLocalEndpoint, create/welcome/leave verified');
   });
 } else {
+  test('Swift room clears the catalog offer on both clients after the last window closes', { timeout: 15000 }, async t => {
+    const { url } = await start(t);
+    const host = new WatchSession(), guest = new WatchSession();
+    t.after(() => [host, guest].forEach(client => client.dispose()));
+    host.connect({ endpoint: url, name: 'Host' });
+    const created = await until(host, s => s.status === 'connected', 'create');
+    guest.connect({ endpoint: url, name: 'Guest', code: created.code });
+    await both(host, guest, s => s.peers.length === 2, 'join');
+    host.share(fixture.catalogDescriptor);
+    await both(host, guest, s => s.media?.kind === 'catalog', 'offer');
+    guest.viewing(true);
+    await both(host, guest, s => s.peers.every(p => p.viewing), 'both open');
+    host.viewing(false);
+    await both(host, guest, s => s.media && s.peers.every(p => p.viewing === !p.isHost), 'guest still watching');
+    guest.viewing(false);
+    await both(host, guest, s => s.status === 'connected' && !s.media && !s.mediaBy && s.state.paused, 'room cleared');
+  });
+
   test('Swift host accepts old revision controls and preserves play/pause intent while waiting', { timeout: 15000 }, async t => {
     const { url } = await start(t);
     const a = new WatchSession(), b = new WatchSession();

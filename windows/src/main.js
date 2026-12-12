@@ -29,9 +29,10 @@ import { readInvite, InviteError } from "./core/watch-invite.js";
 import { WatchLog } from "./core/watch-log.js";
 import { shareDescriptor, resolveOfferedSource, claimHintFallback, sameCatalog, waitForConnection, playlistPath } from './core/watch-source.js';
 
+import { watching, offerFrom, ViewingReport } from './core/watch-presence.js';
 import { SourceCache, OfferPreparation, historySource, selectQuality, claimStoredFallback, autoStart, cacheInterval } from './core/watch-speed.js';
 
-const sourceCache = new SourceCache(), offerPreparation = new OfferPreparation(), autoStarted = new Set();
+const sourceCache = new SourceCache(), offerPreparation = new OfferPreparation(), autoStarted = new Set(), viewingReport = new ViewingReport();
 if (process.env.REZKALOAD_DATA_DIR)
   app.setPath("userData", path.resolve(process.env.REZKALOAD_DATA_DIR));
 // Windows promotes <video> to a DirectComposition overlay plane. The page under it then stops
@@ -93,15 +94,17 @@ const WATCH_SOURCE_ERROR = 'Не удалось открыть источник.
 function partnerView() {
   return { ...partnerLink.view(), note: partnerNote };
 }
-// The offer card: room media that no local player shows yet. Never auto-opens a player.
+// The offer card: a film someone else is watching right now and no local player shows.
+// Never auto-opens a player.
 function offerView() {
   const s = watch.snapshot();
-  if (s.status !== 'connected' || !s.media || !watchMediaKey || s.mediaBy === s.participantId) return null;
+  if (s.status !== 'connected' || !s.media || !watchMediaKey) return null;
   if (watchPlayer !== null && players.has(watchPlayer)) return null;
   if (offerDismissed === watchMediaKey) return null;
-  const sender = s.peers.find(peer => peer.id === s.mediaBy);
+  const sender = offerFrom(s);
+  if (!sender) return null;
   return { key: watchMediaKey, media: s.media,
-    hostName: sender?.name ?? 'Собеседник', opening: offerOpening, error: watchSourceError };
+    hostName: sender.name, opening: offerOpening, error: watchSourceError };
 }
 // A film that a room is showing belongs in the library even while its player is open:
 // the row says who is watching with you and reopens the window instead of streaming twice.
@@ -111,7 +114,7 @@ function sessionView() {
   if (watchPlayer === null || !players.has(watchPlayer)) return null;
   const state = s.state, now = Date.now() + (s.clockOffset || 0);
   const position = state ? state.position + (state.paused ? 0 : Math.max(0, now - state.at) / 1000 * state.rate) : 0;
-  const others = s.peers.filter(p => p.id !== s.participantId && p.connected).map(p => p.name);
+  const others = s.peers.filter(p => p.id !== s.participantId && watching(p)).map(p => p.name);
   return { title: s.media.title, kind: s.media.kind, isHost: s.isHost, others,
     paused: state ? state.paused : true, position };
 }
@@ -121,7 +124,23 @@ function watchView(owner) {
     partner: partnerView(), offer: offerView(), session: sessionView(),
     preferences: { endpoint: prefs.watch?.endpoint ?? '', name: prefs.watch?.name ?? '' } };
 }
+// The room keeps a film only while somebody has it open. Every change of the bound player or of
+// an accepted offer ends in broadcastWatch(), so the report is made there.
+function reportViewing() {
+  const s = watch.snapshot();
+  if (s.status !== 'connected' || !s.media) {
+    viewingReport.reset();
+    return;
+  }
+  if (watchMediaKey !== `${s.code}:${s.epoch}`) return; // A new film is not bound to its player yet.
+  const open = offerOpening || watchPlayer !== null && players.has(watchPlayer);
+  const value = viewingReport.next(s, open);
+  if (value === null) return;
+  logWatch('session', { event: 'viewing', open: value });
+  try { watch.viewing(value); } catch { viewingReport.reset(); /* transport close owns recovery */ }
+}
 function broadcastWatch() {
+  reportViewing();
   for (const [id, entry] of windows)
     if (!entry.win.isDestroyed()) entry.win.webContents.send('rezka:change', { watch: watchView(id) });
 }
@@ -222,6 +241,8 @@ watch.on('change', (s) => {
       const shared = pendingShare; pendingShare = null;
       watchTiming = null;
       hintFallbackEpochs.clear();
+      // Coming back to one's own film must not resume it for a partner who paused.
+      if (s.mediaBy === s.participantId) autoStarted.add(key);
       if (s.mediaBy === s.participantId && shared && players.has(shared)) bindWatchPlayer(shared);
       else if (s.mediaBy !== s.participantId) {
         // A film already downloaded here stays one row: no second «Онлайн» entry for it.
@@ -843,7 +864,7 @@ function installIPC() {
           if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.focus(); }
           return;
         }
-        if (current.mediaBy !== current.participantId) { offerDismissed = ''; await acceptOffer(e.sender.id); return; }
+        if (offerFrom(current)) { offerDismissed = ''; await acceptOffer(e.sender.id); return; }
       }
       // Retry at the click, concurrently with opening the normal solo player.
       const connection = waitForConnection(watch, () => partnerLink.retryNow());

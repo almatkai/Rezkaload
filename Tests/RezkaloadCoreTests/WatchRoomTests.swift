@@ -49,6 +49,58 @@ final class WatchRoomTests: XCTestCase {
     private static let catalog: [String: Any] = ["kind": "catalog", "pageURL": "https://example.test/movie", "title": "Movie", "folderTitles": [], "qualityHeight": 1080]
     private static let local: [String: Any] = ["kind": "local", "title": "Local", "duration": 120.0, "fingerprint": String(repeating: "a", count: 64)]
 
+    func testLastViewerClosingTheVideoRemovesItFromTheRoom() {
+        for hostFirst in [true, false] {
+            let h = Harness(); h.prepare(); h.control(h.host, "play")
+            let first = hostFirst ? h.host : h.guest, last = hostFirst ? h.guest : h.host
+            let epoch = h.room.epoch
+            XCTAssertTrue(h.peers.allSatisfy { $0["viewing"] as? Bool == true })
+            h.send(first, "viewing", ["epoch": epoch, "viewing": false])
+            XCTAssertNotNil(h.room.media, "the one still watching keeps the film")
+            XCTAssertFalse(h.room.state.paused, "and is not paused")
+            h.send(last, "viewing", ["epoch": epoch, "viewing": false])
+            XCTAssertNil(h.room.media); XCTAssertNil(h.room.mediaBy)
+            XCTAssertEqual(h.room.epoch, epoch + 1); XCTAssertTrue(h.room.state.paused); XCTAssertEqual(h.room.state.position, 0)
+            XCTAssertTrue(h.peers.allSatisfy { $0["viewing"] as? Bool == false && $0["ready"] as? Bool == false })
+            for id in [h.host, h.guest] { XCTAssertTrue(h.messages[id]?.last?["media"] is NSNull) }
+        }
+    }
+    func testViewingIsAnnouncedAndOnlyTheSenderStartsWithTheVideoOpen() {
+        let h = Harness(); h.pair(); h.send(h.host, "media", ["descriptor": Self.catalog])
+        XCTAssertEqual(h.peers.map { $0["viewing"] as? Bool }, [true, false])
+        // The offer is on screen, the film is not: nothing changes and nothing is broadcast.
+        let count = h.messages[h.host]!.count
+        h.send(h.guest, "viewing", ["epoch": h.room.epoch, "viewing": false])
+        XCTAssertEqual(h.messages[h.host]!.count, count); XCTAssertNotNil(h.room.media)
+        h.send(h.guest, "viewing", ["epoch": h.room.epoch, "viewing": true])
+        XCTAssertEqual(h.peers.map { $0["viewing"] as? Bool }, [true, true])
+        // A message about an earlier film cannot remove this one; malformed ones are rejected.
+        for id in [h.host, h.guest] { h.send(id, "viewing", ["epoch": h.room.epoch - 1, "viewing": false]) }
+        XCTAssertNotNil(h.room.media)
+        h.send(h.guest, "viewing", ["epoch": h.room.epoch, "viewing": 1]); XCTAssertEqual(h.error(h.guest), "bad_message")
+        // The guest closes before loading: it no longer holds the host back.
+        h.send(h.guest, "viewing", ["epoch": h.room.epoch, "viewing": false]); h.ready(h.host); h.control(h.host, "play")
+        XCTAssertFalse(h.room.state.paused)
+    }
+    func testVideoNobodyHasOpenLeavesWithItsSenderOrAnExpiredReservation() {
+        let left = Harness(); left.pair(); left.send(left.guest, "media", ["descriptor": Self.catalog]); left.send(left.guest, "leave")
+        XCTAssertNil(left.room.media)
+        let dropped = Harness(); dropped.prepare(); dropped.room.disconnected(dropped.guest)
+        dropped.send(dropped.host, "viewing", ["epoch": dropped.room.epoch, "viewing": false])
+        XCTAssertNotNil(dropped.room.media, "a dropped viewer may come back")
+        dropped.time += 60_001; dropped.room.tick()
+        XCTAssertNil(dropped.room.media)
+    }
+    func testViewingReportSendsEachChangeOnceAndNothingToOlderHosts() {
+        var report = WatchViewingReport()
+        XCTAssertNil(report.next(viewing: false, known: nil), "an older host would reject the message")
+        XCTAssertNil(report.next(viewing: true, known: true))
+        XCTAssertEqual(report.next(viewing: false, known: true), false)
+        XCTAssertNil(report.next(viewing: false, known: true), "not repeated until acknowledged")
+        XCTAssertEqual(report.next(viewing: true, known: true), true, "reopened before the acknowledgement")
+        XCTAssertNil(report.next(viewing: true, known: false), "a stale snapshot does not repeat it")
+        report.reset(); XCTAssertEqual(report.next(viewing: true, known: false), true, "a new film or connection starts over")
+    }
     func testMeasuredRTTControlsPlayContinueAndRateWithMinimumOfLastFour() {
         let h = Harness(); h.prepare()
         h.room.measuredRTT(h.host, milliseconds: 2)
@@ -107,6 +159,7 @@ final class WatchRoomTests: XCTestCase {
         let sender = try XCTUnwrap(h.joined["participantId"] as? String)
         XCTAssertEqual(h.room.mediaBy, sender); XCTAssertEqual(h.room.state.position, 17.5)
         XCTAssertNotNil(h.room.media?["stream"])
+        h.ready(h.host)  // the host keeps watching, so the film outlives its sender
         h.send(h.guest, "leave")
         XCTAssertEqual(h.room.snapshot()["mediaBy"] as? String, sender)
         let next = UUID(); h.room.connected(next)

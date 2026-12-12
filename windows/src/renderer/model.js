@@ -76,10 +76,21 @@ export function makeSpec(
     startTime,
   };
 }
+/** Where «Продолжить» starts, or null: never watched, only just started, or finished. */
+export function resumePoint(item) {
+  const { playbackPosition: position, playbackDuration: duration } = item;
+  if (!Number.isFinite(position) || position <= 5) return null;
+  return duration > 0 && position >= duration * 0.95 ? null : position;
+}
 export function filterItems(items, mode, query = "", watched = "all") {
   return items.filter(
     (i) =>
-      (mode === "all" || (mode === "history" ? finished(i) : !finished(i))) &&
+      (mode === "all" ||
+        (mode === "online"
+          ? i.status === "streamed"
+          : mode === "history"
+            ? finished(i)
+            : !finished(i))) &&
       (watched === "all" || Boolean(i.watched) === (watched === "yes")) &&
       `${i.movieName ?? i.spec?.title ?? ""} ${(i.spec?.folderTitles ?? []).join(" ")} ${i.errorMessage ?? ""}`
         .toLocaleLowerCase("ru")

@@ -110,6 +110,7 @@ final class WatchTogetherController: ObservableObject {
     private var catchUpLead = 4.0
     /// The player window is closed: this viewer stepped away, the others keep watching.
     @Published private(set) var away = false
+    private var viewingReport = WatchViewingReport()
     /// A host-time start is scheduled: until then AVPlayer reports a rate but the frame stands still.
     private var hostStartAt: Double?
     static let maximumPeers = 8
@@ -197,13 +198,14 @@ final class WatchTogetherController: ObservableObject {
         guard let partnerName else { return "Собеседник ещё не подключился" }
         let online = others.filter(\.connected)
         guard !online.isEmpty else { return "\(partnerName) не в сети" }
-        if media != nil, let waiting = online.first(where: { !$0.ready }) { return "Ждём \(waiting.name)" }
+        if media != nil, let waiting = online.first(where: { $0.watching && !$0.ready }) { return "Ждём \(waiting.name)" }
         let offline = others.filter { !$0.connected }.map(\.name)
         return "Вместе с \(online.map(\.name).joined(separator: ", "))" + (offline.isEmpty ? "" : " · не в сети: \(offline.joined(separator: ", "))")
     }
     var hostsRoom: Bool { roomHost != nil || startingHost || (isActive && isHost) }
     var canShare: Bool { partnerName != nil || connected }
-    var showsOffer: Bool { media != nil && mediaBy != participantID && !offerDismissed && !offerFulfilled }
+    /// An offer makes sense only while somebody else is watching the film right now.
+    var showsOffer: Bool { media != nil && mediaBy != participantID && others.contains(where: \.watching) && !offerDismissed && !offerFulfilled }
     var offerSender: String { peers.first { $0.id == mediaBy }?.name ?? "Собеседник" }
     var currentIsShared: Bool { media != nil && player.watchManaged }
     /// The room is showing this card right now: opening it again rejoins the room where it is,
@@ -240,11 +242,14 @@ final class WatchTogetherController: ObservableObject {
         let others = peers.filter { $0.id != participantID }
         let online = others.filter(\.connected)
         let playing = !timeline.paused
-        let names = online.map(\.name)
+        // Someone who closed the video is still in the room, but is not watching it.
+        let names = online.filter(\.watching).map(\.name)
         let detail: String
         if online.isEmpty {
             detail = "Собеседник не в сети"
-        } else if let waiting = online.first(where: { $0.catchingUp != true && (!$0.ready || $0.buffering) }) {
+        } else if names.isEmpty {
+            detail = "Собеседник закрыл фильм"
+        } else if let waiting = online.first(where: { $0.watching && $0.catchingUp != true && (!$0.ready || $0.buffering) }) {
             detail = "Ждём \(waiting.name)"
         } else if isHost {
             // The creator sees who keeps watching after this Mac closed the player.
@@ -412,6 +417,7 @@ final class WatchTogetherController: ObservableObject {
                 resumeToken = token; participantID = id; isHost = host; code = normalizedRoom
                 connected = true; connectedAt = now; authTask?.cancel(); retryTask?.cancel()
                 status = "Подключено"; error = nil
+                viewingReport.reset()
                 startPing()
             }
             guard nextEpoch >= epoch else { return }
@@ -443,6 +449,8 @@ final class WatchTogetherController: ObservableObject {
                 media = message.media
                 mediaBy = message.mediaBy
                 epoch = nextEpoch
+                // «Away» belongs to the previous video; the next one starts with this viewer present.
+                away = false; viewingReport.reset()
                 offerRequestID = UUID(); offerOpening = false; offerError = nil; offerDismissed = false; offerFulfilled = false
                 acceptedAt = nil; firstReady = false; firstStart = false; usingHint = false; hintFallbackUsed = false; openOfferedPlayer = nil
                 if let descriptor = message.media {
@@ -496,7 +504,7 @@ final class WatchTogetherController: ObservableObject {
             else if newRevision || newBarrier { continuingRevision = nil }
             let online = peers.filter { $0.id != participantID && $0.connected }
             let loading = online.first { $0.buffering }
-            let syncing = online.first { !$0.ready }
+            let syncing = online.first { $0.watching && !$0.ready }
             status = online.isEmpty ? "Ожидаем участников"
                 : !state.paused ? "Смотрим вместе"
                 : loading != nil ? "Ждём \(loading!.name): загрузка видео"
@@ -569,6 +577,7 @@ final class WatchTogetherController: ObservableObject {
         if connected, (now - lastMessageAt > 12_000 || now - lastPongAt > 12_000) { disconnected(); return }
         // Only a stable recovery resets the retry budget, not a flapping welcome.
         if connected, now - connectedAt >= 10_000 { attempts = 0 }
+        defer { reportViewing() }
         guard player.watchManaged, connected, let timeline, let media else { return }
         // A recorded catalog source can renew its expiring CDN URL in place. Its
         // durable card identity remains the same while AVPlayerItem changes.
@@ -848,6 +857,17 @@ final class WatchTogetherController: ObservableObject {
         if value { player.player.remotePause() }
         else { alignedBarrier = -1; readiness = WatchReadiness(); lastReadiness = nil }
         tick()
+    }
+
+    /// Whether this Mac has the shared video open: a player window (or the mini player) showing
+    /// it, or an accepted offer on its way there. A failed offer is not open.
+    private func reportViewing() {
+        guard connected, media != nil else { return }
+        let viewing = player.watchManaged && !away && (openOfferedPlayer == nil || offerOpening)
+        if let value = viewingReport.next(viewing: viewing, known: peers.first { $0.id == participantID }?.viewing) {
+            WatchLog.shared.write("viewing", ["open": value])
+            send(["type": "viewing", "epoch": epoch, "viewing": value])
+        }
     }
 
     private func startPrerolled(revision: Int, prerolled: Bool) {

@@ -220,7 +220,10 @@ function begin(url, position = 0, autoplay = false) {
     }, { once: true });
   } else if (Hls.isSupported()) {
     prefetch = new Prefetcher(api);
-    hls = new Hls({ ...hlsConfig(Hls.DefaultConfig), startPosition: position,
+    // HLS may round a fragment lookup forward by its tolerance. Include the frame
+    // at the bookmark even near a boundary, or a paused seek can wait forever.
+    const loadFrom = Math.max(0, position - Hls.DefaultConfig.maxFragLookUpTolerance);
+    hls = new Hls({ ...hlsConfig(Hls.DefaultConfig), startPosition: loadFrom,
       loader: createLoader(api, prefetch, (duration, ms) => fragmentSpeed.add(duration, ms)) });
     prefetch.attach(hls);
     let recoveryReadiness = {}, refreshing = false;

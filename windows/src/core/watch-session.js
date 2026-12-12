@@ -135,6 +135,8 @@ export class WatchSession extends EventEmitter {
     this.send({v:1,type:'control',epoch:this.room.epoch,revision:seen,...wire.control(value)});
   }
   ready(value) { this.requireRoom(); const r=wire.ready(value); if(r.epoch!==this.room.epoch||r.barrier!==this.room.barrier) return; this.send({v:1,type:'ready',...r}); }
+  // The film's window is open on this device (true) or was closed (false).
+  viewing(value) { this.requireRoom(); this.send({v:1,type:'viewing',epoch:this.room.epoch,viewing:value===true}); }
   leave() { try { this.send({v:1,type:'leave'}); } catch {} this.dispose(); this.room=null; this.identity=null; this.status='idle'; this.message=''; this.errorCode=''; this.changed(); }
   close() { this.requireRoom(); if(!this.identity.isHost) throw Error('Только создатель может закрыть комнату'); this.send({v:1,type:'close'}); this.dispose(); this.identity=null; this.status='closed'; this.changed(); }
 }
