@@ -29,9 +29,11 @@ export function hlsConfig(defaults) {
 // produces neither success nor another fatal error. Timers never outlive begin().
 export class HlsRecovery {
   constructor({ hls, url, onRecovering, onFailure, hasRecovered,
+    // Where loading resumes: the media element's position, which follows the room while recovering.
+    position = () => -1,
     // Chromium rejects native timer functions invoked with HlsRecovery as their receiver.
     schedule = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id), random = Math.random }) {
-    Object.assign(this, { hls, url, onRecovering, onFailure, hasRecovered, schedule, cancel, random });
+    Object.assign(this, { hls, url, onRecovering, onFailure, hasRecovered, position, schedule, cancel, random });
     this.networkAttempts = 0;
     this.mediaAttempts = 0;
   }
@@ -55,7 +57,10 @@ export class HlsRecovery {
         this.didAttempt = true;
         // startLoad cannot restart a manifest that never successfully loaded.
         if (data.details?.startsWith('manifest')) this.hls.loadSource(this.url);
-        else this.hls.startLoad();
+        else {
+          const at = this.position();
+          this.hls.startLoad(Number.isFinite(at) && at >= 0 ? at : -1);
+        }
       }, delay * (1 + .2 * this.random()));
     } else if (data.type === 'mediaError' && this.mediaAttempts < 2) {
       if (this.mediaAttempts++ === 1) this.hls.swapAudioCodec();
@@ -75,7 +80,7 @@ export class HlsRecovery {
     if (!this.active) return;
     this.exhausted = true;
     this.clear(); this.hls.stopLoad();
-    this.onRecovering(false);
+    this.onRecovering(false, true);
     this.onFailure(new Error(STREAM_FAILURE));
   }
   clear() {

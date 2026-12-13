@@ -48,6 +48,10 @@ final class PlayerViewModel: ObservableObject {
     @Published private(set) var startupStage: String?
     private var startupTitle: String?
     private var roomStartupPosition: Double?
+    /// The player shows, or is opening, the room's own video, so the room's time is where it
+    /// starts. A film opened here for the room is not the room's video until the room takes it:
+    /// until then it starts from its own bookmark, never from the previous film's room time.
+    private var followsRoom = false
     private var startupSeekInFlight = false
     @Published private var pendingResume: Double?
 
@@ -57,7 +61,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func updateRoomStartupPosition(_ position: Double) {
-        guard position.isFinite else { return }
+        guard position.isFinite, followsRoom else { return }
         roomStartupPosition = max(0, position)
         if startupStage != nil { startupPosition = roomStartupPosition }
     }
@@ -69,6 +73,7 @@ final class PlayerViewModel: ObservableObject {
         player.replaceCurrentItem(with: nil)
         activeItemID = nil; item = nil; stream = nil
         startupTitle = descriptor.title
+        followsRoom = true
         roomStartupPosition = max(0, position)
         startupPosition = roomStartupPosition
         duration = descriptor.duration ?? descriptor.stream?.duration
@@ -76,6 +81,11 @@ final class PlayerViewModel: ObservableObject {
         if !checking, descriptor.stream != nil { startupStage = "Обновляем ссылку…" }
         isRefreshingSource = true
     }
+
+    /// The room took the video on screen (shared from here, or already open when it arrived).
+    func followRoom() { followsRoom = true }
+
+    private func leaveRoomTimeline() { followsRoom = false; roomStartupPosition = nil }
 
     func updatingWatchLink() {
         if watchManaged, isRefreshingSource { startupStage = "Обновляем ссылку…" }
@@ -176,7 +186,7 @@ final class PlayerViewModel: ObservableObject {
                           qualityHeight: descriptor.qualityHeight,
                           subtitles: (hint.subtitles ?? []).compactMap { track in
                               URL(string: track.url).map { SubtitleTrack(label: track.label, url: $0) }
-                          }), downloadItemID: record?.id, watchTogether: true)
+                          }), downloadItemID: record?.id, watchTogether: true, forRoom: true)
     }
 
     /// Where a shared video starts for everyone: the current spot when this video is already
@@ -199,6 +209,7 @@ final class PlayerViewModel: ObservableObject {
     func setWatchManaged(_ enabled: Bool) {
         guard watchManaged != enabled else { return }
         watchManaged = enabled
+        if !enabled { leaveRoomTimeline() }
         player.roomControl = enabled ? { [weak self] action, value in self?.watchControl?(action, value) } : nil
         player.remotePause()
         // The room owns buffering (one chunk ahead) and needs frame-accurate setRate(atHostTime:),
@@ -256,7 +267,7 @@ final class PlayerViewModel: ObservableObject {
     func installWatchMedia(_ source: StreamItem, descriptor: WatchMedia) {
         let record = recordWatchMedia(descriptor)
         if let record { downloadVM.updateStreamURLs(record.id, url: source.url, referer: source.referer) }
-        stream(source, downloadItemID: record?.id, watchTogether: true)
+        stream(source, downloadItemID: record?.id, watchTogether: true, forRoom: true)
     }
 
     func resolveWatchMedia(_ descriptor: WatchMedia) async throws {
@@ -292,10 +303,10 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// Standalone files use their own resume identity and never enter download history.
-    func openLocal(_ url: URL, watchTogether: Bool = false) {
+    func openLocal(_ url: URL, watchTogether: Bool = false, forRoom: Bool = false) {
         guard url.isFileURL else { return }
         stream(StreamItem(id: "file:" + url.standardizedFileURL.path,
-                          title: url.deletingPathExtension().lastPathComponent, url: url), watchTogether: watchTogether)
+                          title: url.deletingPathExtension().lastPathComponent, url: url), watchTogether: watchTogether, forRoom: forRoom)
     }
 
     private func prepareSoloPlayback() {
@@ -312,7 +323,8 @@ final class PlayerViewModel: ObservableObject {
     /// Local files stay instant. A failed item must be rebuilt, not merely played again.
     func open(_ item: DownloadItem, forceReload: Bool = false, watchTogether: Bool = false) {
         if !forceReload && !watchTogether { prepareSoloPlayback() }
-        guard let file = downloadVM.playableFile(item) else { streamItem(item, watchTogether: watchTogether); return }
+        if !forceReload { leaveRoomTimeline() }
+        guard let file = downloadVM.playableFile(item) else { streamItem(item, watchTogether: watchTogether, reload: forceReload); return }
         let reopeningPosition = self.item?.id == item.id ? pendingResume : nil
         persist()
         beginPlaybackRequest()
@@ -349,8 +361,10 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// Plays a source just resolved by the card; failures can renew it from its saved page.
-    func stream(_ stream: StreamItem, downloadItemID: UUID? = nil, watchTogether: Bool = false) {
+    /// `forRoom`: the room's own video (an accepted offer), which starts at the room's time.
+    func stream(_ stream: StreamItem, downloadItemID: UUID? = nil, watchTogether: Bool = false, forRoom: Bool = false) {
         if !watchTogether { prepareSoloPlayback() }
+        if !forRoom { leaveRoomTimeline() }
         let reopeningPosition = self.stream?.id == stream.id ? pendingResume : nil
         persist()
         beginPlaybackRequest()
@@ -408,8 +422,9 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// Probe the saved source first; its durable card is the bounded fallback.
-    func streamItem(_ item: DownloadItem, watchTogether: Bool = false) {
+    func streamItem(_ item: DownloadItem, watchTogether: Bool = false, reload: Bool = false) {
         if !watchTogether { prepareSoloPlayback() }
+        if !reload { leaveRoomTimeline() }
         if downloadVM.playableFile(item) != nil { open(item, watchTogether: watchTogether); return }
         let current = downloadVM.downloadHistory.first { $0.id == item.id } ?? item
         let identity = activeItemID == current.id ? stream?.id : nil
