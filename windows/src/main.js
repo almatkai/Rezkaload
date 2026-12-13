@@ -164,7 +164,7 @@ function reportViewing() {
 function broadcastWatch() {
   reportViewing();
   for (const [id, entry] of windows) {
-    if (entry.win.isDestroyed()) continue;
+    if (entry.win.isDestroyed() || entry.win.webContents.isDestroyed()) continue;
     // Follow a moving room, including seeks made during a slow URL lookup.
     const change = entry.startup?.watchKey ? { startup: startupView(id) } : { watch: watchView(id) };
     entry.win.webContents.send('rezka:change', change);
@@ -411,7 +411,7 @@ function webURL(value) {
 }
 function send(value) {
   for (const w of windows.values())
-    if (!w.win.isDestroyed()) w.win.webContents.send("rezka:change", value);
+    if (!w.win.isDestroyed() && !w.win.webContents.isDestroyed()) w.win.webContents.send("rezka:change", value);
 }
 function state() {
   return { ...queue.snapshot(), update: updateState };
@@ -657,8 +657,11 @@ async function streamPlayer(spec, { controller = new AbortController(), watchKey
     duration: resolved?.source.duration ?? previous?.playbackDuration ?? prefs.positions[key]?.duration,
     phase: resolved ? 'buffer' : checking ? 'check' : 'search',
   };
+  // A page closed from inside (or a crashed renderer) loses its webContents before the window
+  // reports "closed"; that is a cancelled opening too, not an error for the main window.
+  const gone = () => win.isDestroyed() || win.webContents.isDestroyed();
   const phase = value => {
-    if (signal.aborted || win.isDestroyed() || entry.startup !== startup || startup.phase === value) return;
+    if (signal.aborted || gone() || entry.startup !== startup || startup.phase === value) return;
     startup.phase = value;
     win.webContents.send('rezka:change', { startup: startupView(id) });
   };
@@ -691,7 +694,7 @@ async function streamPlayer(spec, { controller = new AbortController(), watchKey
     phase('buffer');
     const history = await queue.recordStream(spec, { ...source, url: quality.url });
     signal.throwIfAborted();
-    if (watchKey && watchKey !== watchMediaKey) return;
+    if (gone() || (watchKey && watchKey !== watchMediaKey)) return;
     players.set(id, {
       key, itemId: history.id, spec,
       title: [spec.title, ...spec.folderTitles, spec.voiceTitle].filter(Boolean).join(" — "),
@@ -711,7 +714,7 @@ async function streamPlayer(spec, { controller = new AbortController(), watchKey
     }
     return id;
   } catch (error) {
-    if (!signal.aborted) throw error;
+    if (!signal.aborted && !gone()) throw error;
   } finally {
     signal.removeEventListener('abort', cancel);
     entry.startup = null;
