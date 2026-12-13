@@ -307,3 +307,25 @@ test('a catch-up that the room overtakes jumps further ahead next time', async t
   clock(9000); transport.tick(); // still loading while the room went to 108
   assert.equal(video.currentTime, 108 + 6, 'lead grows 4 → 6 s');
 });
+test('a room seek during stream recovery moves the media element, and a failed recovery is logged as failed', t => {
+  const video = new Video(), logs = [];
+  video.duration = 7200; video.bufferedEnd = 7200;
+  const transport = new WatchTransport({ video, interval: 0, now: () => 1000, log: event => logs.push(event),
+    api: { watchControl: async () => {}, watchReady: async () => {} } });
+  t.after(() => transport.dispose());
+  transport.update(snapshot({ state: { ...snapshot().state, position: 1752.333 } }));
+  video.finishSeek();
+  transport.setRecovering(true);
+  const seeks = video.seeks;
+  // The room is paused at the same spot: nothing to follow.
+  transport.tick();
+  assert.equal(video.seeks, seeks);
+  transport.update(snapshot({ state: { ...snapshot().state, revision: 2, position: 1304.593, reason: 'seek' } }));
+  assert.equal(video.currentTime, 1304.593, 'the next reload loads the room position');
+  assert.ok(logs.some(e => e.event === 'recover-follow' && e.position === 1304.593));
+  const after = video.seeks;
+  transport.tick();
+  assert.equal(video.seeks, after, 'each room revision is followed once');
+  transport.setRecovering(false, true);
+  assert.equal(logs.filter(e => ['recovered', 'recovery-failed'].includes(e.event)).at(-1).event, 'recovery-failed');
+});

@@ -47,6 +47,20 @@ export function formatSyncEvent(value) {
       return `≈ коррекция закончена: отставание ${signed(value.errorMs)} мс`;
     case 'stall':
       return `⏸ подгрузка видео${Number.isFinite(value.position) ? ` на ${clock(value.position)}` : ''}`;
+    case 'recovering':
+      return '⚠ поток прервался, восстанавливаем';
+    case 'recovered':
+      return '✓ поток восстановлен';
+    case 'recovery-failed':
+      return '✗ поток не восстановился за 60 с';
+    case 'recover-follow':
+      return `↷ во время восстановления комната перешла на ${clock(value.position)}`;
+    case 'seek-stuck':
+      return `⚠ перемотка на ${clock(value.position)} не завершилась за 10 с, перезапускаем загрузку`;
+    case 'slow-fragment':
+      return `🐢 фрагмент ${value.seconds} с видео грузился ${(value.ms / 1000).toFixed(1)} с`;
+    case 'hls-error':
+      return value.fatal ? `✗ ошибка потока ${value.type}/${value.details}${value.status ? ` (HTTP ${value.status})` : ''}` : null;
     default:
       return null;
   }

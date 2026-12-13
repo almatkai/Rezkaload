@@ -724,11 +724,24 @@ async function streamPlayer(spec, { controller = new AbortController(), watchKey
 }
 async function boundedFetch(
   url,
-  { signal, referer, range, max = MAX_BINARY } = {},
+  { signal, referer, range, max = MAX_BINARY, idle = 0 } = {},
 ) {
-  signal = signal
-    ? AbortSignal.any([signal, AbortSignal.timeout(45000)])
-    : AbortSignal.timeout(45000);
+  // `idle`: abort when the server sends nothing (no headers, no bytes) for that long, so a hung
+  // CDN connection is retried in seconds instead of holding a seek for the whole 45 s.
+  const stalled = new AbortController();
+  let idleTimer = null;
+  const alive = () => {
+    if (!idle) return;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => stalled.abort(new Error(`Сервер не отвечает ${Math.round(idle / 1000)} с`)), idle);
+  };
+  alive();
+  signal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(45000), stalled.signal]);
+  try { return await fetchBounded(url, { signal, referer, range, max, alive }); }
+  catch (error) { throw stalled.signal.aborted ? stalled.signal.reason : error; }
+  finally { clearTimeout(idleTimer); }
+}
+async function fetchBounded(url, { signal, referer, range, max, alive }) {
   let response;
   for (let i = 0; i < 6; i++) {
     const cookies = await provider.http.cookieJar?.getCookieString(webURL(url));
@@ -744,6 +757,7 @@ async function boundedFetch(
         ...(range ? { Range: range } : {}),
       },
     });
+    alive();
     await provider.http.storeResponseCookies(response, webURL(url));
     if (response.status >= 300 && response.status < 400) {
       const next = response.headers.get("location");
@@ -769,6 +783,7 @@ async function boundedFetch(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      alive();
       count += value.length;
       if (count > max) throw Error("Превышен размер ответа");
       chunks.push(Buffer.from(value));
@@ -1289,7 +1304,7 @@ function installIPC() {
       throw Error("Слишком много запросов");
     if (range && !/^bytes=\d+-\d*$/.test(range))
       throw Error("Некорректный диапазон");
-    const c = new AbortController();
+    const c = new AbortController(), started = Date.now();
     const timer = setTimeout(() => c.abort(), 45000);
     p.requests.set(id, c);
     try {
@@ -1297,6 +1312,7 @@ function installIPC() {
         signal: c.signal,
         referer: p.referer,
         range,
+        idle: 15000,
       });
       return {
         data: r.bytes.buffer.slice(
@@ -1305,6 +1321,14 @@ function installIPC() {
         ),
         url: r.url,
       };
+    } catch (error) {
+      // A request the player cancelled (seek, close) is not a failure.
+      if (!c.signal.aborted || Date.now() - started >= 45000) {
+        let host = '';
+        try { host = new URL(url).host; } catch {}
+        logError('player', `Запрос видео не удался (${host}${range ? `, ${range}` : ''}, ${Date.now() - started} мс): ${describeError(error).split('\n')[0]}`);
+      }
+      throw error;
     } finally {
       clearTimeout(timer);
       p.requests.delete(id);

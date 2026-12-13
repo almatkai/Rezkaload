@@ -135,8 +135,10 @@ export class WatchTransport {
   }
   toggle() { return this.dispatch({ action: this.intendsToPlay ? 'pause' : 'play' }); }
   failed() { this.mediaError = true; this.readiness = {}; this.report(); }
-  setRecovering(value) {
-    if (!!this.recovering !== !!value) this.log({ event: value ? 'recovering' : 'recovered' });
+  // `failed`: recovery gave up; that is not a recovered stream, whatever the flag says.
+  setRecovering(value, failed = false) {
+    if (!!this.recovering !== !!value) this.log({ event: value ? 'recovering' : failed ? 'recovery-failed' : 'recovered' });
+    if (value && !this.recovering) this.followedRecovery = null;
     this.recovering = value;
     this.buffering = value;
     this.readiness = {};
@@ -215,6 +217,17 @@ export class WatchTransport {
     // Chromium need not emit canplay again after recovery while the room is paused.
     if (!this.recovering && v.readyState >= 3 && !v.error) this.mediaError = false;
     if (!this.connected) { this.report(); return; }
+    // While the stream recovers, a seek in the room moves the media element too: the next reload
+    // then fetches the room's new position instead of the one it was stuck on.
+    if (this.recovering && Number.isFinite(v.duration) && v.duration > 0 && v.readyState >= 1 && s.state &&
+      this.followedRecovery !== s.state.revision) {
+      const goal = Math.min(v.duration, timeline(s.state, this.serverNow()).position);
+      this.followedRecovery = s.state.revision;
+      if (Math.abs(v.currentTime - goal) > 1) {
+        this.log({ event: 'recover-follow', from: round(v.currentTime), position: round(goal) });
+        v.currentTime = goal;
+      }
+    }
     if (!Number.isFinite(v.duration) || v.duration <= 0 || v.readyState < 1 || this.mediaError || this.recovering) { v.pause(); this.report(); return; }
     const serverNow = this.serverNow();
     const target = timeline(s.state, serverNow);

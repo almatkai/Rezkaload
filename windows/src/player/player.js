@@ -266,6 +266,32 @@ function pickPreferred() {
     selectTrack($("tracks").value);
   }
 }
+// HLS errors go to watch.log (room playback) and, when fatal, to errors.log, so a slow or
+// failed start can be explained afterwards. Repeats of the same error are written once per 5 s.
+let lastHlsError = { key: '', at: 0 };
+function reportHlsError(data, code) {
+  const key = `${data.type}/${data.details}/${data.fatal}`, now = performance.now();
+  if (key === lastHlsError.key && now - lastHlsError.at < 5000) return;
+  lastHlsError = { key, at: now };
+  const status = Number.isFinite(Number(code)) && Number(code) > 0 ? Number(code) : null;
+  const frag = data.frag && typeof data.frag.sn === 'number' ? data.frag : null;
+  transport.log({ event: 'hls-error', type: String(data.type ?? ''), details: String(data.details ?? ''), fatal: Boolean(data.fatal),
+    status, sn: frag?.sn ?? null, at: frag ? Math.round(frag.start * 10) / 10 : null, position: Math.round(video.currentTime * 10) / 10 });
+  if (data.fatal) api.rendererError({ message: `HLS ${data.type}/${data.details}${status ? ` (HTTP ${status})` : ''}${frag ? `, фрагмент ${frag.sn} с ${Math.round(frag.start)} с` : ''}, позиция ${Math.round(video.currentTime)} с${data.error?.message ? `: ${data.error.message}` : ''}` }).catch(() => {});
+}
+// A seek that has not landed in 10 s gets its loading restarted at the target: hls.js otherwise
+// waits out each hung request (45 s) and its retries while the room waits for this player.
+let seekWatch = null;
+video.addEventListener('seeking', () => {
+  clearTimeout(seekWatch);
+  seekWatch = setTimeout(function stuck() {
+    if (!hls || !video.seeking || transport.recovering || closing) return;
+    transport.log({ event: 'seek-stuck', position: Math.round(video.currentTime * 10) / 10, ready: video.readyState });
+    hls.stopLoad(); hls.startLoad(video.currentTime);
+    seekWatch = setTimeout(stuck, 15000);
+  }, 10000);
+});
+video.addEventListener('seeked', () => clearTimeout(seekWatch));
 function begin(url, position = 0, autoplay = false) {
   const generation = ++sourceGeneration;
   if (frameCallback != null) video.cancelVideoFrameCallback?.(frameCallback);
@@ -311,15 +337,20 @@ function begin(url, position = 0, autoplay = false) {
     // at the bookmark even near a boundary, or a paused seek can wait forever.
     const loadFrom = Math.max(0, position - Hls.DefaultConfig.maxFragLookUpTolerance);
     hls = new Hls({ ...hlsConfig(Hls.DefaultConfig), startPosition: loadFrom,
-      loader: createLoader(api, prefetch, (duration, ms) => fragmentSpeed.add(duration, ms)) });
+      loader: createLoader(api, prefetch, (duration, ms) => {
+        fragmentSpeed.add(duration, ms);
+        // A fragment that takes longer than the video it holds is why the picture waits.
+        if (ms > 5000 && generation === sourceGeneration) transport.log({ event: 'slow-fragment', ms: Math.round(ms), seconds: Math.round(duration * 10) / 10 });
+      }) });
     prefetch.attach(hls);
     let recoveryReadiness = {}, refreshing = false;
     recovery = new HlsRecovery({
       hls, url,
-      onRecovering: value => {
+      position: () => video.currentTime,
+      onRecovering: (value, failed) => {
         if (value) { recoveryReadiness = {}; buffering(); observeFrame(); }
         else error('');
-        transport.setRecovering(value);
+        transport.setRecovering(value, failed);
       },
       onFailure: failure => { transport.failed(); error(failure); },
       hasRecovered: () => {
@@ -333,6 +364,7 @@ function begin(url, position = 0, autoplay = false) {
     hls.on(Hls.Events.ERROR, (_event, data) => {
       if (generation !== sourceGeneration || refreshing) return;
       const code = data.response?.code ?? data.error?.code;
+      reportHlsError(data, code);
       const hintFailure = (config.hint || config.stored) && !hintReady && (data.fatal || Number(code) >= 400);
       if ((hintFailure || code === 403 || code === 410) && !refreshUsed) {
         refreshUsed = true; refreshing = true;

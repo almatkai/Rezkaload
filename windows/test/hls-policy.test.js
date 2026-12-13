@@ -128,3 +128,15 @@ test('player prefetch: a seek target loads alone, then the next fragments load i
   assert.deepEqual(requests.slice(7), ['f31.ts', 'f32.ts', 'f33.ts', 'f34.ts']);
   prefetch.reset();
 });
+test('network recovery resumes loading where the media element now is, and a failure is reported as such', t => {
+  let at = 1304.5;
+  const recovering = [];
+  const { recovery, calls, failures, tick } = setup(t, { position: () => at, onRecovering: (value, failed) => recovering.push([value, Boolean(failed)]) });
+  recovery.handle(network); tick(1000);
+  assert.deepEqual(calls.filter(c => c[0] === 'startLoad').at(-1), ['startLoad', 1304.5]);
+  at = NaN; recovery.handle(network); tick(2000);
+  assert.deepEqual(calls.filter(c => c[0] === 'startLoad').at(-1), ['startLoad', -1]);
+  tick(60000);
+  assert.equal(failures.length, 1);
+  assert.deepEqual(recovering, [[true, false], [false, true]]);
+});

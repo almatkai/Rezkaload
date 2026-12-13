@@ -269,7 +269,7 @@ struct PlayerStateHarness {
         try require(env.player.startupPosition == 44, "Room target remains current during resolution")
         try require(env.player.startupCaption == "Позиция комнаты · 00:44", "Room caption takes priority over bookmark")
         let source = StreamItem(id: "room-test", title: descriptor.title, url: server.appendingPathComponent("video.m3u8"), duration: 90)
-        env.player.stream(source, downloadItemID: env.record.id, watchTogether: true)
+        env.player.stream(source, downloadItemID: env.record.id, watchTogether: true, forRoom: true)
         try require(env.player.startupPosition == 44, "The room takes priority over the 20s bookmark")
         try await wait("HLS positioned at room time before playback") {
             let av = env.player.player
@@ -282,6 +282,23 @@ struct PlayerStateHarness {
         env.player.showWatchSourceFailure()
         env.player.displayedFirstFrame()
         try require(env.player.playbackError != nil, "First frame cannot dismiss a source error")
+
+        // The room is far into that film; then this Mac opens another film to show it.
+        env.player.updateRoomStartupPosition(2253.788)
+        let fresh = StreamItem(id: "fresh-" + UUID().uuidString, title: "New movie", url: source.url, duration: 90)
+        env.player.stream(fresh, watchTogether: true)
+        try require((env.player.startupPosition ?? 0) == 0, "A new film must not start at the previous film's room time")
+        // Ticks for the previous film keep arriving until the room takes the new one.
+        env.player.updateRoomStartupPosition(2254.5)
+        try require((env.player.startupPosition ?? 0) == 0, "The previous film's room time is ignored for the new film")
+        try await wait("New film ready") { env.player.player.currentItem?.status == .readyToPlay }
+        try require(env.player.player.currentTime().seconds < 1, "New film stays at its start")
+        try require(env.player.watchStartPosition == 0, "A film without a bookmark is shared from 00:00")
+        // Once the room takes it, its time applies again.
+        env.player.followRoom()
+        env.player.updateRoomStartupPosition(12)
+        env.player.retry()
+        try require(env.player.startupPosition == 12, "A reload of the room's video starts at the room's time")
     }
 
     @MainActor static func testHistoryRefresh(_ server: URL) async throws {

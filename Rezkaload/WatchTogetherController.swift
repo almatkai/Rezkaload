@@ -460,13 +460,13 @@ final class WatchTogetherController: ObservableObject {
                     if !mine { player.recordWatchMedia(descriptor) }
                     if mine, descriptor == pendingCatalogMedia, let item = pendingCatalogItem, item === player.player.currentItem {
                         acceptedItem = item; pendingCatalogItem = nil; pendingCatalogMedia = nil
-                        player.setWatchManaged(true); offerFulfilled = true
+                        player.setWatchManaged(true); player.followRoom(); offerFulfilled = true
                     } else if mine, descriptor == pendingCatalogMedia, pendingCatalogResolving, player.isRefreshingSource {
                         // The player is resolving this same card itself (history item); tick() accepts it.
                         pendingCatalogMedia = nil
                         // Already managed by the row's explicit share action. Do not cancel its resolver.
                         offerFulfilled = true
-                        player.setWatchManaged(true)
+                        player.setWatchManaged(true); player.followRoom()
                     } else if mine {
                         offerFulfilled = true; player.setWatchManaged(true); load(descriptor)
                     } else if let spec = descriptor.downloadSpec, let current = player.watchSpec,
@@ -474,7 +474,7 @@ final class WatchTogetherController: ObservableObject {
                               player.isWindowOpen || player.isFloating,
                               let item = player.player.currentItem, item.status != .failed,
                               !(player.localVideoURL != nil && (current.startTime ?? 0) > 0) {
-                        acceptedItem = item; offerFulfilled = true; player.setWatchManaged(true)
+                        acceptedItem = item; offerFulfilled = true; player.setWatchManaged(true); player.followRoom()
                     } else {
                         if player.watchManaged { player.setWatchManaged(false) }
                         WatchLog.shared.write("offer")
@@ -1153,6 +1153,9 @@ final class WatchTogetherController: ObservableObject {
     private func verifyLocal(_ url: URL, descriptor: WatchMedia, epoch mediaEpoch: Int) {
         sourceTask?.cancel()
         player.setWatchManaged(true); offerOpening = true; offerError = nil
+        // The matching file is the room's video: it opens at the room's time.
+        player.followRoom()
+        if let timeline { player.updateRoomStartupPosition(timeline.position(at: serverNow)) }
         acceptedItem = nil; matchedLocalURL = nil
         alignedBarrier = -1; lastReadiness = nil
         player.player.remotePause(); reportReady(false, buffering: false)
@@ -1167,7 +1170,7 @@ final class WatchTogetherController: ObservableObject {
                 guard self.epoch == mediaEpoch, self.isActive else { return }
                 guard fingerprint == descriptor.fingerprint, duration.isFinite,
                       abs(duration - (descriptor.duration ?? 0)) <= 0.5 else { throw WatchFailure("Файлы не совпадают (проверка выборок и длительности). Выберите тот же файл.") }
-                self.player.openLocal(url, watchTogether: true)
+                self.player.openLocal(url, watchTogether: true, forRoom: true)
                 self.matchedLocalURL = url; self.acceptedItem = self.player.player.currentItem
                 self.error = nil; self.alignedBarrier = -1; self.lastReadiness = nil
                 self.openedOfferedPlayer()
