@@ -29,6 +29,7 @@ import * as watchWire from "./core/watch-protocol.js";
 import { PartnerLink } from "./core/watch-partner.js";
 import { readInvite, InviteError } from "./core/watch-invite.js";
 import { WatchLog } from "./core/watch-log.js";
+import { SyncLog } from "./core/sync-log.js";
 import { ErrorLog, describeError } from "./core/error-log.js";
 import { shareDescriptor, resolveOfferedSource, claimHintFallback, sameCatalog, waitForConnection, playlistPath } from './core/watch-source.js';
 
@@ -223,7 +224,10 @@ function loadPartner() {
 }
 partnerLink.on('partner', partner => persistPartner(partner));
 partnerLink.on('change', () => broadcastWatch());
-let watchLog = null, lastLoggedWatch = '';
+let watchLog = null, syncLog = null, lastLoggedWatch = '';
+const logSync = (event) => {
+  try { syncLog ??= new SyncLog(app.getPath('logs')); syncLog.event(event, { title: watch.snapshot().media?.title ?? '' }); } catch { /* diagnostics only */ }
+};
 const logWatch = (source, event) => {
   try { watchLog ??= new WatchLog(app.getPath('logs')); watchLog.write(source, event); } catch { /* diagnostics only */ }
 };
@@ -1003,7 +1007,7 @@ function installIPC() {
       if (watchTiming?.key !== watchMediaKey || watchTiming.started) return;
       watchTiming.started = true;
       logWatch('player', { event: 'start', msSinceAccept: Date.now() - watchTiming.accepted });
-    } else logWatch('player', value);
+    } else { logWatch('player', value); logSync(value); }
   });
   handle('watchReady', ['player'], async (e, value) => {
     const p = player(e);

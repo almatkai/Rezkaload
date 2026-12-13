@@ -100,7 +100,7 @@ private struct DownloadSettingsView: View {
                         }
                     }
                 }
-                Text("Если что-то не работает, пришлите файл watch.log из этой папки.")
+                Text("Если что-то не работает, пришлите файлы watch.log и sync.log из этой папки. В sync.log каждые 5 секунд совместного просмотра записано отставание от общей шкалы комнаты.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

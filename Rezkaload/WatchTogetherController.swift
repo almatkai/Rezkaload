@@ -656,6 +656,7 @@ final class WatchTogetherController: ObservableObject {
         if let source = stallSource, !stalledLocally {
             stalledLocally = true; readiness = WatchReadiness(); syncError = nil; correcting = false
             WatchLog.shared.write("stall", ["source": source, "position": position, "ahead": bufferedAhead(item)])
+            WatchSyncLog.shared.note("⏸ подгрузка видео на \(WatchSyncLog.clock(position))")
         }
         let ranges = loadedRanges(item)
         let ready = readiness.update(playable: !item.isPlaybackBufferEmpty,
@@ -737,6 +738,7 @@ final class WatchTogetherController: ObservableObject {
             if shouldRun, inBuffer(item, goal) { localSeek(to: goal, error: raw) }
             else {
                 WatchLog.shared.write("correct-seek", ["errorMs": raw * 1000, "local": false, "position": goal])
+                WatchSyncLog.shared.note("↷ коррекция прыжком: было \(WatchSyncLog.signed(raw * 1000)) мс → \(WatchSyncLog.clock(goal))")
                 if shouldRun { catchUp(timeline) } else { align(to: goal, barrier: barrier) }
             }
             return
@@ -747,14 +749,21 @@ final class WatchTogetherController: ObservableObject {
         if playing, isCorrecting != correcting {
             correcting = isCorrecting
             WatchLog.shared.write(isCorrecting ? "correct-start" : "correct-end", ["errorMs": syncError! * 1000, "rate": rate])
+            WatchSyncLog.shared.note(isCorrecting
+                ? "≈ коррекция скоростью \(String(format: "%.3f", rate)): отставание \(WatchSyncLog.signed(syncError! * 1000)) мс"
+                : "≈ коррекция закончена: отставание \(WatchSyncLog.signed(syncError! * 1000)) мс")
         }
         if abs(Double(av.rate) - rate) > 0.0001 {
             if !firstStart { firstStart = true; timing("start") }
             av.remoteRate(Float(rate))
         }
-        if playing, now - lastSample >= 5_000 {
-            lastSample = now
-            WatchLog.shared.write("sync", ["errorMs": syncError! * 1000, "rawMs": raw * 1000, "rate": rate,
+        // Sampled on the room clock's grid, so both devices log the same instants (sync.log).
+        let slot = (time / 5_000).rounded(.down)
+        if playing, slot != lastSample {
+            lastSample = slot
+            WatchSyncLog.shared.sample(roomMs: slot * 5_000, position: position, errorMs: syncError! * 1000, rate: rate,
+                                       ahead: bufferedAhead(item), title: media.title)
+            WatchLog.shared.write("sync", ["roomMs": slot * 5_000, "position": position, "errorMs": syncError! * 1000, "rawMs": raw * 1000, "rate": rate,
                                            "ahead": bufferedAhead(item), "offsetMs": clock.offset])
         }
     }
@@ -783,6 +792,7 @@ final class WatchTogetherController: ObservableObject {
         // Playback continues while the seek runs, so aim where the room will be when it lands.
         let goal = target + seekLead * (timeline?.rate ?? 1)
         WatchLog.shared.write("correct-seek", ["errorMs": raw * 1000, "local": true, "position": goal, "leadMs": seekLead * 1000])
+        WatchSyncLog.shared.note("↷ коррекция прыжком: было \(WatchSyncLog.signed(raw * 1000)) мс → \(WatchSyncLog.clock(goal)) (внутри буфера)")
         localSeekUntil = now + 3_000; syncError = nil; correcting = false; lastLocalSeekAt = now
         let id = applyID, began = now
         player.player.remoteSeek(to: CMTime(seconds: goal, preferredTimescale: 600)) { [weak self] success in

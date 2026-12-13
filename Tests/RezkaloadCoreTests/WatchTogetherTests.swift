@@ -172,6 +172,23 @@ final class WatchTogetherTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("watch.1.log").path), "rotates past maxBytes")
     }
 
+    func testSyncLogWritesAHeaderPerFilmAndReadableSamples() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = WatchSyncLog(directory: directory)
+        let room = 1_797_167_065_000.0   // 2026-12-13T13:04:25Z
+        log.sample(roomMs: room, position: 754.5674, errorMs: -12.2, rate: 1, ahead: 23.42, title: "Фильм")
+        log.sample(roomMs: room + 5_000, position: 759.6, errorMs: 340, rate: 1.03, ahead: 20, title: "Фильм")
+        log.note("⏸ подгрузка видео на \(WatchSyncLog.clock(3725.5))")
+        log.flush()
+        let lines = try String(contentsOf: log.file, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines.count, 4)
+        XCTAssertTrue(lines[0].contains("▶ Mac: совместный просмотр «Фильм»"))
+        XCTAssertTrue(lines[1].hasSuffix("комната 13:04:25Z  фильм 00:12:34.567  отставание −12 мс  скорость 1.000  буфер 23.4 с"), lines[1])
+        XCTAssertTrue(lines[2].contains("комната 13:04:30Z") && lines[2].contains("отставание +340 мс"), lines[2])
+        XCTAssertTrue(lines[3].hasSuffix("на 01:02:05.500"), lines[3])
+    }
+
     func testSharedSampledFingerprints() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

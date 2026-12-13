@@ -273,9 +273,11 @@ export class WatchTransport {
       this.log({ event: this.correcting ? 'correct-start' : 'correct-end', errorMs: Math.round(this.error * 1000), rate });
     }
     if (Math.abs(v.playbackRate - rate) > 1e-4) v.playbackRate = rate;
-    if (playing && this.now() - this.lastSample >= SAMPLE_EVERY) {
-      this.lastSample = this.now();
-      this.log({ event: 'sync', errorMs: Math.round(this.error * 1000), rawMs: Math.round(raw * 1000), rate: Math.round(rate * 1000) / 1000,
+    // Sampled on the room clock's grid, so both devices log the same instants (sync.log).
+    const slot = Math.floor(serverNow / SAMPLE_EVERY);
+    if (playing && slot !== this.lastSample) {
+      this.lastSample = slot;
+      this.log({ event: 'sync', roomMs: slot * SAMPLE_EVERY, position: round(v.currentTime), errorMs: Math.round(this.error * 1000), rawMs: Math.round(raw * 1000), rate: Math.round(rate * 1000) / 1000,
         ahead: round(bufferedAhead(v)), latencyMs: Math.round(this.playLatency), offsetMs: Math.round(s.clockOffset ?? 0) });
     }
     const ready = this.updateReadiness();
