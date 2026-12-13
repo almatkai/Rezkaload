@@ -128,3 +128,38 @@ test('watch outgoing backpressure accounts for the pending message and forbids u
   next.message({ ...room(), type: 'snapshot' });
   assert.equal(session.snapshot().status, 'error');
 });
+test('watch join that fails on a saved port probes 47631–47640 and moves to the port the host now uses', async t => {
+  const probes = [];
+  const session = new WatchSession({ WebSocket: Socket, now: () => 1000, random: () => .5,
+    probe: async (host, ports) => { probes.push({ host, ports }); return 47632; } });
+  t.after(() => session.leave());
+  const moved = [], diagnostics = [];
+  session.on('endpoint', url => moved.push(url));
+  session.on('diagnostic', event => diagnostics.push(event));
+  session.connect({ endpoint: '100.67.107.38:47631', name: 'Ako', code: '6V47-VP52-JWA0' });
+  Socket.instances.at(-1).close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(probes[0].host, '100.67.107.38');
+  assert.ok(!probes[0].ports.includes(47631) && probes[0].ports.includes(47640));
+  assert.deepEqual(moved, ['ws://100.67.107.38:47632/ws']);
+  const retry = Socket.instances.at(-1);
+  assert.equal(retry.url, 'ws://100.67.107.38:47632/ws');
+  assert.equal(session.snapshot().status, 'connecting');
+  assert.equal(diagnostics[0].event, 'connect-failed');
+  assert.equal(diagnostics[1].found, 47632);
+  // A second failure does not probe again; it reports the Tailscale error.
+  retry.close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(probes.length, 1);
+  assert.equal(session.snapshot().status, 'error');
+  assert.equal(session.snapshot().errorCode, 'unreachable');
+});
+test('watch join gives up with the Tailscale error when no neighbouring port answers', async t => {
+  const session = new WatchSession({ WebSocket: Socket, now: () => 1000, random: () => .5, probe: async () => null });
+  t.after(() => session.leave());
+  session.connect({ endpoint: '100.67.107.38:47631', name: 'Ako', code: '6V47-VP52-JWA0' });
+  Socket.instances.at(-1).close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(session.snapshot().status, 'error');
+  assert.match(session.snapshot().error, /Tailscale/);
+});

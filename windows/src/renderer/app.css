@@ -357,3 +357,9 @@ dialog label select {
     color: #101010;
   }
 }
+.logs-path {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}

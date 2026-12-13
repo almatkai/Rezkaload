@@ -43,6 +43,8 @@ const methods = [
   "watchDetach",
   "watchForget",
   "watchReconnect",
+  "logs",
+  "rendererError",
 ];
 // Electron wraps handler errors as "Error invoking remote method 'rezka:x': Error: …".
 // Only the handler's own (already user-facing) message may reach the interface.

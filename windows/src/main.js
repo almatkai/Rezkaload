@@ -12,6 +12,8 @@ import {
   powerMonitor,
 } from "electron";
 import { createReadStream } from "node:fs";
+import net from "node:net";
+import os from "node:os";
 import { readFile, writeFile, rename, mkdir, stat } from "node:fs/promises";
 import { Readable } from "node:stream";
 import path from "node:path";
@@ -27,6 +29,7 @@ import * as watchWire from "./core/watch-protocol.js";
 import { PartnerLink } from "./core/watch-partner.js";
 import { readInvite, InviteError } from "./core/watch-invite.js";
 import { WatchLog } from "./core/watch-log.js";
+import { ErrorLog, describeError } from "./core/error-log.js";
 import { shareDescriptor, resolveOfferedSource, claimHintFallback, sameCatalog, waitForConnection, playlistPath } from './core/watch-source.js';
 
 import { watching, offerFrom, ViewingReport } from './core/watch-presence.js';
@@ -81,8 +84,26 @@ let queue,
     },
   },
   prefsWrite = Promise.resolve();
+// errors.log (and watch.log) live in %APPDATA%\\Rezkaload\\logs; Settings shows the folder.
+let errorLog = null;
+const logError = (scope, message, details) => {
+  try { errorLog ??= new ErrorLog(app.getPath('logs')); errorLog.write(scope, message, details); } catch { /* diagnostics only */ }
+};
+process.on('uncaughtException', (error) => logError('crash', describeError(error)));
+process.on('unhandledRejection', (error) => logError('unhandled', describeError(error)));
+// Parallel plain TCP connects: the first port in order that accepts wins.
+function probePorts(host, ports, timeout = 2500) {
+  const target = host.replace(/^\[|\]$/g, '');
+  return Promise.all(ports.map((port) => new Promise((resolve) => {
+    const socket = net.connect({ host: target, port });
+    const done = (ok) => { socket.destroy(); resolve(ok ? port : null); };
+    socket.setTimeout(timeout, () => done(false));
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+  }))).then((found) => found.find(Boolean) ?? null);
+}
 // One session per application. Credentials remain inside WatchSession in main.
-const watch = new WatchSession();
+const watch = new WatchSession({ probe: probePorts });
 // v2: the remembered partner reconnects quietly in the background.
 const partnerLink = new PartnerLink({ session: watch });
 let activePlayer = null, watchPlayer = null, pendingShare = null, pendingJoin = null;
@@ -206,10 +227,24 @@ let watchLog = null, lastLoggedWatch = '';
 const logWatch = (source, event) => {
   try { watchLog ??= new WatchLog(app.getPath('logs')); watchLog.write(source, event); } catch { /* diagnostics only */ }
 };
+watch.on('diagnostic', (event) => {
+  logWatch('session', event);
+  if (event.event === 'connect-failed')
+    logError('watch', `Нет соединения с ${event.host}:${event.port} (${event.phase}, попытка ${event.attempt + 1}): ${event.reason}`);
+  else if (event.event === 'port-probe')
+    logError('watch', event.found ? `Комната найдена на порту ${event.found} вместо ${event.from}` : `Порты 47631–47640 на ${event.host} не отвечают`);
+});
+// The host restarted on another port: remember the working address for the next launch.
+watch.on('endpoint', (endpoint) => {
+  if (pendingJoin) pendingJoin.endpoint = endpoint;
+  if (partnerLink.active && partnerLink.partner) { partnerLink.partner.endpoint = endpoint; persistPartner(partnerLink.partner); }
+  if (prefs.watch) { prefs.watch = { ...prefs.watch, endpoint }; persistPrefs().catch(() => {}); }
+});
 watch.on('change', (s) => {
   const summary = `${s.status}|${s.errorCode}|${s.peers.map(p => `${p.isHost ? 'h' : 'g'}${+p.connected}${+p.ready}${+p.buffering}`).join(',')}`;
   if (summary !== lastLoggedWatch) {
     lastLoggedWatch = summary;
+    if (s.status === 'error') logError('watch', `Ошибка совместного просмотра (${s.errorCode || 'error'}): ${s.error}`);
     logWatch('session', { event: 'session', status: s.status, error: s.errorCode || null, peers: s.peers.map(p => `${p.isHost ? 'host' : 'guest'}:${p.connected ? 'on' : 'off'}${p.ready ? '+ready' : ''}${p.buffering ? '+buffering' : ''}`).join(' '), offsetMs: Math.round(s.clockOffset) });
   }
   if (pendingJoin && s.status === 'connected') {
@@ -1102,6 +1137,20 @@ function installIPC() {
     if (action === "setParallelism" && value !== null) number(value, 1, 16);
     for (const id of ids) await queue[action](id, value);
   });
+  handle("logs", ["main"], async (_e, action) => {
+    const directory = app.getPath("logs");
+    if (action === "open") {
+      await mkdir(directory, { recursive: true });
+      const message = await shell.openPath(directory);
+      if (message) throw Error(message);
+    }
+    return { directory, errors: path.join(directory, "errors.log"), watch: path.join(directory, "watch.log") };
+  });
+  handle("rendererError", ["main", "player"], (e, value) => {
+    const text = typeof value?.message === "string" ? value.message.slice(0, 2000) : "unknown";
+    const stack = typeof value?.stack === "string" ? value.stack.slice(0, 2000) : "";
+    logError(windows.get(e.sender.id)?.role ?? "renderer", text + (stack ? `\n${stack}` : ""));
+  });
   handle("chooseDirectory", ["main"], async () => {
     const r = await dialog.showOpenDialog(main, {
       properties: ["openDirectory", "createDirectory"],
@@ -1500,6 +1549,10 @@ async function start() {
     ffmpegPath: ffmpegPath?.replace(/app\.asar([\\/])/, "app.asar.unpacked$1"),
   });
   await queue.init();
+  logError('app', `Запуск Rezkaload ${app.getVersion()} (Electron ${process.versions.electron}, ${os.platform()} ${os.release()} ${os.arch()})`);
+  queue.on("failed", (item, error) => logError('download', `${item.movieName ?? item.id}: ${describeError(error)}`));
+  app.on('render-process-gone', (_e, contents, details) => logError('renderer', `Окно ${contents.id} аварийно закрылось: ${details.reason} (код ${details.exitCode})`));
+  app.on('child-process-gone', (_e, details) => logError('process', `${details.type} завершился: ${details.reason} (код ${details.exitCode})`));
   for (const event of ['resume', 'unlock-screen']) powerMonitor.on(event, () => partnerLink.retryNow());
   queue.on("change", () => send(state()));
   queue.on("warning", (message) => send({ ...state(), warning: message }));
