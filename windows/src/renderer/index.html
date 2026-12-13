@@ -171,6 +171,19 @@
         <button type="submit">Сохранить</button>
       </form>
       <hr />
+      <h3>Логи</h3>
+      <p class="muted">
+        Если что-то не работает, откройте папку и пришлите файл
+        <code>errors.log</code> (для совместного просмотра — ещё
+        <code>watch.log</code> и <code>sync.log</code>, в нём видно отставание
+        от собеседника).
+      </p>
+      <p id="logs-path" class="logs-path"></p>
+      <div class="toolbar">
+        <button type="button" id="logs-open">Открыть папку логов</button
+        ><button type="button" id="logs-copy">Скопировать путь</button>
+      </div>
+      <hr />
       <h3>Обновления</h3>
       <p id="update-state"></p>
       <div class="toolbar">

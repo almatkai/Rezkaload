@@ -65,7 +65,7 @@ function renderer() {
     startupPosition, startupDuration, startupText, startPosition, needsInitialSeek, time,
     parseSubtitles: () => [], preferredSubtitle: () => null,
   };
-  const source = readFileSync(new URL('../src/player/player.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '');
+  const source = readFileSync(new URL('../src/player/player.js', import.meta.url), 'utf8').replace(/^import .*;\r?\n/gm, '');
   vm.runInNewContext(source, context);
   return { get, saves, calls, resolveInit: value => resolveInit(value), close: () => close(), subscribe: state => subscribe(state),
     delay() { for (const [id, timer] of [...timers]) if (timer.ms === 300) { timers.delete(id); timer.fn(); } },

@@ -694,6 +694,68 @@ final class WatchLog: @unchecked Sendable {
     func flush() { queue.sync {} }
 }
 
+/// sync.log next to watch.log: one readable line every 5 s of shared playback. Samples sit on the
+/// room clock's 5-second grid, so a Mac line and a Windows line with the same «комната» time are
+/// the same moment and their «отставание» values can be subtracted (scripts/watch-sync-compare.mjs).
+final class WatchSyncLog: @unchecked Sendable {
+    static let shared = WatchSyncLog()
+    let file: URL
+    private let queue = DispatchQueue(label: "rezkaload.sync-log", qos: .utility)
+    private let maxBytes: Int
+    private var title: String?
+    init(directory: URL = WatchLog.shared.file.deletingLastPathComponent(), maxBytes: Int = 5 * 1024 * 1024) {
+        file = directory.appendingPathComponent("sync.log"); self.maxBytes = maxBytes
+    }
+    /// `errorMs` is how far this device is behind the room timeline (+ behind, − ahead).
+    func sample(roomMs: Double, position: Double, errorMs: Double, rate: Double, ahead: Double, title: String) {
+        let text = "комната \(Self.roomTime(roomMs))  фильм \(Self.clock(position))  отставание \(Self.signed(errorMs)) мс  "
+            + "скорость \(String(format: "%.3f", rate))  буфер \(String(format: "%.1f", ahead)) с"
+        append(text, header: title)
+    }
+    func note(_ text: String) { append(text, header: nil) }
+    private func append(_ text: String, header: String?) {
+        let time = Date()
+        queue.async { [self] in
+            var lines = ""
+            if let header, header != title {
+                title = header
+                let name = header.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(120)
+                lines += "\(Self.stamp(time))  ▶ Mac: совместный просмотр\(name.isEmpty ? "" : " «\(name)»"). «отставание» — насколько это устройство позади общей шкалы комнаты (+ отстаёт, − спешит)\n"
+            }
+            lines += "\(Self.stamp(time))  \(text)\n"
+            let data = Data(lines.utf8), manager = FileManager.default
+            try? manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let size = (try? manager.attributesOfItem(atPath: file.path)[.size]) as? Int, size + data.count > maxBytes {
+                let old = file.deletingLastPathComponent().appendingPathComponent("sync.1.log")
+                try? manager.removeItem(at: old); try? manager.moveItem(at: file, to: old)
+            }
+            if let handle = try? FileHandle(forWritingTo: file) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd(); try? handle.write(contentsOf: data)
+            } else { try? data.write(to: file) }
+        }
+    }
+    /// Test hook: wait until queued lines are on disk.
+    func flush() { queue.sync {} }
+
+    private static func stamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return formatter.string(from: date)
+    }
+    /// Room clock in UTC, the same on both devices whatever their time zones.
+    static func roomTime(_ ms: Double) -> String {
+        let seconds = Int((ms / 1000).rounded(.down)) % 86_400
+        return String(format: "%02d:%02d:%02dZ", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+    static func clock(_ seconds: Double) -> String {
+        guard seconds.isFinite else { return "—" }
+        let total = max(0, seconds), whole = Int(total)
+        return String(format: "%02d:%02d:%06.3f", whole / 3600, whole / 60 % 60, total - Double(whole / 60 * 60))
+    }
+    static func signed(_ ms: Double) -> String { "\(ms >= 0 ? "+" : "−")\(Int(abs(ms).rounded()))" }
+}
+
 extension ISO8601DateFormatter {
     static let watchLog: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return formatter

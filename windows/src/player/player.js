@@ -12,6 +12,11 @@ import { humanMessage } from '../core/watch-invite.js';
 const api = window.rezka,
   $ = (id) => document.getElementById(id),
   video = $("video");
+for (const type of ["error", "unhandledrejection"])
+  window.addEventListener(type, (event) => {
+    const reason = event.error ?? event.reason ?? event;
+    api.rendererError({ message: String(reason?.message ?? reason), stack: String(reason?.stack ?? "") }).catch(() => {});
+  });
 let config,
   prefs = {},
   hls,

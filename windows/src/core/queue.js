@@ -860,6 +860,7 @@ export class DownloadQueue extends EventEmitter {
         item.status = "failed";
         item.stage = "Ошибка";
         item.errorMessage = error.message;
+        this.emit("failed", item, error);
         item.recovery =
           error.recovery ??
           ([403, 410].includes(error.status ?? error.code)

@@ -651,8 +651,26 @@ function openSettings() {
   $("directory").textContent = state.settings.directory ?? "Не выбрана";
   error("", "settings-error");
   renderUpdates();
+  $("logs-path").textContent = "";
+  api.logs().then((info) => ($("logs-path").textContent = info.directory)).catch(() => {});
   $("settings").showModal();
 }
+$("logs-open").onclick = async () => {
+  try { await api.logs("open"); } catch (e) { error(e, "settings-error"); }
+};
+$("logs-copy").onclick = async () => {
+  try {
+    const info = await api.logs();
+    await navigator.clipboard.writeText(info.directory);
+    $("logs-copy").textContent = "Скопировано";
+    setTimeout(() => ($("logs-copy").textContent = "Скопировать путь"), 1500);
+  } catch (e) { error(e, "settings-error"); }
+};
+for (const type of ["error", "unhandledrejection"])
+  window.addEventListener(type, (event) => {
+    const reason = event.error ?? event.reason ?? event;
+    api.rendererError({ message: String(reason?.message ?? reason), stack: String(reason?.stack ?? "") }).catch(() => {});
+  });
 $("settings-open").onclick = openSettings;
 $("directory-choose").onclick = () =>
   busy($("directory-choose"), async () => {

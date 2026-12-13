@@ -84,8 +84,27 @@ private struct DownloadSettingsView: View {
                 Text("При уменьшении числа одновременных загрузок лишние видео возвращаются в очередь с сохранением полученных частей.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section("Логи") {
+                let logs = WatchLog.shared.file.deletingLastPathComponent()
+                LabeledContent("Папка") {
+                    VStack(alignment: .trailing, spacing: 8) {
+                        Text(logs.path).lineLimit(2).truncationMode(.middle).textSelection(.enabled).help(logs.path)
+                        HStack {
+                            Button("Скопировать путь") {
+                                NSPasteboard.general.clearContents(); NSPasteboard.general.setString(logs.path, forType: .string)
+                            }
+                            Button("Открыть в Finder") {
+                                try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+                                NSWorkspace.shared.open(logs)
+                            }
+                        }
+                    }
+                }
+                Text("Если что-то не работает, пришлите файлы watch.log и sync.log из этой папки. В sync.log каждые 5 секунд совместного просмотра записано отставание от общей шкалы комнаты.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
-        .formStyle(.grouped).padding(12).frame(width: 570, height: 490)
+        .formStyle(.grouped).padding(12).frame(width: 570, height: 600)
     }
 }
 

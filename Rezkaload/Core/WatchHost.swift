@@ -66,6 +66,9 @@ public final class WatchHost: @unchecked Sendable {
     private var stopped = false
     private var started = false
     private var lastHeartbeat = 0.0
+    /// Retries of the default port while a just-stopped room still holds it. Partners keep the
+    /// invitation's port, so moving to 47632 after a quick restart strands them on a dead address.
+    private var defaultPortRetries = 0
     /// Called on the host serial queue, without payloads, codes or tokens.
     public var onFailure: ((String) -> Void)?
 
@@ -136,22 +139,37 @@ public final class WatchHost: @unchecked Sendable {
                         self.fail("Не удалось определить порт комнаты."); return
                     }
                     self.lastHeartbeat = self.clock(); self.startTimer()
+                    WatchLog.shared.write("host-listen", ["port": Int(actualPort), "retries": self.defaultPortRetries])
                     if self.ownerLoopback { self.listenForOwner(publicURL: url) }
                     else { self.completeStart(publicURL: url, ownerURL: url) }
                 case .waiting(let error), .failed(let error):
                     listener.cancel()
                     if self.startCompletion != nil, self.requestedPort == nil, port < 47640,
-                       case .posix(let code) = error, code == .EADDRINUSE { self.listen(port: port + 1) }
-                    else { self.fail(self.startCompletion != nil ? "Не удалось открыть порт комнаты (47631–47640)." : "Хост комнаты остановлен. Проверьте Tailscale.") }
+                       case .posix(let code) = error, code == .EADDRINUSE { self.portBusy(port) }
+                    else {
+                        WatchLog.shared.write("host-listen-failed", ["port": Int(port), "error": String("\(error)".replacingOccurrences(of: ":", with: " ").prefix(64)), "starting": self.startCompletion != nil])
+                        self.fail(self.startCompletion != nil ? "Не удалось открыть порт комнаты (47631–47640)." : "Хост комнаты остановлен. Проверьте Tailscale.")
+                    }
                 default: break
                 }
             }
             listener.start(queue: queue)
         } catch {
             if requestedPort == nil, port < 47640,
-               let error = error as? NWError, case .posix(let code) = error, code == .EADDRINUSE { listen(port: port + 1) }
-            else { fail("Не удалось открыть порт комнаты (47631–47640).") }
+               let error = error as? NWError, case .posix(let code) = error, code == .EADDRINUSE { portBusy(port) }
+            else {
+                WatchLog.shared.write("host-listen-failed", ["port": Int(port), "error": String("\(error)".replacingOccurrences(of: ":", with: " ").prefix(64)), "starting": true])
+                fail("Не удалось открыть порт комнаты (47631–47640).")
+            }
         }
+    }
+    /// The default port gets ~3 s to be released by a previous room before falling back.
+    private func portBusy(_ port: UInt16) {
+        WatchLog.shared.write("host-port-busy", ["port": Int(port), "retries": defaultPortRetries])
+        if port == 47631, defaultPortRetries < 12 {
+            defaultPortRetries += 1
+            queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in self?.listen(port: port) }
+        } else { listen(port: port + 1) }
     }
     private func parameters(address: String, port: UInt16) -> NWParameters {
         let websocket = NWProtocolWebSocket.Options()
@@ -305,6 +323,7 @@ public final class WatchHost: @unchecked Sendable {
         socket.connection.stateUpdateHandler = nil; socket.connection.cancel(); room.disconnected(id)
     }
     private func fail(_ message: String) {
+        WatchLog.shared.write("host-failed", ["message": String(message.replacingOccurrences(of: ":", with: " ").prefix(64)), "starting": startCompletion != nil])
         let completion = startCompletion; startCompletion = nil
         completion?(.failure(WatchFailure(message))); onFailure?(message); stopOnQueue()
     }
