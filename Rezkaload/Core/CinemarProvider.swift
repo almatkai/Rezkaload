@@ -9,7 +9,9 @@ struct CinemarProvider: Sendable {
         self.mirrors = mirrors
     }
 
-    func catalog(at url: URL) async throws -> MediaCatalog {
+    /// A card without a player (a look-alike site, or a film it took down) opens the
+    /// same film found on `fallbackSite`, the site that searches go to.
+    func catalog(at url: URL, fallbackSite: URL? = nil) async throws -> MediaCatalog {
         if url.pathExtension.lowercased() == "m3u8" {
             return MediaCatalog(pageURL: url, embedURL: nil,
                                 title: url.deletingPathExtension().lastPathComponent,
@@ -17,7 +19,25 @@ struct CinemarProvider: Sendable {
                                 nodes: [], directURL: url)
         }
         let page = try await pageDocument(url)
-        let metadata = try Self.metadata(html: page.text, url: page.url)
+        let metadata: MediaCatalog
+        do { metadata = try Self.metadata(html: page.text, url: page.url) }
+        catch let missing as PlayerlessPage {
+            guard let site = fallbackSite, let siteHost = site.host?.lowercased(),
+                  siteHost != page.url.host?.lowercased() else { throw missing }
+            // "Чикаго в огне / Пожарные Чикаго": the other site may know either name.
+            var match: SearchResult?
+            for name in missing.titles where match == nil {
+                let results = try? await search(name, site: site)
+                try Task.checkCancellation()
+                match = Self.sameMedia(title: name, year: missing.year, in: results ?? [])
+            }
+            guard let match else { throw missing.lookedUp(.notFound(siteHost)) }
+            var found: MediaCatalog
+            do { found = try await catalog(at: match.url) }
+            catch is PlayerlessPage { throw missing.lookedUp(.alsoWithoutPlayer(match.url.host ?? siteHost)) }
+            found.foundFor = page.url
+            return found
+        }
         guard let embedURL = metadata.embedURL else { throw MediaFailure("Плеер не найден.") }
         let embed = try await http.document(embedURL, referer: page.url)
         let nodes = try Self.catalogNodes(html: embed.text)
@@ -124,15 +144,21 @@ struct CinemarProvider: Sendable {
         }
         let schemaEmbed = (schema["video"] as? [String: Any])?["embedUrl"] as? String
         let embed = iframeURLs.first ?? schemaEmbed.flatMap { try? HTTPClient.webURL($0, relativeTo: url) }
-        guard let embed, isCinemar(embed) else {
-            throw MediaFailure("На странице не найден поддерживаемый плеер Cinemar. Вставьте карточку фильма/сериала этого сайта или прямую ссылку .m3u8.")
-        }
         let title = HTML.first("<h1\\b[^>]*>(.*?)</h1\\s*>", in: html).map(HTML.text)
             ?? (schema["name"] as? String).map(HTML.text) ?? "Видео"
-        let original = (schema["alternateName"] as? String).map(HTML.text)
-            ?? HTML.first("<[^>]*class=[\"'][^\"']*\\baltName\\b[^\"']*[\"'][^>]*>(.*?)</", in: html).map(HTML.text) ?? ""
         let yearValue = schema["dateCreated"] as? String ?? ""
         let year = HTML.first("(\\d{4})", in: yearValue) ?? ""
+        guard let embed, isCinemar(embed) else {
+            // Some HDrezka look-alikes keep only the description: the film is named
+            // like "Title (2001)" and a banner stands where the player was.
+            let named = HTML.first("^(.*?)\\s*\\((\\d{4})\\)$", in: title)
+            throw PlayerlessPage(title: named ?? title,
+                                 year: year.isEmpty ? HTML.first("\\((\\d{4})\\)$", in: title) ?? "" : year,
+                                 removed: html.range(of: "правообладател", options: .caseInsensitive) != nil
+                                     && html.contains("block.png"))
+        }
+        let original = (schema["alternateName"] as? String).map(HTML.text)
+            ?? HTML.first("<[^>]*class=[\"'][^\"']*\\baltName\\b[^\"']*[\"'][^>]*>(.*?)</", in: html).map(HTML.text) ?? ""
         let image = schema["image"] as? String ?? (schema["image"] as? [String: Any])?["url"] as? String
         let poster = image.flatMap { try? HTTPClient.webURL(HTML.entities($0), relativeTo: url) }
             ?? HTML.first("<div[^>]*class=[\"'][^\"']*\\bpostImg\\b[^\"']*[\"'][^>]*>\\s*<img[^>]*src=[\"']([^\"']+)", in: html)
@@ -140,6 +166,26 @@ struct CinemarProvider: Sendable {
         return MediaCatalog(pageURL: url, embedURL: embed, title: title, originalTitle: original,
                             year: year, posterURL: poster,
                             description: HTML.text(schema["description"] as? String ?? ""), nodes: [], directURL: nil)
+    }
+
+    /// The search result for the same film: the same title, and the same year when the
+    /// card names one. Sites disagree by a year now and then, so a lone title one year
+    /// off still counts.
+    static func sameMedia(title: String, year: String, in results: [SearchResult]) -> SearchResult? {
+        let wanted = comparableTitle(title)
+        guard !wanted.isEmpty else { return nil }
+        let named = results.filter { comparableTitle($0.title) == wanted }
+        guard let target = Int(year) else { return named.count == 1 ? named[0] : nil }
+        func resultYear(_ result: SearchResult) -> Int? { HTML.first("\\b(\\d{4})\\b", in: result.info).flatMap(Int.init) }
+        if let exact = named.first(where: { resultYear($0) == target }) { return exact }
+        let near = named.filter { resultYear($0).map { abs($0 - target) <= 1 } ?? false }
+        return near.count == 1 ? near[0] : nil
+    }
+
+    /// Letters and digits only, lowercased, with ё read as е.
+    static func comparableTitle(_ title: String) -> String {
+        String(String.UnicodeScalarView(title.lowercased().replacingOccurrences(of: "ё", with: "е")
+            .unicodeScalars.filter(CharacterSet.alphanumerics.contains)))
     }
 
     private static func isCinemar(_ url: URL) -> Bool {
