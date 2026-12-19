@@ -213,7 +213,7 @@ final class MediaViewModel: ObservableObject {
             defer { if token == loadID { isLoading = false } }
             do {
                 let url = try HTTPClient.webURL(input)
-                let result = try await provider.catalog(at: url)
+                let result = try await provider.catalog(at: url, fallbackSite: site)
                 try Task.checkCancellation()
                 guard token == loadID else { return }
                 catalog = result

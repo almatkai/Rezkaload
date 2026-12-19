@@ -93,9 +93,8 @@ struct PlayerView: View {
             }
         }
         .frame(minWidth: 640, minHeight: 360)
-        .toolbar {
-            Button { watch.showsSheet = true } label: { Label("Смотреть вместе", systemImage: "person.2") }
-        }
+        // No toolbar: a window with one keeps the title bar on screen in full screen.
+        // «Смотреть вместе» lives in the player's gear menu and under ⇧⌘W.
         .sheet(isPresented: $watch.showsSheet) { WatchTogetherView(watch: watch) }
         .task(id: player.startupStage != nil) {
             showsStartup = false
