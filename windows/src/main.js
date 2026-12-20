@@ -22,6 +22,8 @@ import { randomUUID, createHash } from "node:crypto";
 import ffmpegPath from "ffmpeg-static";
 import updater from "electron-updater";
 import { Provider } from "./core/provider.js";
+import { HTTPClient } from "./core/http.js";
+import { chromiumFetch } from "./page-fetch.js";
 import { DownloadQueue } from "./core/queue.js";
 import { findSidecars } from "./core/subtitles.js";
 import { WatchSession, localFingerprint } from "./core/watch-session.js";
@@ -63,7 +65,7 @@ const root = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../dist",
 );
-const provider = new Provider();
+const provider = new Provider({ pages: new HTTPClient({ fetch: chromiumFetch }) });
 const windows = new Map(),
   files = new Map(),
   players = new Map(),
@@ -1098,10 +1100,13 @@ function installIPC() {
   );
   // Catalogs remain in main; renderer selects nodes by their IDs.
   const catalogs = new Map();
-  handle("catalog", ["main"], async (e, url) =>
+  handle("catalog", ["main"], async (e, url, site) =>
     run(e, "catalog", async (signal) => {
       sourceCache.delete(e.sender.id);
-      const c = await provider.catalog(webURL(url), { signal });
+      const c = await provider.catalog(webURL(url), {
+        signal,
+        fallbackSite: site ? webURL(site) : null,
+      });
       catalogs.set(e.sender.id, c);
       return {
         ...c,

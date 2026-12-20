@@ -159,7 +159,7 @@ async function loadCatalog(url, fromSearch = false) {
   showDetail("Карточка видео");
   $("detail-body").replaceChildren(el("p", "Открываем видео…"));
   try {
-    const c = await api.catalog(url);
+    const c = await api.catalog(url, searchSite);
     if (gen !== generation) return;
     catalog = c;
     renderOffer(lastWatch);
@@ -203,6 +203,14 @@ function renderCatalog() {
   );
   head.append(meta);
   body.append(head);
+  if (catalog.foundFor)
+    body.append(
+      el(
+        "p",
+        `На ${new URL(catalog.foundFor).hostname} видео нет, поэтому открыта та же карточка с ${new URL(catalog.pageURL).hostname}.`,
+        "muted",
+      ),
+    );
   if (catalog.description) body.append(el("p", catalog.description));
   const selectors = el("div", null, "selectors");
   const h = hierarchy(
