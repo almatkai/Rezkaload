@@ -3,7 +3,23 @@ import Foundation
 struct HTTPDocument: Sendable {
     let data: Data
     let url: URL
-    var text: String { String(decoding: data, as: UTF8.self) }
+    /// The charset the server named. Pages that name none are read by their
+    /// `<meta charset>`, then as UTF-8 (some sites still serve windows-1251).
+    var charset: String? = nil
+    var text: String {
+        if let name = charset ?? Self.declaredCharset(data),
+           case let raw = CFStringConvertIANACharSetNameToEncoding(name as CFString),
+           raw != kCFStringEncodingInvalidId {
+            let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(raw))
+            if encoding != .utf8, let text = String(data: data, encoding: encoding) { return text }
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func declaredCharset(_ data: Data) -> String? {
+        let head = String(decoding: data.prefix(4096), as: UTF8.self)
+        return HTML.first("<meta\\b[^>]*charset\\s*=\\s*[\"']?([A-Za-z0-9_-]+)", in: head)
+    }
 }
 
 struct HTTPClient: Sendable {
@@ -64,9 +80,15 @@ struct HTTPClient: Sendable {
     func document(_ url: URL, referer: URL? = nil, body: Data? = nil, timeout: TimeInterval? = nil) async throws -> HTTPDocument {
         try Task.checkCancellation()
         let (data, response) = try await session.data(for: request(url, referer: referer, body: body, timeout: timeout))
-        let finalURL = try validate(response, bytes: Int64(data.count))
+        let finalURL: URL
+        do { finalURL = try validate(response, bytes: Int64(data.count)) }
+        catch var failure as HTTPStatusFailure {
+            // Kept so a caller can tell a site's "are you a robot?" page from a real error.
+            failure.body = String(decoding: data.prefix(256 * 1024), as: UTF8.self)
+            throw failure
+        }
         try Task.checkCancellation()
-        return HTTPDocument(data: data, url: finalURL)
+        return HTTPDocument(data: data, url: finalURL, charset: response.textEncodingName)
     }
 
     func segment(_ url: URL, referer: URL, destination: URL) async throws {
@@ -102,6 +124,8 @@ struct HTTPClient: Sendable {
 
 struct HTTPStatusFailure: LocalizedError, Sendable {
     let code: Int
+    /// The start of the error page, for documents (not segments).
+    var body: String? = nil
     var errorDescription: String? {
         if code == 401 || code == 403 || code == 410 {
             return "HTTP \(code): доступ закрыт или ссылка устарела. Заново откройте карточку и выберите озвучку."

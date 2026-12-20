@@ -26,6 +26,7 @@
 		A10000000000000000000003 /* CinemarProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003; };
 		A10000000000000000000004 /* HLSDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004; };
 		A10000000000000000000005 /* MediaViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000005; };
+		A10000000000000000000099 /* BrowserPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000099; };
 		A10000000000000000000012 /* PlayerViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012; };
 		A10000000000000000000013 /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000013; };
 		A10000000000000000000009 /* DownloadsListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000009; };
@@ -60,6 +61,7 @@
 		A20000000000000000000003 /* CinemarProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CinemarProvider.swift; sourceTree = "<group>"; };
 		A20000000000000000000004 /* HLSDownloader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HLSDownloader.swift; sourceTree = "<group>"; };
 		A20000000000000000000005 /* MediaViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaViewModel.swift; sourceTree = "<group>"; };
+		A20000000000000000000099 /* BrowserPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserPage.swift; sourceTree = "<group>"; };
 		A20000000000000000000012 /* PlayerViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerViewModel.swift; sourceTree = "<group>"; };
 		A20000000000000000000013 /* PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
 		A20000000000000000000009 /* DownloadsListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsListView.swift; sourceTree = "<group>"; };
@@ -137,6 +139,7 @@
 				3FC1DA422C5193A300D8F74F /* ContentView.swift */,
 				3FC1DA4F2C519BFB00D8F74F /* ViewModel.swift */,
 				A20000000000000000000005 /* MediaViewModel.swift */,
+				A20000000000000000000099 /* BrowserPage.swift */,
 				A20000000000000000000009 /* DownloadsListView.swift */,
 				A20000000000000000000012 /* PlayerViewModel.swift */,
 				A20000000000000000000013 /* PlayerView.swift */,
@@ -262,6 +265,7 @@
 				A10000000000000000000003 /* CinemarProvider.swift in Sources */,
 				A10000000000000000000004 /* HLSDownloader.swift in Sources */,
 				A10000000000000000000005 /* MediaViewModel.swift in Sources */,
+				A10000000000000000000099 /* BrowserPage.swift in Sources */,
 				A10000000000000000000012 /* PlayerViewModel.swift in Sources */,
 				A10000000000000000000013 /* PlayerView.swift in Sources */,
 				E10000000000000000000001 /* WatchTogether.swift in Sources */,
@@ -435,7 +439,7 @@
 				CODE_SIGN_ENTITLEMENTS = Rezkaload/Rezkaload.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 37;
 				DEVELOPMENT_ASSET_PATHS = "\"Rezkaload/Preview Content\"";
 				DEVELOPMENT_TEAM = UBRTH86SZ3;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -449,7 +453,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.9.4;
+				MARKETING_VERSION = 2.9.7;
 				PRODUCT_BUNDLE_IDENTIFIER = "kairatovalmat.Food-Inform.Rezkaload";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -466,7 +470,7 @@
 				CODE_SIGN_ENTITLEMENTS = Rezkaload/Rezkaload.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 37;
 				DEVELOPMENT_ASSET_PATHS = "\"Rezkaload/Preview Content\"";
 				DEVELOPMENT_TEAM = UBRTH86SZ3;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -480,7 +484,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 2.9.4;
+				MARKETING_VERSION = 2.9.7;
 				PRODUCT_BUNDLE_IDENTIFIER = "kairatovalmat.Food-Inform.Rezkaload";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

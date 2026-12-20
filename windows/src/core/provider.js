@@ -30,6 +30,157 @@ function optionalURL(value, base) {
     return null;
   }
 }
+/** A card page with no Cinemar player: what the page calls the film, so it can be
+ * looked up on a site that has the player. `elsewhere` is what that lookup found. */
+export class PlayerlessPageError extends CoreError {
+  /** `otherNames`: other names the card gives the film (og:title, schema name);
+   * `originalTitle`: its foreign name, such as "Spider-Man: Brand New Day". */
+  constructor({ title, year, removed, elsewhere = null, otherNames = [], originalTitle = "" }) {
+    const film = `«${title}»` + (year ? ` (${year})` : "");
+    const reason = removed
+      ? "Сайт убрал это видео по просьбе правообладателя."
+      : "На странице не найден поддерживаемый плеер Cinemar.";
+    const tail = !elsewhere
+      ? " Вставьте карточку фильма/сериала с HDrezka или прямую ссылку .m3u8."
+      : elsewhere.found
+        ? ` На ${elsewhere.host} ${film} есть, но тоже без видео: смотреть его сейчас негде.`
+        : ` На ${elsewhere.host} ${film} тоже не нашёлся. Попробуйте найти его по названию.`;
+    super(reason + tail);
+    this.name = "PlayerlessPageError";
+    Object.assign(this, { title, year, removed, elsewhere, otherNames, originalTitle });
+  }
+  /** Each name of "Name / Other name", then the card's other names: at most four. */
+  get titles() {
+    const names = [];
+    for (const name of [...this.title.split(" / "), ...this.otherNames].map((n) => n.trim()))
+      if (name && !names.includes(name)) names.push(name);
+    return names.slice(0, 4);
+  }
+  lookedUp(host, found) {
+    const { title, year, removed, otherNames, originalTitle } = this;
+    return new PlayerlessPageError({
+      title,
+      year,
+      removed,
+      otherNames,
+      originalTitle,
+      elsewhere: { host, found },
+    });
+  }
+}
+/** A site's "are you a robot?" page instead of the one asked for: a Cloudflare
+ * challenge, or AntiBot (kinogo mirrors), which answers 404 with a fake browser
+ * error page to clients that do not run JavaScript. */
+export function isBotCheck(html, status) {
+  html = String(html || "");
+  if (html.includes("window._cf_chl_opt")) return true;
+  if (![403, 404, 429, 503].includes(status)) return false;
+  return (
+    html.includes("/antibot/static/") ||
+    (html.includes("jstcache") && html.includes("ERR_NAME_NOT_RESOLVED"))
+  );
+}
+/** A card's film name without what sites add to it: "(2026)", "38 сезон 11 серия",
+ * "смотреть онлайн бесплатно…". */
+export function cardName(value) {
+  return String(value)
+    .replace(/\s*смотреть\s+онлайн.*$/isu, "")
+    .replace(/\s*\d+\s*сезон(?![\p{L}\p{N}]).*$/isu, "")
+    .replace(/\s*\(\d{4}(?:\s*[-–]\s*(?:\d{4}|\.{3}|…))?\)\s*$/u, "")
+    .replace(/\s+(?:19|20)\d{2}\s*$/u, "")
+    .replace(/^[\s\-–—:|,]+|[\s\-–—:|,]+$/gu, "");
+}
+/** The release year, wherever the card puts it. */
+function cardYear(html, heading, schema) {
+  const candidates = [
+    typeof schema.dateCreated === "string" ? schema.dateCreated : "",
+    first(/itemprop=["']dateCreated["'][^>]*>([^<]*)/i, html),
+    plainText(first(/Год(?:\s+(?:выпуска|выхода))?\s*:(.{0,240})/is, html) ?? ""),
+    plainText(
+      first(/<[^>]*class=["'][^"']*__year\b[^"']*["'][^>]*>(.{0,400}?)<\/div/is, html) ?? "",
+    ),
+    first(/\((\d{4})\)\s*$/, heading),
+    first(/<title[^>]*>[^<]*\(((?:19|20)\d{2})\)/i, html),
+  ];
+  for (const value of candidates) {
+    const year = /\b((?:19|20)\d{2})\b/.exec(value ?? "")?.[1];
+    if (year) return year;
+  }
+  return "";
+}
+/** The card's original (foreign) name, when it shows one. */
+function originalName(html, schema) {
+  const candidates = [
+    typeof schema.alternateName === "string" ? schema.alternateName : null,
+    first(/<[^>]*itemprop=["']alternateName["'][^>]*>(.*?)<\//is, html),
+    first(
+      /<[^>]*class=["'][^"']*\b(?:altName|[a-z_-]*original-title)\b[^"']*["'][^>]*>(.*?)<\//is,
+      html,
+    ),
+    first(/(?:Зарубежное|Оригинальное)\s+название\s*:((?:\s*<[^>]+>)*[^<]*)/i, html),
+    first(/>\s*Название\s*:\s*<[^>]+>(?:\s*<[^>]+>)*([^<]*)/i, html),
+  ];
+  for (const value of candidates) {
+    if (value == null) continue;
+    const name = plainText(value);
+    if (!name || name.length > 200) continue;
+    if (["отсутствует", "нет", "-", "—", "null"].includes(name.toLowerCase())) continue;
+    return name;
+  }
+  return "";
+}
+/** Letters and digits only, lowercased, with ё read as е. */
+export function comparableTitle(title) {
+  return String(title)
+    .toLowerCase()
+    .replaceAll("ё", "е")
+    .replace(/[^\p{L}\p{N}]/gu, "");
+}
+function resultYear(result) {
+  const year = /\b(\d{4})\b/.exec(result.info || "")?.[1];
+  return year ? Number(year) : null;
+}
+/** The words of a name, lowercased, with ё read as е and numbers left out. */
+function words(title) {
+  return new Set(
+    String(title)
+      .toLowerCase()
+      .replaceAll("ё", "е")
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter((word) => word && !/^\d+$/.test(word)),
+  );
+}
+/** A close name with the same year, when only one result is that close: the words
+ * match once numbers are left out ("Человек Паук 4: Новый день" and "Человек-паук:
+ * Новый день"), or all words of a name of two or more words are in the other. */
+export function similarMedia(title, year, results) {
+  const target = Number.parseInt(year, 10);
+  if (!Number.isFinite(target)) return null;
+  const wanted = words(title);
+  if (!wanted.size) return null;
+  const close = results.filter((result) => {
+    if (resultYear(result) !== target) return false;
+    const other = words(result.title);
+    const [small, large] = other.size < wanted.size ? [other, wanted] : [wanted, other];
+    if (small.size === large.size && [...small].every((w) => large.has(w))) return true;
+    return small.size >= 2 && [...small].every((w) => large.has(w));
+  });
+  return close.length === 1 ? close[0] : null;
+}
+/** The search result for the same film: the same title, and the same year when the
+ * card names one. Sites disagree by a year now and then, so a lone title one year
+ * off still counts. */
+export function sameMedia(title, year, results) {
+  const wanted = comparableTitle(title);
+  if (!wanted) return null;
+  const named = results.filter((r) => comparableTitle(r.title) === wanted);
+  const target = Number.parseInt(year, 10);
+  if (!Number.isFinite(target)) return named.length === 1 ? named[0] : null;
+  const exact = named.find((r) => resultYear(r) === target);
+  if (exact) return exact;
+  const near = named.filter((r) => Math.abs(resultYear(r) - target) <= 1);
+  return near.length === 1 ? near[0] : null;
+}
 export function metadata(html, url) {
   let schema = {};
   for (const match of html.matchAll(/(<script\b[^>]*>)(.*?)<\/script\s*>/gis)) {
@@ -60,13 +211,36 @@ export function metadata(html, url) {
     const candidate = optionalURL(schema.video?.embedUrl, url);
     if (candidate && isCinemar(candidate)) embedURL = candidate;
   }
-  if (!embedURL)
-    throw new CoreError(
-      "На странице не найден поддерживаемый плеер Cinemar. Вставьте карточку фильма/сериала или прямую ссылку .m3u8.",
-    );
-  const title = plainText(
+  const heading = plainText(
     first(/<h1\b[^>]*>(.*?)<\/h1\s*>/is, html) ?? schema.name ?? "Видео",
   );
+  // Kinogo-style cards name the film "Title (2026)"; the year is shown on its own.
+  const title = cardName(heading) || heading;
+  const year = cardYear(html, heading, schema);
+  if (!embedURL) {
+    // Look-alike sites and other players: what the card calls the film, so the
+    // same film can be found on the search site.
+    const names = [];
+    for (const raw of [
+      heading,
+      first(/<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']*)/i, html) ?? "",
+      typeof schema.name === "string" ? schema.name : "",
+    ]) {
+      const name = cardName(plainText(raw));
+      if (name && !names.some((n) => comparableTitle(n) === comparableTitle(name)))
+        names.push(name);
+    }
+    let originalTitle = originalName(html, schema);
+    if (names.some((n) => comparableTitle(n) === comparableTitle(originalTitle)))
+      originalTitle = "";
+    throw new PlayerlessPageError({
+      title: names[0] ?? title,
+      year,
+      removed: /правообладател/i.test(html) && html.includes("block.png"),
+      otherNames: names.slice(1),
+      originalTitle,
+    });
+  }
   const originalTitle = plainText(
     schema.alternateName ??
       first(
@@ -75,7 +249,6 @@ export function metadata(html, url) {
       ) ??
       "",
   );
-  const year = /\d{4}/.exec(String(schema.dateCreated || ""))?.[0] || "";
   const image =
     typeof schema.image === "string" ? schema.image : schema.image?.url;
   const posterURL =
@@ -258,9 +431,35 @@ function mirrorNetworkError(error) {
   );
 }
 export class Provider {
-  constructor({ http, fetch, mirrors = new Map() } = {}) {
+  /** `pages` loads card and search pages, which may need another network stack
+   * than the player and its playlists (see page-fetch.js). */
+  /** `browser(url, { signal })` opens a page in a real browser engine and returns
+   * `{ url, text }` once the site's "are you a robot?" check has passed. */
+  constructor({ http, fetch, pages, mirrors = new Map(), browser = null } = {}) {
     this.http = http ?? new HTTPClient({ fetch });
+    this.pages = pages ?? this.http;
     this.mirrors = mirrors;
+    this.browser = browser;
+  }
+  /** A page, through the browser when the site answers with a robot check. */
+  async page(url, options) {
+    let document;
+    try {
+      document = await this.pages.document(url, options);
+    } catch (error) {
+      if (!(error instanceof HTTPStatusError) || !isBotCheck(error.body, error.status))
+        throw error;
+      return this.passCheck(url, options);
+    }
+    if (isBotCheck(document.text, 200)) return this.passCheck(url, options);
+    return document;
+  }
+  async passCheck(url, { signal } = {}) {
+    if (!this.browser)
+      throw new CoreError(
+        `Сайт ${new URL(url).hostname} проверяет, что вы не робот, и не пускает приложение.`,
+      );
+    return this.browser(url, { signal });
   }
   async pageDocument(value, { signal } = {}) {
     const url = new URL(webURL(value)),
@@ -273,7 +472,7 @@ export class Provider {
     const remembered = this.mirrors.get(host);
     if (remembered) {
       try {
-        return await this.http.document(replaceHost(remembered), {
+        return await this.page(replaceHost(remembered), {
           signal,
           timeout: 15000,
         });
@@ -284,13 +483,13 @@ export class Provider {
       }
     }
     try {
-      return await this.http.document(url.href, { signal, timeout: 15000 });
+      return await this.page(url.href, { signal, timeout: 15000 });
     } catch (error) {
       checkAbort(signal);
       if (!mirrorNetworkError(error) || host.split(".").length < 3) throw error;
     }
     try {
-      const document = await this.http.document(
+      const document = await this.page(
         replaceHost(host.split(".").slice(1).join(".")),
         { signal, timeout: 15000 },
       );
@@ -306,7 +505,9 @@ export class Provider {
       );
     }
   }
-  async catalog(value, { signal } = {}) {
+  /** A card without a player (a look-alike site, or a film it took down) opens the
+   * same film found on `fallbackSite`, the site that searches go to. */
+  async catalog(value, { signal, fallbackSite = null } = {}) {
     checkAbort(signal);
     const url = webURL(value);
     if (/\.m3u8$/i.test(new URL(url).pathname))
@@ -327,7 +528,16 @@ export class Provider {
         directURL: url,
       };
     const page = await this.pageDocument(url, { signal });
-    const result = metadata(page.text, page.url);
+    let result;
+    try {
+      result = metadata(page.text, page.url);
+    } catch (missing) {
+      if (!(missing instanceof PlayerlessPageError) || !fallbackSite) throw missing;
+      const siteHost = new URL(webURL(fallbackSite)).hostname.toLowerCase();
+      if (siteHost === new URL(page.url).hostname.toLowerCase()) throw missing;
+      const found = await this.lookUp(missing, fallbackSite, siteHost, { signal });
+      return { ...found, foundFor: page.url };
+    }
     const embed = await this.http.document(result.embedURL, {
       referer: page.url,
       signal,
@@ -337,6 +547,57 @@ export class Provider {
     if (!result.nodes.length)
       throw new CoreError("Плеер не содержит доступных озвучек.");
     return result;
+  }
+  /** The same film on `site`. Tried in order, each name of the card first: the same
+   * name and year; a close name ("Человек Паук 4: Новый день" for "Человек-паук:
+   * Новый день") with the same year; and a search by the original name, kept only
+   * if the found card names the same original. */
+  async lookUp(missing, site, siteHost, { signal } = {}) {
+    const searched = new Map();
+    const results = async (name) => {
+      if (!searched.has(name)) {
+        let found = [];
+        try {
+          found = await this.search(name, site, { signal });
+        } catch {
+          checkAbort(signal);
+        }
+        searched.set(name, found);
+      }
+      return searched.get(name);
+    };
+    let withoutPlayer = null;
+    const open = async (match) => {
+      try {
+        return await this.catalog(match.url, { signal });
+      } catch (error) {
+        if (!(error instanceof PlayerlessPageError)) throw error;
+        withoutPlayer = new URL(match.url).hostname;
+        return null;
+      }
+    };
+    for (const pick of [sameMedia, similarMedia]) {
+      for (const name of missing.titles) {
+        const match = pick(name, missing.year, await results(name));
+        if (!match) continue;
+        const found = await open(match);
+        if (found) return found;
+        throw missing.lookedUp(withoutPlayer ?? siteHost, true);
+      }
+    }
+    const original = comparableTitle(missing.originalTitle);
+    const target = Number.parseInt(missing.year, 10);
+    if (original && Number.isFinite(target)) {
+      const candidates = (await results(missing.originalTitle))
+        .filter((result) => resultYear(result) === target)
+        .slice(0, 3);
+      for (const candidate of candidates) {
+        const found = await open(candidate);
+        if (found && comparableTitle(found.originalTitle) === original) return found;
+      }
+    }
+    if (withoutPlayer) throw missing.lookedUp(withoutPlayer, true);
+    throw missing.lookedUp(siteHost, false);
   }
   async source(catalog, voice, { signal } = {}) {
     let masterURL = catalog.directURL,

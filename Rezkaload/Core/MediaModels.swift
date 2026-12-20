@@ -1,5 +1,56 @@
 import Foundation
 
+/// A card page with no Cinemar player: what the page calls the film, so it can be
+/// looked up on a site that has the player.
+struct PlayerlessPage: LocalizedError, Sendable, Equatable {
+    /// What looking the film up on the search site found.
+    enum Elsewhere: Sendable, Equatable {
+        case notFound(String)
+        case alsoWithoutPlayer(String)
+    }
+
+    let title: String
+    let year: String
+    /// The site put a "removed at the right holder's request" banner in the player's place.
+    let removed: Bool
+    var elsewhere: Elsewhere?
+    /// Other names the card gives the film (its og:title, its schema name).
+    var otherNames: [String] = []
+    /// The foreign name, such as "Spider-Man: Brand New Day".
+    var originalTitle: String = ""
+
+    init(title: String, year: String, removed: Bool, elsewhere: Elsewhere? = nil,
+         otherNames: [String] = [], originalTitle: String = "") {
+        self.title = title; self.year = year; self.removed = removed; self.elsewhere = elsewhere
+        self.otherNames = otherNames; self.originalTitle = originalTitle
+    }
+
+    /// Each name of "Name / Other name", then the card's other names: at most four.
+    var titles: [String] {
+        var names: [String] = []
+        for name in title.components(separatedBy: " / ") + otherNames {
+            let name = name.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty, !names.contains(name) { names.append(name) }
+        }
+        return Array(names.prefix(4))
+    }
+
+    func lookedUp(_ outcome: Elsewhere) -> PlayerlessPage {
+        PlayerlessPage(title: title, year: year, removed: removed, elsewhere: outcome,
+                       otherNames: otherNames, originalTitle: originalTitle)
+    }
+
+    var errorDescription: String? {
+        let film = "«\(title)»" + (year.isEmpty ? "" : " (\(year))")
+        let reason = removed ? "Сайт убрал это видео по просьбе правообладателя." : "На странице не найден поддерживаемый плеер Cinemar."
+        switch elsewhere {
+        case nil: return reason + " Вставьте карточку фильма/сериала с HDrezka или прямую ссылку .m3u8."
+        case .notFound(let host): return reason + " На \(host) \(film) тоже не нашёлся. Попробуйте найти его по названию."
+        case .alsoWithoutPlayer(let host): return reason + " На \(host) \(film) есть, но тоже без видео: смотреть его сейчас негде."
+        }
+    }
+}
+
 struct MediaFailure: LocalizedError, Sendable {
     let message: String
     let preventsContinuation: Bool
@@ -28,6 +79,8 @@ struct MediaCatalog: Sendable {
     let description: String
     let nodes: [CatalogNode]
     let directURL: URL?
+    /// The playerless card this one was found for, when the link pointed elsewhere.
+    var foundFor: URL? = nil
 }
 
 struct VideoQuality: Identifiable, Hashable, Sendable {
