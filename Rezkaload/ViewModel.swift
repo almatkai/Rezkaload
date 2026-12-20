@@ -35,6 +35,7 @@ final class DownloadViewModel: ObservableObject {
     private var meters: [UUID: TransferMeter] = [:]
     private var lastUIUpdate: [UUID: Date] = [:]
     private var checkpoints = DownloadCheckpointBuffer()
+    private var audioCheckpoints = DownloadCheckpointBuffer()
     private var checkpointTask: Task<Void, Never>?
     private var historyWrite = HistoryWriteSchedule()
     private var historySaveTask: Task<Void, Never>?
@@ -154,6 +155,7 @@ final class DownloadViewModel: ObservableObject {
             item.downloadedDate = Date()
             item.streamURL = streamItem.url
             item.streamReferer = streamItem.referer
+            item.streamAudioURL = streamItem.audioURL
             if item.playbackDuration == nil {
                 item.playbackDuration = streamItem.duration
             }
@@ -169,6 +171,7 @@ final class DownloadViewModel: ObservableObject {
         let dir = directory ?? defaultDirectoryURL()
         var item = DownloadItem(streamSpec: spec, streamURL: streamItem.url, referer: streamItem.referer, directoryURL: dir)
         item.playbackDuration = streamItem.duration
+        item.streamAudioURL = streamItem.audioURL
         if let saved = StreamResumeStore.position(for: streamItem.id, duration: streamItem.duration) {
             item.playbackPosition = saved
         }
@@ -198,7 +201,8 @@ final class DownloadViewModel: ObservableObject {
         var updated = downloadHistory[index]
         if spec.startTime != startTime {
             // A checkpoint for another range would splice the wrong segments.
-            updated.resume = nil; updated.progress = 0; updated.bytesDone = nil; updated.estimatedBytes = nil
+            updated.resume = nil; updated.audioResume = nil
+            updated.progress = 0; updated.bytesDone = nil; updated.estimatedBytes = nil
         }
         spec.startTime = startTime
         updated.spec = spec
@@ -385,7 +389,10 @@ final class DownloadViewModel: ObservableObject {
             let folder = location.folders.reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let partial = folder.appendingPathComponent(item.partialName)
+            let audioPartial = folder.appendingPathComponent(item.audioPartialName)
+            let budget = budgets[id] ?? DownloadRequestBudget(parallelism(for: item))
             var source: PlaybackSource?
+            var hasSeparateAudio = false
             var fileStart: Double?
             for attempt in 0..<2 {
                 do {
@@ -402,14 +409,15 @@ final class DownloadViewModel: ObservableObject {
                         throw MediaFailure("Плеер не вернул ни одного качества.")
                     }
                     setStage(id, nil)
-                    let resume = downloadHistory.first { $0.id == id }?.resume
-                    let playlist = try await downloader.download(quality: quality, referer: resolved.referer, partial: partial,
-                                                  resume: resume, parallelism: parallelism,
-                                                  scratchDirectory: cache.chunksDirectory(for: id), requestBudget: budgets[id],
-                                                  startTime: spec.startTime) { [weak self] progress in
-                        Task { @MainActor in self?.record(id, progress) }
-                    }
-                    fileStart = spec.startTime.map { playlist.segment(at: $0).start }
+                    let current = downloadHistory.first { $0.id == id }
+                    let start = try await downloader.downloadTracks(quality: quality, referer: resolved.referer,
+                        partial: partial, audioPartial: audioPartial, resume: checkpoints.pending[id] ?? current?.resume,
+                        audioResume: audioCheckpoints.pending[id] ?? current?.audioResume,
+                        scratchDirectory: cache.chunksDirectory(for: id), budget: budget, startTime: spec.startTime) { [weak self] progress in
+                            await self?.record(id, progress)
+                        }
+                    fileStart = spec.startTime.map { _ in start }
+                    hasSeparateAudio = quality.audioURL != nil
                     source = resolved
                     break
                 } catch let status as HTTPStatusFailure where attempt == 0 && [403, 410].contains(status.code) {
@@ -419,19 +427,20 @@ final class DownloadViewModel: ObservableObject {
                 }
             }
             guard let source else { throw MediaFailure("Не удалось получить видео.") }
-            let output = try await finish(id, spec: spec, partial: partial, folder: folder, name: location.name)
+            let output = try await finish(id, spec: spec, partial: partial, audio: hasSeparateAudio ? audioPartial : nil,
+                                          folder: folder, name: location.name)
             // Remember a published file immediately, even if a deletion request
             // arrives while subtitles are finishing.
             // The file begins at a segment boundary: the player maps positions through it.
             update(id) { $0.filePath = output; if let fileStart { $0.spec?.startTime = fileStart } }
             if spec.subtitles, !source.subtitles.isEmpty {
                 setStage(id, "Загружаем субтитры…")
-                if let failure = await saveSubtitles(source, beside: output, shift: fileStart ?? 0) { update(id) { $0.note = failure } }
+                if let failure = await saveSubtitles(source, beside: output, shift: fileStart ?? 0) { appendNote(failure, to: id) }
             }
             do { try cache.remove(for: id, outputDirectory: folder) }
-            catch { update(id) { $0.note = [$0.note, "Не удалось полностью очистить кеш: \(error.localizedDescription)"].compactMap { $0 }.joined(separator: " ") } }
+            catch { appendNote("Не удалось полностью очистить кеш: \(error.localizedDescription)", to: id) }
             update(id) {
-                $0.status = .completed; $0.progress = 100; $0.filePath = output; $0.resume = nil
+                $0.status = .completed; $0.progress = 100; $0.filePath = output; $0.resume = nil; $0.audioResume = nil
                 $0.stage = nil; $0.speed = nil; $0.remainingSeconds = nil
                 $0.timeSpend = Self.elapsed(Date().timeIntervalSince(started))
             }
@@ -461,20 +470,20 @@ final class DownloadViewModel: ObservableObject {
 
     /// Publishes the finished partial, remuxed to MP4 when requested. A remux
     /// failure keeps the complete MPEG-TS instead of losing the download.
-    private func finish(_ id: UUID, spec: DownloadSpec, partial: URL, folder: URL, name: String) async throws -> URL {
+    private func finish(_ id: UUID, spec: DownloadSpec, partial: URL, audio: URL?, folder: URL, name: String) async throws -> URL {
         try Task.checkCancellation()
-        guard spec.format == .mp4 else {
+        guard spec.format == .mp4 || audio != nil else {
             return try HLSDownloader.publish(partial, directory: folder, name: name)
         }
         setStage(id, "Конвертация в MP4…")
         let converted = folder.appendingPathComponent(".rezkaload-\(id.uuidString).mp4")
         do {
-            try await MP4Remuxer.remux(partial, to: converted) { [weak self] value in
+            try await MP4Remuxer.remux(partial, audio: audio, to: converted) { [weak self] value in
                 Task { @MainActor in self?.setStage(id, "Конвертация в MP4… \(Int(value * 100))%") }
             }
             try Task.checkCancellation()
             let output = try HLSDownloader.publish(converted, directory: folder, name: name, extension: "mp4")
-            try? FileManager.default.removeItem(at: partial)
+            if audio != nil, spec.format == .ts { appendNote("Отдельные дорожки объединены в MP4 вместо MPEG-TS.", to: id) }
             return output
         } catch is CancellationError {
             try? FileManager.default.removeItem(at: converted)
@@ -482,10 +491,16 @@ final class DownloadViewModel: ObservableObject {
         } catch {
             try? FileManager.default.removeItem(at: converted)
             try Task.checkCancellation()
+            // The TS partial has no audio. Keep both checkpoints, never publish it on failure.
+            if audio != nil { throw error }
             let output = try HLSDownloader.publish(partial, directory: folder, name: name)
-            update(id) { $0.note = "MP4 не создан (\(error.localizedDescription)). Сохранено как .ts." }
+            appendNote("MP4 не создан (\(error.localizedDescription)). Сохранено как .ts.", to: id)
             return output
         }
+    }
+
+    private func appendNote(_ note: String, to id: UUID) {
+        update(id) { $0.note = [$0.note, note].compactMap { $0 }.joined(separator: " ") }
     }
 
     /// Saves SRT files beside the video; returns a warning instead of failing the video.
@@ -506,12 +521,18 @@ final class DownloadViewModel: ObservableObject {
         return failed.isEmpty ? nil : "Не сохранены субтитры: \(failed.joined(separator: ", "))."
     }
 
-    private func record(_ id: UUID, _ progress: DownloadProgress) {
+    private func record(_ id: UUID, _ progress: TrackDownloadProgress) {
         guard !removingIDs.contains(id),
-              let index = downloadHistory.firstIndex(where: { $0.id == id }),
-              downloadHistory[index].status == .downloading,
-              checkpoints.record(id, resume: progress.resume, persisted: downloadHistory[index].resume)
-        else { return }
+              let item = downloadHistory.first(where: { $0.id == id }), item.status == .downloading else { return }
+        let checkpoint = progress.checkpoint
+        switch progress.track {
+        case .audio:
+            guard audioCheckpoints.record(id, resume: checkpoint.resume, persisted: item.audioResume,
+                                          validated: checkpoint.isInitial) else { return }
+        case .video:
+            guard checkpoints.record(id, resume: checkpoint.resume, persisted: item.resume,
+                                     validated: checkpoint.isInitial) else { return }
+        }
         meters[id]?.add(bytes: progress.bytesDone, at: Date().timeIntervalSinceReferenceDate)
         let estimate = progress.estimatedBytes
         let remaining = meters[id]?.remainingSeconds(total: estimate, done: progress.bytesDone)
@@ -526,11 +547,12 @@ final class DownloadViewModel: ObservableObject {
             }
         }
         let now = Date()
-        let repaint = now.timeIntervalSince(lastUIUpdate[id] ?? .distantPast) > 0.5 || progress.segmentsDone == progress.segmentCount
+        let repaint = now.timeIntervalSince(lastUIUpdate[id] ?? .distantPast) > 0.5 || checkpoint.segmentsDone == checkpoint.segmentCount
         guard repaint else { return }
         lastUIUpdate[id] = now
         update(id) {
-            $0.progress = Int(progress.fraction * 100)
+            // A refreshed playlist may temporarily have fewer confirmed segments.
+            $0.progress = max($0.progress, Int(progress.fraction * 100))
             $0.bytesDone = progress.bytesDone
             $0.estimatedBytes = estimate
             $0.speed = speed
@@ -698,7 +720,7 @@ final class DownloadViewModel: ObservableObject {
     }
 
     private static func resetForRestart(_ item: inout DownloadItem) {
-        item.resume = nil; item.progress = 0; item.bytesDone = nil; item.estimatedBytes = nil
+        item.resume = nil; item.audioResume = nil; item.progress = 0; item.bytesDone = nil; item.estimatedBytes = nil
         item.speed = nil; item.remainingSeconds = nil; item.recovery = nil; item.note = nil
         item.watched = nil; item.playbackPosition = nil; item.playbackDuration = nil
     }
@@ -714,20 +736,22 @@ final class DownloadViewModel: ObservableObject {
             defer { if scoped { base.stopAccessingSecurityScopedResource() } }
             // A missing drive is not evidence that its cached video was deleted.
             _ = try FileManager.default.attributesOfItem(atPath: base.path)
-            let file: URL
-            let minimum: Int64
-            if item.status == .completed, let completed = item.filePath {
-                file = completed; minimum = 1
-            } else if let resume = item.resume, resume.bytesDone > 0 {
-                let folder = (item.spec?.outputLocation.folders ?? []).reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
-                file = folder.appendingPathComponent(item.partialName); minimum = resume.bytesDone
-            } else { return }
-            var lost = false
-            do {
-                let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-                lost = ((attributes[.size] as? NSNumber)?.int64Value ?? 0) < minimum
-            } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
-                [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) { lost = true }
+            let folder = (item.spec?.outputLocation.folders ?? []).reduce(base) { $0.appendingPathComponent($1, isDirectory: true) }
+            let expected: [(URL, Int64)]
+            if item.status == .completed, let completed = item.filePath { expected = [(completed, 1)] }
+            else {
+                expected = [(item.partialName, item.resume), (item.audioPartialName, item.audioResume)].compactMap { name, resume in
+                    guard let resume, resume.bytesDone > 0 else { return nil }
+                    return (folder.appendingPathComponent(name), resume.bytesDone)
+                }
+            }
+            let lost = try expected.contains { file, minimum in
+                do {
+                    let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+                    return ((attributes[.size] as? NSNumber)?.int64Value ?? 0) < minimum
+                } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+                    [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) { return true }
+            }
             if lost {
                 update(id) {
                     $0.recovery = .restartRequired
@@ -785,10 +809,11 @@ final class DownloadViewModel: ObservableObject {
         cacheAccessWarning = unavailable.isEmpty ? nil : "Часть временных данных недоступна. Подключите диск или заново выберите папку."
     }
 
-    func updateStreamURLs(_ id: UUID, url: URL, referer: URL?) {
+    func updateStreamURLs(_ id: UUID, url: URL, referer: URL?, audioURL: URL? = nil) {
         update(id) {
             $0.streamURL = url
             $0.streamReferer = referer
+            $0.streamAudioURL = audioURL
         }
     }
 
@@ -796,7 +821,14 @@ final class DownloadViewModel: ObservableObject {
         guard let index = downloadHistory.firstIndex(where: { $0.id == id }) else { return }
         var item = downloadHistory[index]
         change(&item)
-        if item.status != .downloading, let resume = checkpoints.take(id), item.status != .completed { item.resume = resume }
+        if item.status != .downloading {
+            let video = checkpoints.take(id)
+            let audio = audioCheckpoints.take(id)
+            if item.status != .completed {
+                if let video { item.resume = video }
+                if let audio { item.audioResume = audio }
+            }
+        }
         downloadHistory[index] = item
     }
     private func setStage(_ id: UUID, _ stage: String?) {
@@ -806,15 +838,22 @@ final class DownloadViewModel: ObservableObject {
         }
     }
     private func flushCheckpoint(_ id: UUID) {
-        guard let resume = checkpoints.take(id) else { return }
-        update(id) { $0.resume = resume }
+        let video = checkpoints.take(id)
+        let audio = audioCheckpoints.take(id)
+        guard video != nil || audio != nil else { return }
+        update(id) {
+            if let video { $0.resume = video }
+            if let audio { $0.audioResume = audio }
+        }
     }
     private func flushCheckpoints() {
         let pending = checkpoints.takeAll()
-        guard !pending.isEmpty else { return }
+        let pendingAudio = audioCheckpoints.takeAll()
+        guard !pending.isEmpty || !pendingAudio.isEmpty else { return }
         var history = downloadHistory
         for index in history.indices {
             if let resume = pending[history[index].id] { history[index].resume = resume }
+            if let resume = pendingAudio[history[index].id] { history[index].audioResume = resume }
         }
         downloadHistory = history
     }
@@ -844,6 +883,7 @@ final class DownloadViewModel: ObservableObject {
         let snapshot = downloadHistory.map { item in
             var item = item
             if let resume = checkpoints.pending[item.id] { item.resume = resume }
+            if let resume = audioCheckpoints.pending[item.id] { item.audioResume = resume }
             return item
         }
         if let data = try? JSONEncoder().encode(snapshot) {

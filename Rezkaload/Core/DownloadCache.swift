@@ -21,7 +21,7 @@ struct DownloadCache: Sendable {
     }
 
     func workingFiles(for id: UUID, outputDirectory: URL) -> [URL] {
-        ["partial", "mp4"].map {
+        ["partial", "mp4", "partial.audio"].map {
             outputDirectory.appendingPathComponent(".rezkaload-\(id.uuidString).\($0)")
         }
     }

@@ -31,7 +31,7 @@ final class MediaViewModel: ObservableObject {
     @Published private(set) var folderIDs: [String] = []
     @Published private(set) var voiceID = ""
     @Published var qualityID = ""
-    private let provider = CinemarProvider()
+    private let provider = CinemarProvider(browser: { url in try await BrowserPage.load(url) })
     private var loadTask: Task<Void, Never>?
     private var sourceTask: Task<Void, Never>?
     private var loadID = UUID()
@@ -107,15 +107,7 @@ final class MediaViewModel: ObservableObject {
               let quality = selectedQuality,
               catalog.directURL != nil || selectedVoice != nil else { return nil }
         let id = streamID(catalog: catalog, quality: quality)
-        return StreamItem(
-            id: id,
-            title: streamTitle,
-            url: quality.url,
-            referer: source.referer,
-            duration: source.duration,
-            qualityHeight: quality.height,
-            subtitles: source.subtitles
-        )
+        return StreamItem(id: id, title: streamTitle, quality: quality, source: source, voiceTitle: selectedVoice?.title)
     }
 
     private func streamID(catalog: MediaCatalog, quality: VideoQuality) -> String {
@@ -213,12 +205,13 @@ final class MediaViewModel: ObservableObject {
             defer { if token == loadID { isLoading = false } }
             do {
                 let url = try HTTPClient.webURL(input)
-                let result = try await provider.catalog(at: url)
+                let result = try await provider.catalog(at: url, fallbackSite: site)
                 try Task.checkCancellation()
                 guard token == loadID else { return }
                 catalog = result
                 UserDefaults.standard.set(input, forKey: "lastMediaURL")
-                if result.directURL == nil, let host = result.pageURL.host, let scheme = result.pageURL.scheme {
+                if result.directURL == nil, !CollapsEmbed.accepts(result.pageURL),
+                   let host = result.pageURL.host, let scheme = result.pageURL.scheme {
                     UserDefaults.standard.set("\(scheme)://\(host)", forKey: "siteURL")
                 }
                 resetSelection()

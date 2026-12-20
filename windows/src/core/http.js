@@ -3,12 +3,51 @@ import { CookieJar } from "tough-cookie";
 import { CoreError, webURL, checkAbort, delay, Semaphore } from "./util.js";
 
 export class HTTPStatusError extends CoreError {
-  constructor(status) {
+  /** `body` is the start of the error page, for documents (not segments): it tells
+   * a site's "are you a robot?" page from a real error. */
+  constructor(status, body = "") {
     super(`Сервер вернул HTTP ${status}. Загрузка не завершена.`, {
       code: status,
     });
     this.status = status;
+    this.body = body;
   }
+}
+/** Text in the charset the server or the page's `<meta charset>` names: some sites
+ * still serve windows-1251. UTF-8 otherwise. */
+export function decodeText(data, contentType = "") {
+  const declared =
+    /charset\s*=\s*["']?([\w-]+)/i.exec(contentType)?.[1] ??
+    /<meta\b[^>]*charset\s*=\s*["']?([\w-]+)/i.exec(
+      data.subarray(0, 4096).toString("latin1"),
+    )?.[1];
+  if (declared && !/^utf-?8$/i.test(declared)) {
+    try {
+      return new TextDecoder(declared).decode(data);
+    } catch {
+      /* An unknown label: read it as UTF-8. */
+    }
+  }
+  return data.toString("utf8");
+}
+async function errorPage(response, limit = 256 * 1024) {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks = [];
+  let bytes = 0;
+  try {
+    while (bytes < limit) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(Buffer.from(value));
+      bytes += value.byteLength;
+    }
+  } catch {
+    /* Whatever arrived is enough. */
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).subarray(0, limit).toString("utf8");
 }
 export class HTTPClient {
   constructor({
@@ -123,7 +162,10 @@ export class HTTPClient {
         response.status >= 300 ||
         (destination && response.status !== 200)
       )
-        throw new HTTPStatusError(response.status);
+        throw new HTTPStatusError(
+          response.status,
+          destination ? "" : await errorPage(response),
+        );
       const finalURL = webURL(response.url || url);
       const mime = response.headers.get("content-type") || "";
       if (destination && /text\/html|json/i.test(mime))
@@ -166,7 +208,12 @@ export class HTTPClient {
       if (handle && durable) await handle.sync();
       checkAbort(combined);
       const data = handle ? undefined : Buffer.concat(chunks, bytes);
-      return { data, text: data?.toString("utf8"), url: finalURL, bytes };
+      return {
+        data,
+        text: data && decodeText(data, mime),
+        url: finalURL,
+        bytes,
+      };
     } finally {
       if (reader) await reader.cancel().catch(() => {});
       else await response?.body?.cancel().catch(() => {});

@@ -252,6 +252,10 @@ struct ContentView: View {
                         Text(catalog.directURL != nil ? "HLS-поток" : media.folderChoices.isEmpty ? "Фильм" : "Сериал")
                     }.font(.callout).foregroundStyle(.secondary)
                 }
+                if let origin = catalog.foundFor?.host, let host = catalog.pageURL.host {
+                    Label("Ссылка вела на \(origin): там нет видео или его плеер не поддерживается, поэтому фильм открыт с \(host).", systemImage: "arrow.triangle.branch")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 if !catalog.description.isEmpty {
                     Text(catalog.description).font(.callout).foregroundStyle(.secondary).lineLimit(3)
                         .help(catalog.description)

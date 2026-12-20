@@ -219,7 +219,7 @@ test('speed: main wires fast paths only to main-owned source/history and logs sc
   assert.match(main, /resolved: sourceCache\.get\(e\.sender\.id, spec\)/);
   assert.match(main, /if \(i\.spec\) return openHistory\(i\)/);
   assert.match(main, /localPlayer\(entry\.filePath, entry\) : openHistory\(entry\)/);
-  assert.match(main, /await queue\.recordStream\(p\.spec, \{ \.\.\.source, url: quality\.url \}\)/);
+  assert.match(main, /await queue\.recordStream\(p\.spec, \{ \.\.\.source, \.\.\.quality \}\)/);
   assert.match(main, /offerPreparation\.cancel\(\)/);
   assert.match(main, /source: p\.openTiming\.source, msToSource/);
 });

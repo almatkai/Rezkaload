@@ -103,7 +103,7 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(bytes[1], 9)
         XCTAssertEqual(bytes[377], 2)
         XCTAssertEqual(reports.values.first?.segmentsDone, 1)
-        XCTAssertEqual(reports.values.last?.resume, ResumeState(fingerprint: fingerprint, segmentsDone: 2, bytesDone: 752))
+        XCTAssertEqual(reports.values.last?.resume, ResumeState(fingerprint: fingerprint, segmentsDone: 2, bytesDone: 752, firstSegment: 0))
 
         // A different segment list never mixes old bytes into the new file.
         let stale = ResumeState(fingerprint: "other", segmentsDone: 1, bytesDone: 376)

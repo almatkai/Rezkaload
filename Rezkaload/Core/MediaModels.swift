@@ -1,5 +1,56 @@
 import Foundation
 
+/// A card page with no supported player: what the page calls the film, so it can be
+/// looked up on a site that has the player.
+struct PlayerlessPage: LocalizedError, Sendable, Equatable {
+    /// What looking the film up on the search site found.
+    enum Elsewhere: Sendable, Equatable {
+        case notFound(String)
+        case alsoWithoutPlayer(String)
+    }
+
+    let title: String
+    let year: String
+    /// The site put a "removed at the right holder's request" banner in the player's place.
+    var removed: Bool
+    var elsewhere: Elsewhere?
+    /// Other names the card gives the film (its og:title, its schema name).
+    var otherNames: [String] = []
+    /// The foreign name, such as "Spider-Man: Brand New Day".
+    var originalTitle: String = ""
+
+    init(title: String, year: String, removed: Bool, elsewhere: Elsewhere? = nil,
+         otherNames: [String] = [], originalTitle: String = "") {
+        self.title = title; self.year = year; self.removed = removed; self.elsewhere = elsewhere
+        self.otherNames = otherNames; self.originalTitle = originalTitle
+    }
+
+    /// Each name of "Name / Other name", then the card's other names: at most four.
+    var titles: [String] {
+        var names: [String] = []
+        for name in title.components(separatedBy: " / ") + otherNames {
+            let name = name.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty, !names.contains(name) { names.append(name) }
+        }
+        return Array(names.prefix(4))
+    }
+
+    func lookedUp(_ outcome: Elsewhere) -> PlayerlessPage {
+        PlayerlessPage(title: title, year: year, removed: removed, elsewhere: outcome,
+                       otherNames: otherNames, originalTitle: originalTitle)
+    }
+
+    var errorDescription: String? {
+        let film = "«\(title)»" + (year.isEmpty ? "" : " (\(year))")
+        let reason = removed ? "Сайт убрал это видео по просьбе правообладателя." : "На странице не найден поддерживаемый плеер."
+        switch elsewhere {
+        case nil: return reason + " Вставьте карточку фильма/сериала с HDrezka или прямую ссылку .m3u8."
+        case .notFound(let host): return reason + " На \(host) \(film) тоже не нашёлся. Попробуйте найти его по названию."
+        case .alsoWithoutPlayer(let host): return reason + " На \(host) \(film) есть, но тоже без видео: смотреть его сейчас негде."
+        }
+    }
+}
+
 struct MediaFailure: LocalizedError, Sendable {
     let message: String
     let preventsContinuation: Bool
@@ -28,6 +79,8 @@ struct MediaCatalog: Sendable {
     let description: String
     let nodes: [CatalogNode]
     let directURL: URL?
+    /// The playerless card this one was found for, when the link pointed elsewhere.
+    var foundFor: URL? = nil
 }
 
 struct VideoQuality: Identifiable, Hashable, Sendable {
@@ -35,6 +88,7 @@ struct VideoQuality: Identifiable, Hashable, Sendable {
     let width: Int
     let height: Int
     let bandwidth: Int
+    var audioURL: URL? = nil
     var id: String { url.absoluteString }
     var label: String { height > 0 ? "\(height)p" : "Исходное качество" }
 }
@@ -74,9 +128,14 @@ struct StreamItem: Identifiable, Hashable, Codable, Sendable {
     let duration: Double?
     let qualityHeight: Int?
     let subtitles: [SubtitleTrack]
+    let audioURL: URL?
+    let audioTitle: String?
+    let qualityWidth: Int?
+    let bandwidth: Int?
 
     init(id: String, title: String, url: URL, referer: URL? = nil, duration: Double? = nil,
-         qualityHeight: Int? = nil, subtitles: [SubtitleTrack] = []) {
+         qualityHeight: Int? = nil, subtitles: [SubtitleTrack] = [], audioURL: URL? = nil,
+         audioTitle: String? = nil, qualityWidth: Int? = nil, bandwidth: Int? = nil) {
         self.id = id
         self.title = title
         self.url = url
@@ -84,6 +143,16 @@ struct StreamItem: Identifiable, Hashable, Codable, Sendable {
         self.duration = duration
         self.qualityHeight = qualityHeight
         self.subtitles = subtitles
+        self.audioURL = audioURL
+        self.audioTitle = audioTitle
+        self.qualityWidth = qualityWidth
+        self.bandwidth = bandwidth
+    }
+
+    init(id: String, title: String, quality: VideoQuality, source: PlaybackSource, voiceTitle: String?, duration: Double? = nil) {
+        self.init(id: id, title: title, url: quality.url, referer: source.referer, duration: duration ?? source.duration,
+                  qualityHeight: quality.height, subtitles: source.subtitles, audioURL: quality.audioURL,
+                  audioTitle: voiceTitle, qualityWidth: quality.width, bandwidth: quality.bandwidth)
     }
 
     /// Headers required by HLS servers (such as Cinemar / Rezka CDN)
@@ -117,6 +186,7 @@ struct DownloadItem: Identifiable, Codable {
     // Queue/resume state. A record without a spec (v2 history) cannot be restarted.
     var spec: DownloadSpec?
     var resume: ResumeState?
+    var audioResume: ResumeState?
     var queuePosition: Double?
     var stage: String?
     var bytesDone: Int64?
@@ -134,6 +204,7 @@ struct DownloadItem: Identifiable, Codable {
     var playbackDuration: Double?
     var streamURL: URL?
     var streamReferer: URL?
+    var streamAudioURL: URL?
 
     enum DownloadStatus: String, Codable {
         case queued = "Queued"
@@ -209,6 +280,7 @@ struct DownloadItem: Identifiable, Codable {
     /// Hidden partial beside the destination: a same-volume atomic move, and a
     /// stable name so a paused or interrupted job finds its data again.
     var partialName: String { ".rezkaload-\(id.uuidString).partial" }
+    var audioPartialName: String { partialName + ".audio" }
 
     init(spec: DownloadSpec, directoryURL: URL, position: Double) {
         self.init(url: spec.pageURL.absoluteString, movieName: spec.displayName, directoryURL: directoryURL)

@@ -1,11 +1,16 @@
 import { descriptor, streamHint, MAX_DESCRIPTOR_BYTES } from './watch-protocol.js';
 import { webURL } from './util.js';
+import { isCollapsEmbed } from './collaps.js';
 
 // Only serializable, validated metadata crosses the room. Never log these values.
 export function shareDescriptor(player) {
   const spec = player.spec;
+  if (spec?.pageURL && isCollapsEmbed(spec.pageURL))
+    throw Error('Для совместного просмотра Collaps откройте карточку фильма или сериала вместо прямой ссылки на плеер.');
   const media = descriptor({ ...spec, kind: 'catalog' });
-  if (!/^https?:/i.test(player.url ?? '')) return media;
+  // The room wire format carries only one URL. Share the durable selection so
+  // the guest resolves both tracks, rather than sending a video-only hint.
+  if (player.manifest || !/^https?:/i.test(player.url ?? '')) return media;
   try {
     media.stream = streamHint({ url: player.url,
       ...(player.referer ? { referer: player.referer } : {}),

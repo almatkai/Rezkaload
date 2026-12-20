@@ -221,6 +221,7 @@ enum WatchHistory {
             if let hint = media.stream {
                 items[index].streamURL = URL(string: hint.url)
                 items[index].streamReferer = hint.referer.flatMap(URL.init(string:))
+                items[index].streamAudioURL = nil
             }
             return items[index]
         }

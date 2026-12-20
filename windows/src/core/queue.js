@@ -189,13 +189,16 @@ export class DownloadQueue extends EventEmitter {
             item.recovery = "restartRequired";
             item.filePath = null;
           }
-          if (item.resume) {
-            const size = await sizeOf(this.files(item).partial);
-            if (size === null || size < item.resume.bytesDone) {
-              item.resume = null;
-              item.recovery = "restartRequired";
-              item.note =
-                "Временные данные недоступны. Загрузка начнётся заново.";
+          const files = this.files(item);
+          const separate = Boolean(item.audioResume);
+          for (const [field, file] of [["resume", files.partial], ["audioResume", files.audio]]) {
+            if (!item[field]) continue;
+            const size = await sizeOf(file);
+            if (size === null || size < item[field].bytesDone) {
+              item[field] = null;
+              if (!separate) item.recovery = "restartRequired";
+              item.note = separate ? "Часть временных данных недоступна и будет загружена заново."
+                : "Временные данные недоступны. Загрузка начнётся заново.";
             }
           }
           // Scratch is never a checkpoint: only ordered, fsynced partial bytes
@@ -247,7 +250,8 @@ export class DownloadQueue extends EventEmitter {
       directory,
       name: location.name,
       partial: path.join(directory, `.rezkaload-${item.id}.ts.partial`),
-      mp4: path.join(directory, `.rezkaload-${item.id}.mp4.partial`),
+      audio: path.join(directory, `.rezkaload-${item.id}.audio.ts.partial`),
+      muxed: path.join(directory, `.rezkaload-${item.id}.${item.spec.format === "ts" ? "muxed.ts" : "mp4"}.partial`),
       scratch: path.join(this.cacheDir, item.id),
     };
   }
@@ -290,7 +294,7 @@ export class DownloadQueue extends EventEmitter {
       for (const item of this.items) {
         if (['completed', 'streamed'].includes(item.status)) continue;
         const files = this.files(item);
-        for (const file of [files.partial, files.mp4])
+        for (const file of [files.partial, files.audio, files.muxed])
           size += (await sizeOf(file)) ?? 0;
       }
       this.cacheBytes = size;
@@ -410,9 +414,17 @@ export class DownloadQueue extends EventEmitter {
         };
         this.items[index] = item;
       }
-      if (sourceURL) item.url = sourceURL;
-      if (referer) item.referer = referer;
-      if (Array.isArray(source.subtitles)) item.subtitles = clone(source.subtitles);
+      if (source.audioURL) {
+        // A cached one-URL hint would reopen the picture without the chosen voice.
+        // Re-resolve both signed URLs together when this history row is opened.
+        delete item.url;
+        delete item.referer;
+        delete item.subtitles;
+      } else {
+        if (sourceURL) item.url = sourceURL;
+        if (referer) item.referer = referer;
+        if (Array.isArray(source.subtitles)) item.subtitles = clone(source.subtitles);
+      }
       if (Number.isFinite(source.duration) && source.duration > 0)
         item.playbackDuration = source.duration;
       item.lastPlayedDate = new Date().toISOString();
@@ -460,6 +472,7 @@ export class DownloadQueue extends EventEmitter {
       if (item.recovery === "restartRequired") {
         await this.cleanup(item);
         item.resume = null;
+        item.audioResume = null;
         item.progress = 0;
         item.bytesDone = 0;
       }
@@ -493,6 +506,7 @@ export class DownloadQueue extends EventEmitter {
       if (item.recovery === "restartRequired") {
         await this.cleanup(item);
         item.resume = null;
+        item.audioResume = null;
         item.progress = 0;
         item.bytesDone = 0;
         item.recovery = null;
@@ -555,7 +569,7 @@ export class DownloadQueue extends EventEmitter {
   async cleanup(item) {
     const files = this.files(item);
     await rm(files.scratch, { recursive: true, force: true });
-    for (const file of [files.partial, files.mp4])
+    for (const file of [files.partial, files.audio, files.muxed])
       await rm(file, { force: true });
   }
   remove(ids, { deleteFiles = false, trash } = {}) {
@@ -681,11 +695,12 @@ export class DownloadQueue extends EventEmitter {
     const signal = job.controller.signal,
       files = this.files(item),
       meter = new TransferMeter();
+    let separateAudio = Boolean(item.audioResume);
     try {
       await this.save();
       checkAbort(signal);
       await mkdir(files.directory, { recursive: true });
-      await rm(files.mp4, { force: true });
+      await rm(files.muxed, { force: true });
       let source, playlist;
       for (let refresh = 0; refresh < 2; refresh++) {
         checkAbort(signal);
@@ -695,6 +710,7 @@ export class DownloadQueue extends EventEmitter {
           const catalog = await this.provider.catalog(item.spec.pageURL, {
             signal,
           });
+          separateAudio ||= Boolean(catalog.collaps);
           const voice = resolveVoice(catalog, item.spec);
           source = await this.provider.source(catalog, voice, { signal });
           const quality = chooseQuality(
@@ -703,8 +719,11 @@ export class DownloadQueue extends EventEmitter {
           );
           if (quality.height !== item.spec.qualityHeight && quality.height > 0)
             item.note = `Доступно ${quality.height}p вместо ${item.spec.qualityHeight}p.`;
-          item.stage = "Загрузка";
-          playlist = await this.downloader.download({
+          if (separateAudio && !quality.audioURL)
+            throw new CoreError("Выбранная озвучка недоступна.", { recovery: "unavailable" });
+          separateAudio = Boolean(quality.audioURL);
+          item.stage = separateAudio ? "Загрузка звука" : "Загрузка";
+          const transfer = {
             quality,
             referer: source.referer,
             partial: files.partial,
@@ -715,10 +734,14 @@ export class DownloadQueue extends EventEmitter {
             signal,
             onProgress: async (progress) => {
               checkAbort(signal);
-              item.progress = progress.progress;
+              item.progress = separateAudio ? Math.max(item.progress, progress.progress) : progress.progress;
               item.bytesDone = progress.bytesDone;
               item.estimatedBytes = progress.estimatedBytes;
-              item.resume = progress.resume;
+              if (progress.track === "audio") item.audioResume = progress.resume;
+              else {
+                item.resume = progress.resume;
+                item.stage = separateAudio ? "Загрузка видео" : "Загрузка";
+              }
               item.actualStart = progress.actualStart;
               item.recovery = null;
               item.speed = meter.add(progress.bytesDone);
@@ -747,18 +770,24 @@ export class DownloadQueue extends EventEmitter {
               }
               this.changed(true);
             },
-          });
+          };
+          playlist = separateAudio
+            ? await this.downloader.downloadTracks({ ...transfer, audioPartial: files.audio, audioResume: item.audioResume })
+            : await this.downloader.download(transfer);
           break;
         } catch (error) {
           checkAbort(signal);
           if (refresh || ![403, 410].includes(error.status ?? error.code))
             throw error;
-          item.note =
-            "Ссылка устарела. Источник обновляется один раз с начала.";
-          item.resume = null;
-          item.progress = 0;
-          item.bytesDone = 0;
-          await this.cleanup(item);
+          // A refresh reuses each track only if its playlist and first segment agree.
+          if (separateAudio) item.note = "Ссылка устарела. Источник обновляется один раз.";
+          else {
+            item.note = "Ссылка устарела. Источник обновляется один раз с начала.";
+            item.resume = null;
+            item.progress = 0;
+            item.bytesDone = 0;
+            await this.cleanup(item);
+          }
           await this.save();
         }
       }
@@ -772,23 +801,26 @@ export class DownloadQueue extends EventEmitter {
           .join(" ");
       let output = files.partial,
         extension = "ts";
-      if (item.spec.format === "mp4") {
-        item.stage = "Создание MP4";
+      if (item.spec.format === "mp4" || separateAudio) {
+        item.stage = separateAudio ? "Объединение видео и звука" : "Создание MP4";
         this.changed();
         try {
-          await this.remuxer(files.partial, files.mp4, {
+          await this.remuxer(files.partial, files.muxed, {
             ffmpegPath: this.ffmpegPath,
             signal,
             duration: playlist.duration - playlist.actualStart,
+            format: item.spec.format,
+            audio: separateAudio ? files.audio : undefined,
             maxBytes: this.maxVideoBytes,
             onProgress: () => this.changed(true),
           });
           checkAbort(signal);
-          output = files.mp4;
-          extension = "mp4";
+          output = files.muxed;
+          extension = item.spec.format;
         } catch (error) {
           checkAbort(signal);
-          await rm(files.mp4, { force: true });
+          await rm(files.muxed, { force: true });
+          if (separateAudio) throw error; // Never publish the silent picture as a fallback.
           item.note = `MP4 не создан: ${error.message} Видео сохранено в TS.`;
           this.warning(item.note);
         }
@@ -812,6 +844,7 @@ export class DownloadQueue extends EventEmitter {
       item.progress = 1;
       item.downloadedDate = new Date().toISOString();
       item.resume = null;
+      item.audioResume = null;
       item.recovery = null;
       item.playbackDuration = playlist.duration - playlist.actualStart;
       item.speed = null;
@@ -863,7 +896,7 @@ export class DownloadQueue extends EventEmitter {
         this.emit("failed", item, error);
         item.recovery =
           error.recovery ??
-          ([403, 410].includes(error.status ?? error.code)
+          (!separateAudio && [403, 410].includes(error.status ?? error.code)
             ? "restartRequired"
             : null);
       }
