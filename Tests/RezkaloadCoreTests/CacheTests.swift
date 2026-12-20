@@ -45,7 +45,7 @@ final class CacheTests: XCTestCase {
         try cache.remove(for: first, outputDirectory: base)
         XCTAssertFalse(FileManager.default.fileExists(atPath: cache.chunksDirectory(for: first).path))
         XCTAssertTrue(cache.workingFiles(for: first, outputDirectory: base).allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
-        XCTAssertEqual(cache.usage(additionalFiles: cache.workingFiles(for: second, outputDirectory: base)).bytes, 50)
+        XCTAssertEqual(cache.usage(additionalFiles: cache.workingFiles(for: second, outputDirectory: base)).bytes, 70)
         XCTAssertTrue(FileManager.default.fileExists(atPath: video.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: subtitle.path))
     }

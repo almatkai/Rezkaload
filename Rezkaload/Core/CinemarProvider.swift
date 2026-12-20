@@ -24,17 +24,38 @@ struct CinemarProvider: Sendable {
                                 originalTitle: "", year: "", posterURL: nil, description: "",
                                 nodes: [], directURL: url)
         }
-        let page = try await pageDocument(url)
-        let metadata: MediaCatalog
-        do { metadata = try Self.metadata(html: page.text, url: page.url) }
-        catch let missing as PlayerlessPage {
-            guard let site = fallbackSite, let siteHost = site.host?.lowercased(),
-                  siteHost != page.url.host?.lowercased() else { throw missing }
-            var found = try await lookUp(missing, site: site, siteHost: siteHost)
-            found.foundFor = page.url
-            return found
+        if CollapsEmbed.accepts(url) {
+            let embed = try await http.document(url)
+            let config = CollapsEmbed.accepts(embed.url) ? try? CollapsEmbed(html: embed.text, url: embed.url) : nil
+            guard let config, !config.nodes.isEmpty else {
+                throw PlayerlessPage(title: config?.title ?? "Видео", year: "", removed: config?.blocked == true)
+            }
+            return MediaCatalog(pageURL: url, embedURL: embed.url, title: config.title, originalTitle: "", year: "",
+                                posterURL: nil, description: "", nodes: config.nodes, directURL: nil)
         }
-        guard let embedURL = metadata.embedURL else { throw MediaFailure("Плеер не найден.") }
+        let page = try await pageDocument(url)
+        let (metadata, missing) = Self.cardMetadata(html: page.text, url: page.url)
+        guard let embedURL = metadata.embedURL else { return try await fallback(missing, from: page.url, site: fallbackSite) }
+        if CollapsEmbed.accepts(embedURL) {
+            let config: CollapsEmbed?
+            do {
+                let embed = try await http.document(embedURL, referer: page.url)
+                config = CollapsEmbed.accepts(embed.url) ? try CollapsEmbed(html: embed.text, url: embed.url) : nil
+                if let config, !config.nodes.isEmpty {
+                    return MediaCatalog(pageURL: page.url, embedURL: embed.url,
+                                        title: metadata.title.isEmpty ? config.title : metadata.title,
+                                        originalTitle: metadata.originalTitle, year: metadata.year,
+                                        posterURL: metadata.posterURL, description: metadata.description,
+                                        nodes: config.nodes, directURL: nil)
+                }
+            } catch {
+                try Task.checkCancellation()
+                return try await fallback(missing, from: page.url, site: fallbackSite)
+            }
+            var unavailable = missing
+            if config?.blocked == true { unavailable.removed = true }
+            return try await fallback(unavailable, from: page.url, site: fallbackSite)
+        }
         let embed = try await http.document(embedURL, referer: page.url)
         let nodes = try Self.catalogNodes(html: embed.text)
         guard !nodes.isEmpty else { throw MediaFailure("Плеер не содержит доступных озвучек.") }
@@ -42,6 +63,13 @@ struct CinemarProvider: Sendable {
                             originalTitle: metadata.originalTitle, year: metadata.year,
                             posterURL: metadata.posterURL, description: metadata.description,
                             nodes: nodes, directURL: nil)
+    }
+
+    private func fallback(_ missing: PlayerlessPage, from page: URL, site: URL?) async throws -> MediaCatalog {
+        guard let site, let siteHost = site.host?.lowercased(), siteHost != page.host?.lowercased() else { throw missing }
+        var found = try await lookUp(missing, site: site, siteHost: siteHost)
+        found.foundFor = page
+        return found
     }
 
     /// The same film on `site`. Tried in order, each name of the card first:
@@ -156,6 +184,12 @@ struct CinemarProvider: Sendable {
             guard let embed = catalog.embedURL, let payload = voice?.data else {
                 throw MediaFailure("Выберите доступную озвучку.")
             }
+            if CollapsEmbed.accepts(embed) {
+                let rendition = try JSONDecoder().decode(CollapsEmbed.Voice.self, from: Data(payload.utf8))
+                let master = try await http.document(rendition.hls, referer: embed)
+                let qualities = try HLSParser.qualities(master.text, url: master.url, audioOrder: rendition.audio)
+                return PlaybackSource(qualities: qualities, duration: rendition.duration, referer: embed, subtitles: rendition.subtitles)
+            }
             let endpoint = try HTTPClient.webURL("/api/playlist/load", relativeTo: embed)
             let document = try await http.document(endpoint, referer: embed, body: JSONEncoder().encode(payload))
             guard let object = try JSONSerialization.jsonObject(with: document.data) as? [String: Any] else {
@@ -183,6 +217,12 @@ struct CinemarProvider: Sendable {
     }
 
     static func metadata(html: String, url: URL) throws -> MediaCatalog {
+        let (catalog, missing) = cardMetadata(html: html, url: url)
+        guard catalog.embedURL != nil else { throw missing }
+        return catalog
+    }
+
+    private static func cardMetadata(html: String, url: URL) -> (MediaCatalog, PlayerlessPage) {
         var schema: [String: Any] = [:]
         for script in HTML.matches("<script\\b[^>]*>(.*?)</script\\s*>", in: html) {
             guard let tag = HTML.first("(<script\\b[^>]*>)", in: script[0]),
@@ -192,46 +232,42 @@ struct CinemarProvider: Sendable {
             if let found = mediaSchema(object) { schema = found; break }
         }
         let iframeTags = HTML.matches("(<iframe\\b[^>]*>)", in: html).map { $0[1] }
-        let iframeURLs = iframeTags.compactMap { tag -> URL? in
-            for key in ["data-src", "src"] {
-                if let raw = HTML.attribute(key, in: tag),
-                   let value = try? HTTPClient.webURL(HTML.entities(raw), relativeTo: url),
-                   isCinemar(value) { return value }
-            }
-            return nil
+        let iframeURLs = iframeTags.flatMap { tag in
+            ["data-src", "src"].compactMap { HTML.attribute($0, in: tag) }
+                .compactMap { try? HTTPClient.webURL(HTML.entities($0), relativeTo: url) }
         }
-        let schemaEmbed = (schema["video"] as? [String: Any])?["embedUrl"] as? String
-        let embed = iframeURLs.first ?? schemaEmbed.flatMap { try? HTTPClient.webURL($0, relativeTo: url) }
+        let schemaEmbed = ((schema["video"] as? [String: Any])?["embedUrl"] as? String)
+            .flatMap { try? HTTPClient.webURL($0, relativeTo: url) }
+        let embed = iframeURLs.first(where: isCinemar) ?? schemaEmbed.flatMap { isCinemar($0) ? $0 : nil }
+            ?? iframeURLs.first(where: CollapsEmbed.accepts)
         let heading = HTML.first("<h1\\b[^>]*>(.*?)</h1\\s*>", in: html).map(HTML.text)
-            ?? (schema["name"] as? String).map(HTML.text) ?? "Видео"
+            ?? (schema["name"] as? String).map(HTML.text) ?? ""
         // Kinogo-style cards name the film "Title (2026)"; the year is shown on its own.
         let title = cardName(heading).isEmpty ? heading : cardName(heading)
         let year = cardYear(html: html, heading: heading, schema: schema)
-        guard let embed, isCinemar(embed) else {
-            // Look-alike sites and other players: what the card calls the film, so the
-            // same film can be found on the search site.
-            var names: [String] = []
-            for raw in [heading, HTML.first("<meta\\b[^>]*property=[\"']og:title[\"'][^>]*content=[\"']([^\"']*)", in: html) ?? "",
-                        (schema["name"] as? String) ?? ""] {
-                let name = cardName(HTML.text(raw))
-                if !name.isEmpty, !names.contains(where: { comparableTitle($0) == comparableTitle(name) }) { names.append(name) }
-            }
-            let original = originalName(html: html, schema: schema)
-                .flatMap { name in names.contains { comparableTitle($0) == comparableTitle(name) } ? nil : name }
-            throw PlayerlessPage(title: names.first ?? title, year: year,
-                                 removed: html.range(of: "правообладател", options: .caseInsensitive) != nil
-                                     && html.contains("block.png"),
-                                 otherNames: Array(names.dropFirst()), originalTitle: original ?? "")
+        // Keep the card's search names even if its embed later proves unusable.
+        var names: [String] = []
+        for raw in [heading, HTML.first("<meta\\b[^>]*property=[\"']og:title[\"'][^>]*content=[\"']([^\"']*)", in: html) ?? "",
+                    (schema["name"] as? String) ?? ""] {
+            let name = cardName(HTML.text(raw))
+            if !name.isEmpty, !names.contains(where: { comparableTitle($0) == comparableTitle(name) }) { names.append(name) }
         }
+        let searchOriginal = originalName(html: html, schema: schema)
+            .flatMap { name in names.contains { comparableTitle($0) == comparableTitle(name) } ? nil : name }
+        let missing = PlayerlessPage(title: names.first ?? (title.isEmpty ? "Видео" : title), year: year,
+                                     removed: html.range(of: "правообладател", options: .caseInsensitive) != nil
+                                        && html.contains("block.png"),
+                                     otherNames: Array(names.dropFirst()), originalTitle: searchOriginal ?? "")
         let original = (schema["alternateName"] as? String).map(HTML.text)
             ?? HTML.first("<[^>]*class=[\"'][^\"']*\\baltName\\b[^\"']*[\"'][^>]*>(.*?)</", in: html).map(HTML.text) ?? ""
         let image = schema["image"] as? String ?? (schema["image"] as? [String: Any])?["url"] as? String
         let poster = image.flatMap { try? HTTPClient.webURL(HTML.entities($0), relativeTo: url) }
             ?? HTML.first("<div[^>]*class=[\"'][^\"']*\\bpostImg\\b[^\"']*[\"'][^>]*>\\s*<img[^>]*src=[\"']([^\"']+)", in: html)
                 .flatMap { try? HTTPClient.webURL(HTML.entities($0), relativeTo: url) }
-        return MediaCatalog(pageURL: url, embedURL: embed, title: title, originalTitle: original,
-                            year: year, posterURL: poster,
-                            description: HTML.text(schema["description"] as? String ?? ""), nodes: [], directURL: nil)
+        let cardTitle = title.isEmpty ? (names.first ?? (embed.map(CollapsEmbed.accepts) == true ? "" : "Видео")) : title
+        return (MediaCatalog(pageURL: url, embedURL: embed, title: cardTitle, originalTitle: original,
+                             year: year, posterURL: poster,
+                             description: HTML.text(schema["description"] as? String ?? ""), nodes: [], directURL: nil), missing)
     }
 
     /// A card's film name without what sites add to it: "(2026)", "38 сезон 11 серия",

@@ -107,15 +107,7 @@ final class MediaViewModel: ObservableObject {
               let quality = selectedQuality,
               catalog.directURL != nil || selectedVoice != nil else { return nil }
         let id = streamID(catalog: catalog, quality: quality)
-        return StreamItem(
-            id: id,
-            title: streamTitle,
-            url: quality.url,
-            referer: source.referer,
-            duration: source.duration,
-            qualityHeight: quality.height,
-            subtitles: source.subtitles
-        )
+        return StreamItem(id: id, title: streamTitle, quality: quality, source: source, voiceTitle: selectedVoice?.title)
     }
 
     private func streamID(catalog: MediaCatalog, quality: VideoQuality) -> String {
@@ -218,7 +210,8 @@ final class MediaViewModel: ObservableObject {
                 guard token == loadID else { return }
                 catalog = result
                 UserDefaults.standard.set(input, forKey: "lastMediaURL")
-                if result.directURL == nil, let host = result.pageURL.host, let scheme = result.pageURL.scheme {
+                if result.directURL == nil, !CollapsEmbed.accepts(result.pageURL),
+                   let host = result.pageURL.host, let scheme = result.pageURL.scheme {
                     UserDefaults.standard.set("\(scheme)://\(host)", forKey: "siteURL")
                 }
                 resetSelection()

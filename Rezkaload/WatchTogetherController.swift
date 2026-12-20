@@ -992,6 +992,9 @@ final class WatchTogetherController: ObservableObject {
             do {
                 var descriptor: WatchMedia
                 if let spec = self.player.watchSpec {
+                    if CollapsEmbed.accepts(spec.pageURL) {
+                        throw WatchFailure("Для совместного просмотра Collaps откройте карточку фильма или сериала, а не прямую ссылку на плеер.")
+                    }
                     descriptor = WatchMedia(kind: "catalog", title: spec.title, pageURL: try WatchProtocol.pageURL(spec.pageURL),
                                             year: spec.year, folderTitles: spec.folderTitles, voiceTitle: spec.voiceTitle, qualityHeight: spec.qualityHeight, stream: self.player.watchStreamHint)
 

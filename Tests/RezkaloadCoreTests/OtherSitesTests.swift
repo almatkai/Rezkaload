@@ -13,7 +13,7 @@ final class OtherSitesTests: XCTestCase {
     <span style="font-style: italic;">Spider-Man: Brand New Day</span>
     <div class="r-1"><div class="rl-1">Название:</div><div class="rl-3">Spider-Man: Brand New Day</div></div>
     <div class="r-1"><div class="rl-1">Год выпуска:</div><div class="rl-2"><a href="/2026/">2026</a></div></div>
-    <iframe src="https://api.datavex.ws/embed/movie/90039"></iframe></body></html>
+    <iframe src="https://player.example/embed/movie/90039"></iframe></body></html>
     """
 
     private let cloneCard = """
@@ -22,7 +22,7 @@ final class OtherSitesTests: XCTestCase {
     <h1 itemprop="name">Симпсоны 38 сезон 11 серия</h1>
     <div class="pmovie__original-title" itemprop="alternateName">The Simpsons</div>
     <div class="pmovie__year"><span>США</span><span>1989</span><span>22 мин.</span></div>
-    <iframe src="https://api.datavex.ws/embed/movie/358?host=kinogo.cc"></iframe>
+    <iframe src="https://player.example/embed/movie/358?host=kinogo.cc"></iframe>
     <a href="#"><span id="dle-captcha"><img src="/engine/modules/antibot/antibot.php"></span></a></body></html>
     """
 
@@ -55,7 +55,7 @@ final class OtherSitesTests: XCTestCase {
     func testMissingForeignNameIsNotAName() throws {
         let html = """
         <h1>Битва моторов (2026)</h1><div>Год выпуска: <a>2026</a></div>
-        <div>Зарубежное название: <span>Отсутствует</span></div><iframe src="https://api.datavex.ws/embed/movie/1"></iframe>
+        <div>Зарубежное название: <span>Отсутствует</span></div><iframe src="https://player.example/embed/movie/1"></iframe>
         """
         let page = try XCTUnwrap(playerless(html))
         XCTAssertEqual(page.title, "Битва моторов")

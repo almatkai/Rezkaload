@@ -74,6 +74,8 @@ struct ResumeState: Codable, Equatable, Sendable {
     var fingerprint: String
     var segmentsDone: Int
     var bytesDone: Int64
+    /// The selected segment range is part of the checkpoint, even when URLs match.
+    var firstSegment: Int? = nil
 }
 
 struct DownloadProgress: Sendable {
@@ -83,11 +85,32 @@ struct DownloadProgress: Sendable {
     let durationDone: Double
     let totalDuration: Double
     let resume: ResumeState
+    var isInitial = false
     var fraction: Double { totalDuration > 0 ? min(1, durationDone / totalDuration) : 0 }
     /// Extrapolated from the average bitrate of the part already on disk.
     var estimatedBytes: Int64? {
         guard durationDone > 0, bytesDone > 0 else { return nil }
-        return Int64(Double(bytesDone) / durationDone * totalDuration)
+        return Int64(exactly: (Double(bytesDone) / durationDone * totalDuration).rounded(.up))
+    }
+}
+
+struct TrackDownloadProgress: Sendable {
+    enum Track: Sendable { case audio, video }
+    let track: Track
+    let checkpoint: DownloadProgress
+    let completedAudio: DownloadProgress?
+    let remainingVideoDuration: Double
+
+    var bytesDone: Int64 { checkpoint.bytesDone + (completedAudio?.bytesDone ?? 0) }
+    var fraction: Double {
+        let done = checkpoint.durationDone + (completedAudio?.durationDone ?? 0)
+        let total = checkpoint.totalDuration + (completedAudio?.totalDuration ?? 0) + remainingVideoDuration
+        return total > 0 ? min(1, done / total) : 0
+    }
+    var estimatedBytes: Int64? {
+        guard track == .video, let estimate = checkpoint.estimatedBytes else { return nil }
+        let (sum, overflow) = estimate.addingReportingOverflow(completedAudio?.bytesDone ?? 0)
+        return overflow ? nil : sum
     }
 }
 
@@ -211,9 +234,10 @@ enum StreamResumeStore {
 /// Latest validated checkpoints live outside the observable history between flushes.
 struct DownloadCheckpointBuffer {
     private(set) var pending: [UUID: ResumeState] = [:]
-    mutating func record(_ id: UUID, resume: ResumeState, persisted: ResumeState?) -> Bool {
+    mutating func record(_ id: UUID, resume: ResumeState, persisted: ResumeState?, validated: Bool = false) -> Bool {
         let previous = pending[id] ?? persisted
-        guard previous?.fingerprint != resume.fingerprint || resume.segmentsDone >= (previous?.segmentsDone ?? 0) else { return false }
+        guard validated || previous?.fingerprint != resume.fingerprint || previous?.firstSegment != resume.firstSegment ||
+              resume.segmentsDone >= (previous?.segmentsDone ?? 0) else { return false }
         pending[id] = resume
         return true
     }

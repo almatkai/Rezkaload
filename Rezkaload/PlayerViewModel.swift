@@ -42,6 +42,8 @@ final class PlayerViewModel: ObservableObject {
     private var failureObservation: AnyCancellable?
     private var downloadObservation: AnyCancellable?
     private var sourceTask: Task<Void, Never>?
+    // AVAssetResourceLoader's delegate is weak; retain the active master for playback.
+    private var splitAudioLoader: SplitAudioResourceLoader?
     private var playbackID = UUID()
     private var sourceRecovery = PlaybackSourceRecovery()
     @Published private(set) var startupPosition: Double?
@@ -163,6 +165,9 @@ final class PlayerViewModel: ObservableObject {
     func recordWatchMedia(_ descriptor: WatchMedia) -> DownloadItem? { downloadVM.recordWatchMedia(descriptor) }
 
     var watchStreamHint: WatchStreamHint? {
+        // The existing wire hint carries only one playlist. Share the durable card
+        // instead, so each viewer resolves the selected voice as well as the video.
+        if stream?.audioURL != nil { return nil }
         if let stream, ["http", "https"].contains(stream.url.scheme?.lowercased() ?? "") {
             let tracks = stream.subtitles.prefix(8).map { WatchStreamHint.Subtitle(label: $0.label, url: $0.url.absoluteString) }
             let hint = WatchStreamHint(url: stream.url.absoluteString, referer: stream.referer?.absoluteString,
@@ -170,7 +175,8 @@ final class PlayerViewModel: ObservableObject {
                                        subtitles: tracks.isEmpty ? nil : tracks)
             if (try? hint.validate()) != nil { return hint }
         }
-        if let activeItemID, let record = downloadVM.downloadHistory.first(where: { $0.id == activeItemID }), let url = record.streamURL {
+        if let activeItemID, let record = downloadVM.downloadHistory.first(where: { $0.id == activeItemID }),
+           record.streamAudioURL == nil, let url = record.streamURL {
             let hint = WatchStreamHint(url: url.absoluteString, referer: record.streamReferer?.absoluteString)
             if (try? hint.validate()) != nil { return hint }
         }
@@ -254,8 +260,7 @@ final class PlayerViewModel: ObservableObject {
             guard let quality = source.quality(closestTo: spec.qualityHeight) else { throw WatchFailure("Нет доступного качества видео.") }
             try Task.checkCancellation()
             let item = StreamItem(id: "watch:" + UUID().uuidString, title: descriptor.title,
-                                  url: quality.url, referer: source.referer, duration: source.duration,
-                                  qualityHeight: quality.height, subtitles: source.subtitles)
+                                  quality: quality, source: source, voiceTitle: spec.voiceTitle)
             WatchLog.shared.write("prepare", ["ok": true, "hint": false, "ms": (ProcessInfo.processInfo.systemUptime - start) * 1000])
             return (item, false)
         } catch {
@@ -266,7 +271,7 @@ final class PlayerViewModel: ObservableObject {
 
     func installWatchMedia(_ source: StreamItem, descriptor: WatchMedia) {
         let record = recordWatchMedia(descriptor)
-        if let record { downloadVM.updateStreamURLs(record.id, url: source.url, referer: source.referer) }
+        if let record { downloadVM.updateStreamURLs(record.id, url: source.url, referer: source.referer, audioURL: source.audioURL) }
         stream(source, downloadItemID: record?.id, watchTogether: true, forRoom: true)
     }
 
@@ -344,6 +349,7 @@ final class PlayerViewModel: ObservableObject {
         player.replaceCurrentItem(with: nil)
         releaseLocalScope()
         self.stream = nil
+        splitAudioLoader = nil
         self.item = item
         fileStart = item.spec?.startTime ?? 0
         duration = item.playbackDuration.map { $0 - fileStart }.flatMap { $0 > 0 ? $0 : nil }
@@ -375,7 +381,8 @@ final class PlayerViewModel: ObservableObject {
 
     private func playStream(_ stream: StreamItem, downloadItemID: UUID?, resumeAt: Double? = nil, forceReload: Bool = false) {
         leaveFloating()
-        let same = self.stream?.id == stream.id && self.stream?.url == stream.url && activeItemID == downloadItemID
+        let same = self.stream?.id == stream.id && self.stream?.url == stream.url &&
+            self.stream?.audioURL == stream.audioURL && activeItemID == downloadItemID
         activeItemID = downloadItemID
         if same, !forceReload, self.item == nil, let media = player.currentItem, media.status != .failed {
             observe(media: media)
@@ -408,7 +415,10 @@ final class PlayerViewModel: ObservableObject {
         let subtitleKey = downloadItemID?.uuidString ?? stream.id
         if stream.url.isFileURL { subtitles.showSidecars(of: stream.url, key: subtitleKey) }
         else { subtitles.show(tracks: stream.subtitles, referer: stream.referer, key: subtitleKey) }
-        let asset = AVURLAsset(url: stream.url, options: stream.url.isFileURL ? nil : ["AVURLAssetHTTPHeaderFieldsKey": stream.httpHeaders])
+        let loader = SplitAudioResourceLoader(stream: stream)
+        splitAudioLoader = loader
+        let asset = loader?.asset(headers: stream.httpHeaders)
+            ?? AVURLAsset(url: stream.url, options: stream.url.isFileURL ? nil : ["AVURLAssetHTTPHeaderFieldsKey": stream.httpHeaders])
         let media = AVPlayerItem(asset: asset)
         if !stream.url.isFileURL { media.preferredForwardBufferDuration = 120 }
         media.audioTimePitchAlgorithm = .timeDomain
@@ -437,7 +447,7 @@ final class PlayerViewModel: ObservableObject {
         } else if let url = current.streamURL {
             openTiming?.found(source: "stored", now: openNow)
             let source = StreamItem(id: current.id.uuidString, title: current.movieName, url: url,
-                                    referer: current.streamReferer, duration: current.playbackDuration)
+                                    referer: current.streamReferer, duration: current.playbackDuration, audioURL: current.streamAudioURL)
             playStream(source, downloadItemID: current.id, resumeAt: saved, forceReload: true)
         } else {
             player.replaceCurrentItem(with: nil)
@@ -506,7 +516,7 @@ final class PlayerViewModel: ObservableObject {
         pendingResume = resumeAt
         startupPosition = watchManaged ? roomStartupPosition : resumeAt
         if !allowStored { startupStage = "Обновляем ссылку…" }
-        else { startupStage = record.streamURL == nil ? "Ищем видео…" : "Проверяем ссылку…" }
+        else { startupStage = record.streamURL == nil || record.streamAudioURL != nil ? "Ищем видео…" : "Проверяем ссылку…" }
         playbackError = nil
         isRefreshingSource = true
         let requestID = playbackID
@@ -516,7 +526,8 @@ final class PlayerViewModel: ObservableObject {
                 if self.playbackID == requestID { self.isRefreshingSource = false; self.sourceTask = nil }
             }
             do {
-                let stored = allowStored ? record.streamURL.map { url in
+                // Re-resolve dual tracks together, including their subtitles and master attributes.
+                let stored = allowStored && record.streamAudioURL == nil ? record.streamURL.map { url in
                     StreamItem(id: identity ?? record.id.uuidString, title: record.movieName, url: url,
                                referer: record.streamReferer, duration: record.playbackDuration)
                 } : nil
@@ -533,14 +544,14 @@ final class PlayerViewModel: ObservableObject {
                     }
                     return StreamItem(
                         id: identity ?? "\(spec.pageURL.absoluteString)#\(spec.folderTitles.joined(separator: "/"))#\(spec.voiceTitle ?? "")#\(spec.qualityHeight)",
-                        title: record.movieName, url: quality.url, referer: source.referer,
-                        duration: source.duration ?? record.playbackDuration, qualityHeight: quality.height, subtitles: source.subtitles)
+                        title: record.movieName, quality: quality, source: source, voiceTitle: spec.voiceTitle,
+                        duration: source.duration ?? record.playbackDuration)
                 })
                 guard self.playbackID == requestID else { return }
                 let sourceItem = result.source
                 let origin = result.stored ? "stored" : (self.openTiming?.source == "stored" || self.openTiming?.source == "fallback" ? "fallback" : "resolved")
                 self.openTiming?.found(source: origin, now: self.openNow)
-                self.downloadVM.updateStreamURLs(record.id, url: sourceItem.url, referer: sourceItem.referer)
+                self.downloadVM.updateStreamURLs(record.id, url: sourceItem.url, referer: sourceItem.referer, audioURL: sourceItem.audioURL)
                 self.playStream(sourceItem, downloadItemID: record.id, resumeAt: resumeAt, forceReload: true)
             } catch {
                 guard !Task.isCancelled, self.playbackID == requestID else { return }
