@@ -34,31 +34,45 @@ export function attributes(line) {
     result[match[1]] = match[2].replace(/^"|"$/g, "");
   return result;
 }
-export function parseQualities(text, base) {
+export function parseQualities(text, base, { audio } = {}) {
   const content = lines(text);
+  const separate = audio !== undefined;
+  const missingAudio = () => unsupported("Выбранная аудиодорожка HLS недоступна.");
   if (!content.some((line) => line.startsWith("#EXT-X-STREAM-INF:"))) {
+    if (separate) throw missingAudio();
     parseMedia(text, base);
     return [{ url: uri(base), width: 0, height: 0, bandwidth: 0 }];
   }
-  let pending = null;
+  let pending = null, group;
+  const renditions = [];
   const result = [];
   for (const line of content) {
     if (
       /^#EXT-X-(SESSION-KEY|I-FRAMES-ONLY|DEFINE|CONTENT-STEERING):?/.test(line)
     )
       throw unsupported("Неподдерживаемый формат master HLS.");
-    if (line.startsWith("#EXT-X-STREAM-INF:")) {
+    if (separate && line.startsWith("#EXT-X-MEDIA:")) {
+      const track = attributes(line);
+      if (track.TYPE === "AUDIO") renditions.push(track);
+    } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
       if (pending)
         throw unsupported("В master-плейлисте пропущена ссылка на качество.");
       pending = attributes(line);
-      if (pending.AUDIO || pending.VIDEO)
+      if (pending.VIDEO || (!separate && pending.AUDIO))
         throw unsupported(
           "HLS с отдельным аудио/видео пока не поддерживается.",
         );
     } else if (!line.startsWith("#")) {
       if (!pending) throw unsupported("Некорректный master-плейлист.");
-      const dimensions = /^(\d+)x(\d+)$/.exec(pending.RESOLUTION || "0x0");
-      const bandwidth = Number(pending.BANDWIDTH || 0);
+      const attributes = pending;
+      pending = null;
+      if (separate) {
+        if (!attributes.AUDIO) continue;
+        group ??= attributes.AUDIO;
+        if (attributes.AUDIO !== group) continue;
+      }
+      const dimensions = /^(\d+)x(\d+)$/.exec(attributes.RESOLUTION || "0x0");
+      const bandwidth = Number(attributes.BANDWIDTH || 0);
       if (!dimensions || !Number.isSafeInteger(bandwidth) || bandwidth < 0)
         throw unsupported("Некорректные параметры качества HLS.");
       result.push({
@@ -66,15 +80,27 @@ export function parseQualities(text, base) {
         width: Number(dimensions[1]),
         height: Number(dimensions[2]),
         bandwidth,
+        ...(separate && attributes.CODECS ? { codecs: attributes.CODECS } : {}),
       });
-      pending = null;
     }
   }
   if (pending || !result.length)
     throw unsupported("В плеере не найдены качества видео.");
-  return result.sort(
-    (a, b) => b.height - a.height || b.bandwidth - a.bandwidth,
-  );
+  result.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
+  if (!separate) return result;
+  const rendition = renditions.find((track) => {
+    const number = /(\d+)$/.exec(track.NAME ?? "")?.[1];
+    return track["GROUP-ID"] === group && number !== undefined && Number(number) === audio && track.URI;
+  });
+  if (!rendition) throw missingAudio();
+  const audioURL = uri(rendition.URI, base);
+  const seen = new Set();
+  return result.flatMap((quality) => {
+    const resolution = `${quality.width}x${quality.height}`;
+    if (seen.has(resolution)) return [];
+    seen.add(resolution);
+    return [{ ...quality, audioURL }];
+  });
 }
 export function parseMedia(text, base) {
   const content = lines(text);
@@ -195,6 +221,46 @@ export class HLSDownloader {
     this.http = http;
     this.maxVideoBytes = maxVideoBytes;
   }
+  async playlist(url, { referer, signal }) {
+    const document = await this.http.document(url, { referer, signal });
+    return parseMedia(document.text, document.url);
+  }
+  async downloadTracks({ quality, audioPartial, audioResume, onProgress = async () => {}, ...options }) {
+    // Find the actual video boundary before downloading. Audio segments may have
+    // entirely different durations: keep the segment covering that boundary.
+    const video = await this.playlist(quality.url, options);
+    const audio = await this.playlist(quality.audioURL, options);
+    const { start } = segmentAt(video, options.startTime || 0);
+    const audioStart = segmentAt(audio, start).start;
+    const audioDuration = audio.duration - audioStart;
+    const totalDuration = video.duration - start + audioDuration;
+    const result = await this.download({
+      ...options,
+      partial: audioPartial,
+      playlist: audio,
+      resume: audioResume,
+      startTime: start,
+      onProgress: (progress) => onProgress({
+        ...progress,
+        track: "audio",
+        actualStart: start,
+        bytesDone: (options.resume?.bytesDone ?? 0) + progress.bytesDone,
+        estimatedBytes: null,
+        progress: progress.durationDone / totalDuration,
+      }),
+    });
+    return this.download({
+      ...options,
+      playlist: video,
+      maxBytes: this.maxVideoBytes - result.bytesDone,
+      onProgress: (progress) => onProgress({
+        ...progress,
+        bytesDone: result.bytesDone + progress.bytesDone,
+        estimatedBytes: progress.estimatedBytes === null ? null : result.bytesDone + progress.estimatedBytes,
+        progress: Math.min(1, (audioDuration + progress.durationDone) / totalDuration),
+      }),
+    });
+  }
   async download({
     quality,
     referer,
@@ -205,10 +271,11 @@ export class HLSDownloader {
     requestBudget,
     startTime = 0,
     signal,
+    maxBytes = this.maxVideoBytes,
+    playlist,
     onProgress = async () => {},
   }) {
-    const document = await this.http.document(quality.url, { referer, signal });
-    const playlist = parseMedia(document.text, document.url);
+    playlist ??= await this.playlist(quality.url, { referer, signal });
     const first = segmentAt(playlist, Math.max(0, startTime || 0));
     const totalDuration = playlist.duration - first.start;
     await mkdir(path.dirname(partial), { recursive: true });
@@ -219,12 +286,13 @@ export class HLSDownloader {
     if (
       resume &&
       resume.fingerprint === playlist.fingerprint &&
+      (resume.firstIndex ?? first.index) === first.index &&
       Number.isInteger(resume.segmentsDone) &&
       resume.segmentsDone >= first.index &&
       resume.segmentsDone <= playlist.segments.length &&
       Number.isSafeInteger(resume.bytesDone) &&
       resume.bytesDone >= 0 &&
-      resume.bytesDone <= this.maxVideoBytes &&
+      resume.bytesDone <= maxBytes &&
       existing >= resume.bytesDone &&
       existing !== null
     ) {
@@ -277,6 +345,7 @@ export class HLSDownloader {
             : null,
         resume: {
           fingerprint: playlist.fingerprint,
+          firstIndex: first.index,
           segmentsDone: appended,
           bytesDone,
         },
@@ -333,7 +402,7 @@ export class HLSDownloader {
           bytesDone += await append(
             file,
             positionedWriter,
-            this.maxVideoBytes - bytesDone,
+            maxBytes - bytesDone,
           );
           await rm(file);
           ready.delete(appended);

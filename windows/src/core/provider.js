@@ -9,6 +9,7 @@ import {
 } from "./util.js";
 import { parseQualities } from "./hls.js";
 import { subtitleTracks } from "./subtitles.js";
+import { collapsCatalog, collapsVoice, isCollapsEmbed } from "./collaps.js";
 
 function first(pattern, text) {
   return pattern.exec(text)?.[1];
@@ -30,7 +31,7 @@ function optionalURL(value, base) {
     return null;
   }
 }
-/** A card page with no Cinemar player: what the page calls the film, so it can be
+/** A card page with no supported player: what the page calls the film, so it can be
  * looked up on a site that has the player. `elsewhere` is what that lookup found. */
 export class PlayerlessPageError extends CoreError {
   /** `otherNames`: other names the card gives the film (og:title, schema name);
@@ -39,7 +40,7 @@ export class PlayerlessPageError extends CoreError {
     const film = `«${title}»` + (year ? ` (${year})` : "");
     const reason = removed
       ? "Сайт убрал это видео по просьбе правообладателя."
-      : "На странице не найден поддерживаемый плеер Cinemar.";
+      : "На странице не найден поддерживаемый плеер.";
     const tail = !elsewhere
       ? " Вставьте карточку фильма/сериала с HDrezka или прямую ссылку .m3u8."
       : elsewhere.found
@@ -181,7 +182,7 @@ export function sameMedia(title, year, results) {
   const near = named.filter((r) => Math.abs(resultYear(r) - target) <= 1);
   return near.length === 1 ? near[0] : null;
 }
-export function metadata(html, url) {
+export function metadata(html, url, { allowCollaps = true, blocked = false } = {}) {
   let schema = {};
   for (const match of html.matchAll(/(<script\b[^>]*>)(.*?)<\/script\s*>/gis)) {
     if (attribute("type", match[1])?.toLowerCase() !== "application/ld+json")
@@ -196,14 +197,16 @@ export function metadata(html, url) {
       /* Ignore unrelated/malformed schema. */
     }
   }
-  let embedURL = null;
+  let embedURL = null, collapsURL = null;
   for (const match of html.matchAll(/<iframe\b[^>]*>/gi)) {
     for (const key of ["data-src", "src"]) {
       const candidate = optionalURL(attribute(key, match[0]), url);
-      if (candidate && isCinemar(candidate)) {
+      if (!candidate) continue;
+      if (isCinemar(candidate)) {
         embedURL = candidate;
         break;
       }
+      if (allowCollaps && !collapsURL && isCollapsEmbed(candidate)) collapsURL = candidate;
     }
     if (embedURL) break;
   }
@@ -211,8 +214,10 @@ export function metadata(html, url) {
     const candidate = optionalURL(schema.video?.embedUrl, url);
     if (candidate && isCinemar(candidate)) embedURL = candidate;
   }
+  const collaps = !embedURL && Boolean(collapsURL);
+  embedURL ??= collapsURL;
   const heading = plainText(
-    first(/<h1\b[^>]*>(.*?)<\/h1\s*>/is, html) ?? schema.name ?? "Видео",
+    first(/<h1\b[^>]*>(.*?)<\/h1\s*>/is, html) ?? schema.name ?? (collaps ? "" : "Видео"),
   );
   // Kinogo-style cards name the film "Title (2026)"; the year is shown on its own.
   const title = cardName(heading) || heading;
@@ -236,7 +241,7 @@ export function metadata(html, url) {
     throw new PlayerlessPageError({
       title: names[0] ?? title,
       year,
-      removed: /правообладател/i.test(html) && html.includes("block.png"),
+      removed: blocked || (/правообладател/i.test(html) && html.includes("block.png")),
       otherNames: names.slice(1),
       originalTitle,
     });
@@ -268,6 +273,7 @@ export function metadata(html, url) {
     year,
     posterURL,
     description: plainText(schema.description || ""),
+    ...(collaps ? { collaps: true } : {}),
     nodes: [],
     directURL: null,
   };
@@ -527,10 +533,32 @@ export class Provider {
         nodes: [],
         directURL: url,
       };
-    const page = await this.pageDocument(url, { signal });
+    const directEmbed = isCollapsEmbed(url);
+    const page = directEmbed ? { url } : await this.pageDocument(url, { signal });
     let result;
     try {
-      result = metadata(page.text, page.url);
+      result = directEmbed
+        ? { pageURL: url, embedURL: url, collaps: true, title: "", year: "", originalTitle: "", posterURL: null, description: "", directURL: null }
+        : metadata(page.text, page.url);
+      if (result.collaps) {
+        let parsed;
+        try {
+          // Use the bounded HTTP client, not the browser: never execute embed JS.
+          const embed = await this.http.document(result.embedURL, {
+            referer: directEmbed ? undefined : page.url, signal,
+          });
+          checkAbort(signal);
+          parsed = collapsCatalog(embed.text, embed.url);
+          result.embedURL = embed.url;
+        } catch {
+          checkAbort(signal);
+        }
+        if (!parsed?.nodes.length) {
+          if (!directEmbed) metadata(page.text, page.url, { allowCollaps: false, blocked: parsed?.blocked });
+          throw new PlayerlessPageError({ title: parsed?.title || "Видео", year: "", removed: Boolean(parsed?.blocked) });
+        }
+        return { ...result, title: result.title || parsed.title || "Видео", nodes: parsed.nodes };
+      }
     } catch (missing) {
       if (!(missing instanceof PlayerlessPageError) || !fallbackSite) throw missing;
       const siteHost = new URL(webURL(fallbackSite)).hostname.toLowerCase();
@@ -604,7 +632,14 @@ export class Provider {
       duration = null,
       subtitles = [];
     const referer = catalog.embedURL || catalog.pageURL;
-    if (!masterURL) {
+    let audio;
+    if (catalog.collaps) {
+      const selected = collapsVoice(voice);
+      masterURL = selected.hls;
+      audio = selected.audio;
+      duration = selected.duration;
+      subtitles = selected.cc;
+    } else if (!masterURL) {
       if (!catalog.embedURL || voice?.data === undefined)
         throw new CoreError("Выберите доступную озвучку.");
       const document = await this.http.document(
@@ -632,7 +667,7 @@ export class Provider {
     }
     const master = await this.http.document(masterURL, { referer, signal });
     return {
-      qualities: parseQualities(master.text, master.url),
+      qualities: parseQualities(master.text, master.url, { audio }),
       duration,
       referer,
       subtitles,

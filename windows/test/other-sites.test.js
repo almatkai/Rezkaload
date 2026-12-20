@@ -39,7 +39,8 @@ const result = (title, info, path) => ({
 });
 function playerless(html, url = kinogo) {
   try {
-    metadata(html, url);
+    // Exercise the lookup metadata used after an embed is unavailable.
+    metadata(html, url, { allowCollaps: false });
   } catch (error) {
     if (error instanceof PlayerlessPageError) return error;
     throw error;

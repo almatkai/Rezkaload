@@ -38,6 +38,7 @@ import { shareDescriptor, resolveOfferedSource, claimHintFallback, sameCatalog, 
 
 import { watching, offerFrom, ViewingReport } from './core/watch-presence.js';
 import { SourceCache, OfferPreparation, historySource, selectQuality, claimStoredFallback, autoStart, cacheInterval } from './core/watch-speed.js';
+import { streamManifest } from './core/stream-manifest.js';
 
 const sourceCache = new SourceCache(), offerPreparation = new OfferPreparation(), autoStarted = new Set(), viewingReport = new ViewingReport();
 if (process.env.REZKALOAD_DATA_DIR)
@@ -645,6 +646,13 @@ function startupView(id) {
     watch: watchState,
   };
 }
+function playerManifest(quality, voiceTitle) {
+  const text = streamManifest(quality, voiceTitle);
+  return text === null ? null : {
+    url: `rezka-media://hls/${randomUUID()}/master.m3u8`,
+    data: new TextEncoder().encode(text).buffer,
+  };
+}
 async function streamPlayer(spec, { controller = new AbortController(), watchKey, resolved, historyEntry } = {}) {
   const openedAt = Date.now();
   spec = specValidate(spec);
@@ -700,13 +708,14 @@ async function streamPlayer(spec, { controller = new AbortController(), watchKey
     const msToSource = Date.now() - openedAt;
     startup.duration = source.duration ?? startup.duration;
     phase('buffer');
-    const history = await queue.recordStream(spec, { ...source, url: quality.url });
+    const manifest = playerManifest(quality, spec.voiceTitle);
+    const history = await queue.recordStream(spec, { ...source, ...quality });
     signal.throwIfAborted();
     if (gone() || (watchKey && watchKey !== watchMediaKey)) return;
     players.set(id, {
       key, itemId: history.id, spec,
       title: [spec.title, ...spec.folderTitles, spec.voiceTitle].filter(Boolean).join(" — "),
-      url: webURL(quality.url), referer: source.referer, subtitles: source.subtitles ?? [],
+      url: webURL(quality.url), manifest, referer: source.referer, subtitles: source.subtitles ?? [],
       duration: source.duration ?? history.playbackDuration,
       hintKey: resolved.hint ? watchKey : null,
       stored: Boolean(resolved.stored) || resolved.openSource === 'cached',
@@ -1288,7 +1297,7 @@ function installIPC() {
     const p = player(e);
     return {
       title: p.title,
-      url: p.directToken ? `rezka-media://remote/${p.directToken}` : p.url,
+      url: p.directToken ? `rezka-media://remote/${p.directToken}` : p.manifest?.url ?? p.url,
       direct: Boolean(p.directToken),
       local: Boolean(p.file),
       hint: Boolean(p.hintKey),
@@ -1305,6 +1314,7 @@ function installIPC() {
     const p = player(e);
     text(id, 100);
     if (p.file) throw Error("Сетевые запросы недоступны для локального видео");
+    if (p.manifest && url === p.manifest.url) return p.manifest;
     if (p.requests.has(id)) throw Error("Повторный идентификатор запроса");
     if (
       [...players.values()].reduce(
@@ -1359,12 +1369,13 @@ function installIPC() {
       const { source, quality } = await resolve(p.spec, controller?.signal, Boolean(key));
       if (key && (key !== watchMediaKey || watchPlayer !== e.sender.id)) throw Error('Фильм в комнате изменился');
       p.url = webURL(quality.url);
+      p.manifest = playerManifest(quality, p.spec.voiceTitle);
       p.referer = source.referer;
       p.subtitles = source.subtitles ?? [];
       p.hintKey = null; p.directToken = null; p.stored = false;
-      await queue.recordStream(p.spec, { ...source, url: quality.url });
+      await queue.recordStream(p.spec, { ...source, ...quality });
       if (p.openTiming) { p.openTiming.source = storedFallback ? 'fallback' : 'resolved'; p.openTiming.msToSource = Date.now() - p.openTiming.openedAt; }
-      return { url: p.url, subtitles: p.subtitles, hint: false, stored: false, direct: false };
+      return { url: p.manifest?.url ?? p.url, subtitles: p.subtitles, hint: false, stored: false, direct: false };
     } catch (error) {
       if (key && key === watchMediaKey) {
         unbindWatchPlayer(); watchSourceError = sourceErrorText(error); offerDismissed = ''; broadcastWatch();
