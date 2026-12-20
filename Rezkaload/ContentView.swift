@@ -253,7 +253,7 @@ struct ContentView: View {
                     }.font(.callout).foregroundStyle(.secondary)
                 }
                 if let origin = catalog.foundFor?.host, let host = catalog.pageURL.host {
-                    Label("На \(origin) видео нет, поэтому открыта та же карточка с \(host).", systemImage: "arrow.triangle.branch")
+                    Label("Ссылка вела на \(origin): там нет видео или его плеер не поддерживается, поэтому фильм открыт с \(host).", systemImage: "arrow.triangle.branch")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if !catalog.description.isEmpty {

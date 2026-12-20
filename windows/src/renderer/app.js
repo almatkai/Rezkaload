@@ -207,7 +207,7 @@ function renderCatalog() {
     body.append(
       el(
         "p",
-        `На ${new URL(catalog.foundFor).hostname} видео нет, поэтому открыта та же карточка с ${new URL(catalog.pageURL).hostname}.`,
+        `Ссылка вела на ${new URL(catalog.foundFor).hostname}: там нет видео или его плеер не поддерживается, поэтому фильм открыт с ${new URL(catalog.pageURL).hostname}.`,
         "muted",
       ),
     );

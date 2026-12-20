@@ -14,19 +14,30 @@ struct PlayerlessPage: LocalizedError, Sendable, Equatable {
     /// The site put a "removed at the right holder's request" banner in the player's place.
     let removed: Bool
     var elsewhere: Elsewhere?
+    /// Other names the card gives the film (its og:title, its schema name).
+    var otherNames: [String] = []
+    /// The foreign name, such as "Spider-Man: Brand New Day".
+    var originalTitle: String = ""
 
-    init(title: String, year: String, removed: Bool, elsewhere: Elsewhere? = nil) {
+    init(title: String, year: String, removed: Bool, elsewhere: Elsewhere? = nil,
+         otherNames: [String] = [], originalTitle: String = "") {
         self.title = title; self.year = year; self.removed = removed; self.elsewhere = elsewhere
+        self.otherNames = otherNames; self.originalTitle = originalTitle
     }
 
-    /// Each name of "Name / Other name", at most three.
+    /// Each name of "Name / Other name", then the card's other names: at most four.
     var titles: [String] {
-        Array(title.components(separatedBy: " / ").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }.prefix(3))
+        var names: [String] = []
+        for name in title.components(separatedBy: " / ") + otherNames {
+            let name = name.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty, !names.contains(name) { names.append(name) }
+        }
+        return Array(names.prefix(4))
     }
 
     func lookedUp(_ outcome: Elsewhere) -> PlayerlessPage {
-        PlayerlessPage(title: title, year: year, removed: removed, elsewhere: outcome)
+        PlayerlessPage(title: title, year: year, removed: removed, elsewhere: outcome,
+                       otherNames: otherNames, originalTitle: originalTitle)
     }
 
     var errorDescription: String? {

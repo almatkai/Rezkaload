@@ -31,7 +31,7 @@ final class MediaViewModel: ObservableObject {
     @Published private(set) var folderIDs: [String] = []
     @Published private(set) var voiceID = ""
     @Published var qualityID = ""
-    private let provider = CinemarProvider()
+    private let provider = CinemarProvider(browser: { url in try await BrowserPage.load(url) })
     private var loadTask: Task<Void, Never>?
     private var sourceTask: Task<Void, Never>?
     private var loadID = UUID()

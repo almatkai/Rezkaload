@@ -24,6 +24,7 @@ import updater from "electron-updater";
 import { Provider } from "./core/provider.js";
 import { HTTPClient } from "./core/http.js";
 import { chromiumFetch } from "./page-fetch.js";
+import { browserPage } from "./page-browser.js";
 import { DownloadQueue } from "./core/queue.js";
 import { findSidecars } from "./core/subtitles.js";
 import { WatchSession, localFingerprint } from "./core/watch-session.js";
@@ -65,7 +66,12 @@ const root = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../dist",
 );
-const provider = new Provider({ pages: new HTTPClient({ fetch: chromiumFetch }) });
+const provider = new Provider({
+  pages: new HTTPClient({ fetch: chromiumFetch }),
+  // Sites behind a robot check open in a browser window that shows itself only when
+  // the site wants a click (see page-browser.js).
+  browser: (url, { signal } = {}) => browserPage(url, { signal, parent: main }),
+});
 const windows = new Map(),
   files = new Map(),
   players = new Map(),

@@ -45,6 +45,7 @@
       "dist/**",
       "src/main.js",
       "src/page-fetch.js",
+      "src/page-browser.js",
       "src/preload.cjs",
       "src/core/**",
       "resources/**",
